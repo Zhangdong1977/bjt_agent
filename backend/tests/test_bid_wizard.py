@@ -2428,6 +2428,207 @@ class TestGenerationOptionsApi:
         assert "修订后的大纲仍须满足" in seen["prompt"] and "不配图" in seen["prompt"]
         assert revised.json()["spec"][0]["charts"] is None
 
+    _UNSET = object()
+
+    @classmethod
+    async def _set_wizard_state(cls, wizard_id: str, *, analysis=_UNSET, spec=_UNSET) -> None:
+        """直接改向导行的 analysis / spec（只改传入的字段）。"""
+        from backend.models import BidWizard, async_session_factory, engine
+
+        async with async_session_factory() as session:
+            row = (
+                await session.execute(select(BidWizard).where(BidWizard.id == wizard_id))
+            ).scalar_one()
+            if analysis is not cls._UNSET:
+                row.analysis = analysis
+            if spec is not cls._UNSET:
+                row.spec = spec
+            await session.commit()
+        await engine.dispose()
+
+    async def test_save_spec_over_limit_gets_readable_422(self, client, auth_headers):
+        """2026-11-25 生产工单：满额大纲再加章节，Pydantic 默认报错把整份大纲回显成 30KB 数组，
+        页面只能显示「请求失败（422）」。超上限改给可读文案；其余字段校验仍是标准数组形态。"""
+        from backend.agent.bid_draft_agent import OUTLINE_MAX_NODES
+
+        wizard = await self._prepare_wizard(client, auth_headers)
+        url = f"/api/bid-wizard/wizards/{wizard['id']}/spec"
+
+        def payload(count, **overrides):
+            node = {"title": "技术方案", "level": 1, "summary": "总体", "article_count": 2, "text_count": 400}
+            node.update(overrides)
+            return {"spec": [dict(node) for _ in range(count)]}
+
+        full = await client.put(url, json=payload(OUTLINE_MAX_NODES), headers=auth_headers)
+        assert full.status_code == 200 and len(full.json()["spec"]) == OUTLINE_MAX_NODES
+        assert full.json()["spec_notice"] is None  # 手工保存不做取舍
+
+        over = await client.put(url, json=payload(OUTLINE_MAX_NODES + 1), headers=auth_headers)
+        assert over.status_code == 422
+        assert over.json()["detail"] == (
+            "大纲最多 %d 个章节（含子章节），当前 %d 个——请先删除或合并 1 个章节再保存"
+            % (OUTLINE_MAX_NODES, OUTLINE_MAX_NODES + 1)
+        )
+
+        bad = await client.put(url, json=payload(1, title=""), headers=auth_headers)
+        assert bad.status_code == 422 and isinstance(bad.json()["detail"], list)
+
+    async def test_confirm_gate_message_names_items_and_way_out(self, client, auth_headers):
+        """确认门禁文案：点名漏项、讲清「标题/摘要原样写出评分项名称」的判定口径；
+        大纲满额时指引改为「先删减再添加」，不再把用户引向保存 422。"""
+        wizard = await self._prepare_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+        from backend.agent.bid_draft_agent import OUTLINE_MAX_NODES
+
+        analysis = {"scoring_items": [{"title": "维保期承诺", "weight": "2分", "criteria": "承诺延长维保期得2分"}]}
+        # 覆盖判定按 node_id 取祖先链——落库的 spec 都经 normalize_spec 带 node_id
+        node = {"node_id": "1", "title": "技术方案", "level": 1, "summary": "总体", "article_count": 1, "text_count": 400}
+
+        await self._set_wizard_state(
+            wizard["id"],
+            analysis=analysis,
+            spec=[dict(node, node_id=str(index + 1)) for index in range(OUTLINE_MAX_NODES)],
+        )
+        blocked = await client.post(f"{base}/spec/confirm", headers=auth_headers)
+        assert blocked.status_code == 422
+        detail = blocked.json()["detail"]
+        assert "「维保期承诺」2分" in detail and "原样写出评分项名称" in detail
+        assert f"大纲已达 {OUTLINE_MAX_NODES} 个章节上限" in detail and "「AI 修改」" not in detail
+
+        await self._set_wizard_state(
+            wizard["id"], spec=[dict(node, node_id=str(index + 1)) for index in range(3)]
+        )
+        detail = (await client.post(f"{base}/spec/confirm", headers=auth_headers)).json()["detail"]
+        assert "「维保期承诺」2分" in detail and "「AI 修改」" in detail and "上限" not in detail
+
+        covered = dict(node, summary="延长维保期，响应得分点：维保期承诺")
+        await self._set_wizard_state(wizard["id"], spec=[covered, dict(node, node_id="2")])
+        passed = await client.post(f"{base}/spec/confirm", headers=auth_headers)
+        assert passed.status_code == 200 and passed.json()["spec_confirmed_at"]
+
+    async def test_spec_generate_and_revise_tell_user_about_dropped_chapters(
+        self, client, auth_headers, monkeypatch
+    ):
+        """超上限取舍的说明随生成/AI 修改的响应下发（spec_notice 只随响应、不落库）。"""
+        from decimal import Decimal
+
+        import backend.services.sales as sales_service
+        from backend.agent import bid_draft_agent, bid_wizard_agent
+
+        # 本类其余用例只桩 multiplier_for_task；走 _run_qa_task 的生成/修订还需 OCR 倍率桩
+        monkeypatch.setattr(sales_service, "ocr_multiplier_for_task", lambda config: Decimal("1"))
+
+        def node(title, level, summary="小节摘要"):
+            return {"title": title, "level": level, "summary": summary, "article_count": 1, "text_count": 400}
+
+        chapters = bid_draft_agent.OUTLINE_MAX_NODES // 3  # 满额大纲：一级章各带两个二级小节
+        last = chapters - 1
+
+        def wide_outline(prefix):
+            outline = []
+            for index in range(chapters):
+                outline += [node(f"{prefix}{index}", 1, "章摘要"), node(f"{prefix}{index}甲", 2), node(f"{prefix}{index}乙", 2)]
+            return outline + [
+                node("维保期承诺", 1, "延长维保期，响应得分点：维保期承诺"),
+                node("响应文件制作", 1, "目录与索引编排，响应得分点：响应文件制作"),
+                node("供应商后评估配合", 1, "配合采购人后评估"),
+            ]
+
+        outputs = [wide_outline("章"), wide_outline("改")]
+
+        class FakeLLM:
+            def __init__(self, timeout=None):
+                pass
+
+            async def generate_json(self, system_prompt, user_prompt):
+                return outputs.pop(0)
+
+        monkeypatch.setattr(bid_wizard_agent, "WizardLLM", FakeLLM)
+        wizard = await self._prepare_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+        await self._set_wizard_state(
+            wizard["id"],
+            analysis={"scoring_items": [
+                {"title": "维保期承诺", "weight": "2分", "criteria": "承诺延长维保期得2分"},
+                {"title": "响应文件制作", "weight": "1分", "criteria": "目录索引编排清楚得满分"},
+            ]},
+        )
+        await client.put(
+            f"{base}/requirements",
+            json={
+                "answers": self._answers(),
+                "generation_options": {"parts": ["technical"], "word_count": 50000, "charts": False},
+            },
+            headers=auth_headers,
+        )
+
+        generated = await client.post(f"{base}/spec", headers=auth_headers)
+        assert generated.status_code == 200
+        assert len(generated.json()["spec"]) == bid_draft_agent.OUTLINE_MAX_NODES
+        notice = generated.json()["spec_notice"]
+        assert "比上限多 3 个" in notice and f"「章{last}乙」" in notice and "维保期承诺" not in notice
+
+        revised = await client.post(
+            f"{base}/spec/revise", json={"instruction": "再补充一些章节"}, headers=auth_headers
+        )
+        assert revised.status_code == 200
+        assert f"「改{last}乙」" in revised.json()["spec_notice"]
+        assert revised.json()["spec_previous"] == generated.json()["spec"]
+
+        rolled_back = await client.post(f"{base}/spec/rollback", headers=auth_headers)
+        assert rolled_back.status_code == 200 and rolled_back.json()["spec_notice"] is None
+
+    async def test_spec_revise_budget_scales_with_outline_size(self, client, auth_headers, monkeypatch):
+        """AI 修改是整份重写：预算随大纲章数放宽（60 章 180s、满额 120 章封顶 300s），
+        小大纲不低于 120s。模型客户端与同步微任务用同一个预算。"""
+        from decimal import Decimal
+
+        import backend.services.sales as sales_service
+        from backend.agent import bid_draft_agent, bid_wizard_agent
+        from backend.api import bid_wizard as api
+
+        monkeypatch.setattr(sales_service, "ocr_multiplier_for_task", lambda config: Decimal("1"))
+        limit = bid_draft_agent.OUTLINE_MAX_NODES
+        assert api._spec_revise_timeout_seconds(1) == api._QA_TIMEOUT_SECONDS
+        assert api._spec_revise_timeout_seconds(60) == 180
+        assert api._spec_revise_timeout_seconds(limit) == api._QA_HEAVY_TIMEOUT_SECONDS
+        assert api._spec_revise_timeout_seconds(limit * 10) == api._QA_HEAVY_TIMEOUT_SECONDS  # 封顶
+        budgets = [api._spec_revise_timeout_seconds(size) for size in range(0, 400, 7)]
+        assert budgets == sorted(budgets)  # 大纲越大预算只增不减
+
+        seen: dict[str, object] = {}
+
+        class FakeLLM:
+            def __init__(self, *, timeout):
+                seen["llm_timeout"] = timeout
+
+            async def generate_json(self, system_prompt, user_prompt):
+                return [{"title": "总体方案", "level": 1, "summary": "总体", "article_count": 1, "text_count": 400}]
+
+        original_run = api._run_qa_task
+
+        async def spy_run(db, wizard, current_user, *, action, runner, timeout_seconds=api._QA_TIMEOUT_SECONDS):
+            seen["task_timeout"] = timeout_seconds
+            return await original_run(
+                db, wizard, current_user, action=action, runner=runner, timeout_seconds=timeout_seconds
+            )
+
+        monkeypatch.setattr(bid_wizard_agent, "WizardLLM", FakeLLM)
+        monkeypatch.setattr(api, "_run_qa_task", spy_run)
+        wizard = await self._prepare_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+        node = {"title": "技术方案", "level": 1, "summary": "总体", "article_count": 1, "text_count": 400}
+
+        await self._set_wizard_state(wizard["id"], spec=[dict(node) for _ in range(limit)])
+        revised = await client.post(f"{base}/spec/revise", json={"instruction": "改一下"}, headers=auth_headers)
+        assert revised.status_code == 200
+        assert seen == {"llm_timeout": 300, "task_timeout": 300}
+
+        await self._set_wizard_state(wizard["id"], spec=[dict(node) for _ in range(20)])
+        revised = await client.post(f"{base}/spec/revise", json={"instruction": "改一下"}, headers=auth_headers)
+        assert revised.status_code == 200
+        assert seen == {"llm_timeout": 120, "task_timeout": 120}
+
     async def test_questionnaire_generation_scoped_by_generation_options(
         self, client, auth_headers, monkeypatch
     ):

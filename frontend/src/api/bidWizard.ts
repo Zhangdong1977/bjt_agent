@@ -1,4 +1,5 @@
 import { getAccessToken } from "@/api/client";
+import { validationErrorText } from "@/utils/apiError";
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "/api").replace(/\/$/, "");
 
@@ -56,6 +57,19 @@ export const GENERATION_WORD_COUNT_MAX = 1_000_000;
 /** 目录层数可选项（2026-11-19）：2-6 级，默认 4（与历史 1-4 级行为一致）。 */
 export const GENERATION_OUTLINE_DEPTH_CHOICES = [2, 3, 4, 5, 6] as const;
 export const OUTLINE_DEPTH_DEFAULT = 4;
+/** 大纲章节总数上限（含子章节），与后端 OUTLINE_MAX_NODES 一致（2026-11-25 生产工单：
+ * 满额大纲再加章节只会得到「请求失败（422）」；同日上限自 60 调到 120）。AI 生成/修改超出时
+ * 后端按优先级取舍（保评分项章节、新增的先让位）并在 spec_notice 里说明；手工保存超出则 422。 */
+export const OUTLINE_MAX_NODES = 120;
+/** 章节各字段的可编辑范围，与后端 SpecNode 约束一致（越界的值后端会拒）。 */
+export const SPEC_TITLE_MAX_CHARS = 200;
+export const SPEC_SUMMARY_MAX_CHARS = 2_000;
+export const SPEC_LEVEL_MAX = 6;
+export const SPEC_ARTICLE_COUNT_MIN = 1;
+export const SPEC_ARTICLE_COUNT_MAX = 8;
+export const SPEC_TEXT_COUNT_MIN = 100;
+export const SPEC_TEXT_COUNT_MAX = 3_000;
+export const SPEC_CHARTS_MAX = 6;
 /** 字数快捷档（决策 40）：5万/10万/20万/30万/50万/80万/100万 */
 export const GENERATION_WORD_COUNT_PRESETS = [
   50_000, 100_000, 200_000, 300_000, 500_000, 800_000, 1_000_000,
@@ -118,6 +132,8 @@ export interface Wizard {
   spec?: WizardSpecNode[] | null;
   spec_previous?: WizardSpecNode[] | null;
   spec_confirmed_at?: string | null;
+  /** 仅生成/AI 修改的响应携带：大纲超上限被取舍时说明去掉了哪些章节（不落库）。 */
+  spec_notice?: string | null;
   requirements_stale: boolean;
   spec_stale: boolean;
   error_message?: string | null;
@@ -203,6 +219,17 @@ export interface WizardSectionContent {
   word_count: number | null;
 }
 
+/** 后端错误体 → 给用户看的文案：字符串 detail / 对象的 message / 校验错误数组，都没有才兜底。
+ *  422 的校验错误是数组，不格式化的话用户只会看到「请求失败（422）」（2026-11-25 生产工单）。 */
+function errorText(detail: unknown, status: number): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (detail && typeof detail === "object" && "message" in detail) {
+    const message = String((detail as { message?: unknown }).message || "").trim();
+    if (message) return message;
+  }
+  return validationErrorText(detail) || `请求失败（${status}）`;
+}
+
 async function request<T>(
   method: "get" | "post" | "put" | "delete",
   path: string,
@@ -224,13 +251,10 @@ async function request<T>(
     } catch {
       /* ignore body parse errors */
     }
-    const error = new Error(
-      typeof detail === "string"
-        ? detail
-        : (detail && typeof detail === "object" && "message" in detail
-            ? String((detail as { message?: string }).message)
-            : `请求失败（${response.status}）`),
-    ) as Error & { status?: number; detail?: unknown };
+    const error = new Error(errorText(detail, response.status)) as Error & {
+      status?: number;
+      detail?: unknown;
+    };
     error.status = response.status;
     error.detail = detail;
     throw error;

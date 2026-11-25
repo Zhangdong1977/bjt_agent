@@ -52,6 +52,8 @@ class WizardResponse(BaseModel):
     spec: list[Any] | None
     spec_previous: list[Any] | None
     spec_confirmed_at: datetime | None
+    # 生成/AI 修改的响应专用：大纲超上限被取舍时说明去掉了哪些章节（不落库，刷新即无）
+    spec_notice: str | None = None
     requirements_stale: bool
     spec_stale: bool
     error_message: str | None

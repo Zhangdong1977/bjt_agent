@@ -14,14 +14,16 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
 import re
 import time
+from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from sqlalchemy import select
 
@@ -70,6 +72,11 @@ MATERIAL_CHUNK_META_CONTEXT_CHARS = 600
 MATERIAL_MAX_CHUNKS = 200
 QUESTIONNAIRE_MAX_QUESTIONS = 15
 SPEC_CONTEXT_MAX_CHARS = 16_000
+# AI 修改时「当前大纲」的上下文预算，单独给、不与上面的通用预算共用（2026-11-25 生产工单：
+# 60 章大纲的 JSON 已达 1.75 万字，沿用 1.6 万字预算会把第 9 章起的 6 个节点截在模型视野之外，
+# 模型每次修订都在凭印象重写看不到的那一段）。超预算时拒绝修订，绝不喂半份大纲。
+# 预算随章节上限走（每章 1,000 字）：上限从 60 调到 120 后满额大纲不再被误拒。
+REVISE_SPEC_CONTEXT_MAX_CHARS = 1_000 * OUTLINE_MAX_NODES
 MATERIAL_CONTEXT_MAX_CHARS = 12_000
 # 粗估：中文约 0.7 token/字（deepseek 系 tokenizer 量级），仅作上传前提示，
 # 实际计费按 ai_usage_records 真实用量结算。
@@ -108,6 +115,12 @@ SPEC_FLAT_DEGRADATION_MIN_NODES = 12
 # 重试只在时间预算允许时进行：首轮耗时 × 该系数 < 总预算（重试耗时按与首轮同量级估），
 # 否则宁可返回平级结果，也不能让整个同步微任务超时把首轮结果一起丢掉
 _SPEC_RETRY_BUDGET_FACTOR = 2.2
+# 生成提示词里的规划上限（__MAX_NODES__），不等于系统上限 OUTLINE_MAX_NODES。真实模型会把
+# 提示词里的上限当成目标凑满——上限写 60，它恰好输出 60 个节点，生产 89% 的大纲在 55 章以上；
+# 写系统上限（2026-11-25 起 120）会让所有用户的生成规模、撰写耗时与费用同步翻倍，那是独立的
+# 产品决策，不随系统上限自动放开。系统上限只管「最多能有多少章」：生成超出规划上限的节点照常
+# 保留（工单当天 63 个节点不再被截尾），手工加章节 / AI 修改可以一直加到 OUTLINE_MAX_NODES。
+SPEC_PLAN_MAX_NODES = 60
 
 # ------------------------------------------------------------------ prompts
 
@@ -228,11 +241,15 @@ __CURRENT_SPEC__
 
 生成要求（用户设定，修订后的大纲仍须满足）：
 __GENERATION_CONSTRAINTS__
-
+__QUOTA_NOTE__
 用户修改指令：
 __INSTRUCTION__
 
 请输出调整后的完整 Spec JSON 数组，字段格式与输入一致（title/level/summary/article_count/text_count/charts）；保持多级目录结构（大章 level=1、小节 level=2/3，level 如实标注所属层级），除非用户指令明确要求改变层级。"""
+
+# 章节配额提示（2026-11-25）：大纲离上限不超过这个余量时才注入 revise prompt——真实模型实测，
+# 满额大纲上让它「补三个评分项的章节」，它不知道有上限，铺开 22 个新节点。余量充足时 prompt 与此前逐字节一致。
+REVISE_QUOTA_NOTE_HEADROOM = 10
 
 SELECT_SYSTEM_PROMPT = (
     "你是素材检索员。根据任务描述，从素材索引中挑选需要引用原文的分段。"
@@ -1248,6 +1265,43 @@ def gate_blocking_scoring_items(
     ]
 
 
+def spec_coverage_gate_message(blocking: list[dict[str, str]], spec_size: int) -> str:
+    """confirm 硬门禁的 422 文案：点名漏项 + 讲清怎样才算「响应」+ 大纲满额时给出可行路径。
+
+    2026-11-25 生产工单：原文案只说「手动添加对应章节」，大纲已满额的用户照做即撞保存 422；
+    且没说明判定口径是章节标题/摘要里出现评分项名称（字面匹配），用户补了语义等价的章节
+    照样被拦。
+    """
+    names = "、".join(
+        "「%s」%s" % (item.get("title") or "?", item.get("weight") or "") for item in blocking[:5]
+    )
+    more = " 等 %d 项" % len(blocking) if len(blocking) > 5 else ""
+    example = str(blocking[0].get("title") or "") if blocking else ""
+    if spec_size >= OUTLINE_MAX_NODES:
+        way = "大纲已达 %d 个章节上限，添加前请先删除或合并同等数量的章节" % OUTLINE_MAX_NODES
+    else:
+        way = "可点「AI 修改」（如：为上述评分项各增设专门章节），或手动添加章节后再确认"
+    return (
+        "大纲还没有任何章节响应技术类评分项 %s%s——请为它们各安排一个章节，并在章节标题或摘要里"
+        "原样写出评分项名称（如「响应得分点：%s」）；%s" % (names, more, example, way)
+    )
+
+
+def outline_limit_message(count: int) -> str:
+    """手工保存超上限的 422 文案（Pydantic 默认报错会把整份大纲回显成 30KB 数组，
+    页面只能显示「请求失败（422）」）。"""
+    return (
+        "大纲最多 %d 个章节（含子章节），当前 %d 个——请先删除或合并 %d 个章节再保存"
+        % (OUTLINE_MAX_NODES, count, count - OUTLINE_MAX_NODES)
+    )
+
+
+def revise_spec_too_large_message() -> str:
+    return (
+        "当前大纲篇幅过长，AI 修改无法一次处理；请先删除或合并部分章节，或直接手动编辑大纲"
+    )
+
+
 # ------------------------------------------------------------------ 图表加固（23 号批次五 E1/E2）
 
 
@@ -1665,6 +1719,349 @@ def merge_single_child_spec(spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(current) == len(spec):
         return spec
     return normalize_spec(current)
+
+
+# ------------------------------------------------------------------ 章节上限取舍（2026-11-25 生产工单）
+
+
+@dataclass
+class SpecFitReport:
+    """大纲节点超上限时的取舍记录（generate_spec / revise_spec 的 report 出参）。
+
+    系统去掉过章节就必须让用户知道去掉了哪些——notice 是给用户看的说明，空串=未发生取舍。
+    """
+
+    overflow: int = 0  # 超出上限的节点数
+    dropped_titles: list[str] = field(default_factory=list)  # 被去掉的章节标题（去掉顺序）
+    tail_cut: bool = False  # True=已无可去掉的小节、退回按位置截尾（极端情况）
+    dropped_added: int = 0  # 其中属于 AI 修改本次新增的展开小节的个数
+    # AI 修改专用：修订输出里不再独立成章的原有章节（多半被模型并入了上级章节）
+    merged_titles: list[str] = field(default_factory=list)
+
+    def adopt(self, other: "SpecFitReport") -> None:
+        """采纳某一轮的取舍记录（重试轮替换首轮时，记录跟着换）。"""
+        self.overflow = other.overflow
+        self.dropped_titles = list(other.dropped_titles)
+        self.tail_cut = other.tail_cut
+        self.dropped_added = other.dropped_added
+        self.merged_titles = list(other.merged_titles)
+
+    @property
+    def notice(self) -> str:
+        if not self.dropped_titles:
+            return ""
+        titles = "、".join("「%s」" % title for title in self.dropped_titles[:6])
+        more = " 等 %d 个" % len(self.dropped_titles) if len(self.dropped_titles) > 6 else ""
+        kept_existing = self.dropped_added == len(self.dropped_titles)
+        if self.tail_cut:
+            how = "已去掉排在最后的小节"
+        elif self.dropped_added and not kept_existing:
+            how = (
+                "已优先保留原有章节和响应评分项的章节，先去掉 AI 本次新增的 %d 个小节，"
+                "再去掉层级最深的 %d 个原有小节"
+                % (self.dropped_added, len(self.dropped_titles) - self.dropped_added)
+            )
+        elif self.dropped_added:
+            how = "去掉的是 AI 本次新增的小节"
+        else:
+            how = "已优先保留响应评分项的章节，去掉层级最深的小节"
+        return (
+            "AI 输出的章节比上限多 %d 个。大纲最多 %d 个章节（含子章节），%s：%s%s。"
+            "如需这些内容，请先删除或合并其他章节，再用「AI 修改」补充。"
+            % (self.overflow, OUTLINE_MAX_NODES, how, titles, more)
+        )
+
+    @property
+    def merged_notice(self) -> str:
+        """AI 修改把原有章节并进了上级章节时的说明；空串=原有章节都还在。
+
+        整份重写协议下，大纲接近上限时模型会靠合并原有小节来腾名额（真实模型三轮实测，
+        每轮 6~10 个，提示词只能减轻）。合并本身合理，但必须是用户看得见的——否则他要到
+        撰写时才发现某些小节没了。
+        """
+        if not self.merged_titles:
+            return ""
+        titles = "、".join("「%s」" % title for title in self.merged_titles[:6])
+        more = " 等 %d 个" % len(self.merged_titles) if len(self.merged_titles) > 6 else ""
+        return (
+            "AI 修改把原有 %d 个小节并入了各自的上级章节（要点已并入上级章节的摘要）：%s%s。"
+            "如需保留它们独立成章，请点「回退 AI 修订」后手动编辑。" % (len(self.merged_titles), titles, more)
+        )
+
+
+def revise_merged_titles(
+    current_spec: list[dict[str, Any]], revised_spec: list[dict[str, Any]]
+) -> list[str]:
+    """修订输出里不再独立成章的原有章节标题（按原大纲顺序）。
+
+    按去编号/空白后的标题比对；被系统取舍去掉的也在其中——调用方负责与取舍记录去重。
+    """
+    revised_keys = {_spec_node_title_key(node) for node in revised_spec}
+    return [
+        str(node.get("title") or "").strip()[:50]
+        for node in current_spec
+        if _spec_node_title_key(node) and _spec_node_title_key(node) not in revised_keys
+    ]
+
+
+def scoring_protection_keys(analysis: dict[str, Any] | None) -> tuple[str, ...]:
+    """确认门禁会拦的技术评分项标题（归一化）——取舍时保护点名了它们的章节。"""
+    keys: list[str] = []
+    for item in scoring_items_of(analysis):
+        key = _norm_match_key(item["title"])
+        if key and not item.get("is_business"):
+            keys.append(key)
+    return tuple(keys)
+
+
+def _clamp_level(raw: dict[str, Any]) -> int:
+    try:
+        return max(1, min(6, int(raw.get("level") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _spec_node_title(raw: dict[str, Any]) -> str:
+    return str(raw.get("title") or "").strip()[:50]
+
+
+def fit_spec_nodes_to_limit(
+    nodes: list[Any],
+    *,
+    protected_keys: Sequence[str] = (),
+    is_added: Callable[[dict[str, Any]], bool] | None = None,
+    report: SpecFitReport | None = None,
+    limit: int = OUTLINE_MAX_NODES,
+) -> list[Any]:
+    """节点数超上限时的取舍——替代 V1 normalize_outline 的按位置截尾。
+
+    2026-11-25 生产工单：AI 生成 63 个节点，截尾把排在最后的「维保期承诺／供应商后评估／
+    响应文件制作」三个评分项的响应章整章丢掉，确认大纲的门禁于是永远 422，而提示还在让
+    用户「手动添加对应章节」。这里改为反复去掉「层级最深的非保护叶子」（同级从后往前，
+    开篇结构优先保留），直到装得下；保护叶子=标题/摘要里点名了技术评分项的章节。
+    全是保护节点仍装不下时才退回截尾。必须在 normalize_spec 之前调用（它内部会截断）。
+
+    is_added（AI 修改传入）：判定节点是否为本次修订新增。新增子树（新增节点及其全部后代）
+    的叶子最先让位——真实模型实测：满额大纲上让它「补三个评分项的章节」，它铺开 22 个新节点，
+    若一律按层级取舍，挤掉的全是用户原有的小节。原有章节要么不动，动则不制造独生
+    （去掉兄弟之一会让另一个被下游脱独生逻辑并入父级）。
+    """
+    entries = [
+        raw for raw in (nodes or []) if isinstance(raw, dict) and str(raw.get("title") or "").strip()
+    ]
+    if report is not None:
+        report.overflow, report.dropped_titles, report.tail_cut, report.dropped_added = 0, [], False, 0
+        report.merged_titles = []
+    if len(entries) <= limit:
+        return nodes or []
+
+    levels = [_clamp_level(raw) for raw in entries]
+    parents = [-1] * len(entries)
+    child_count = [0] * len(entries)
+    for index, level in enumerate(levels):
+        parent = -1
+        for candidate in range(index - 1, -1, -1):
+            if levels[candidate] < level:
+                parent = candidate
+                break
+        parents[index] = parent
+        if parent >= 0:
+            child_count[parent] += 1
+    node_keys = [
+        {
+            key
+            for key in protected_keys
+            if key in _norm_match_key("%s%s" % (raw.get("title") or "", raw.get("summary") or ""))
+        }
+        for raw in entries
+    ]
+    added = [bool(is_added(raw)) for raw in entries] if is_added else [False] * len(entries)
+    # 让位候选=「新增子树里的叶子」：节点是本次修订新增的，或挂在某个新增节点之下。
+    # 新增子树整体是模型新造的，里面逐个去掉叶子不涉及用户原有结构。
+    in_added_tree = [False] * len(entries)
+    for index in range(len(entries)):
+        if added[index]:
+            in_added_tree[index] = True
+        elif parents[index] >= 0:
+            in_added_tree[index] = in_added_tree[parents[index]]
+    # 保护=「每个评分项留一个章节响应它」，每个评分项只指定一个持有者，优先级：
+    #   ① 原有章节里最靠近根部的一个（原有章节的点名才算数）
+    #   ② 没有任何原有章节点名时，新增章节里最靠近根部的一个——那是模型为漏掉的评分项
+    #      专门补的章节，正是用户最需要的（2026-11-25 工单），优先级高于「新增的先让位」
+    # 其余只是顺带提到评分项的章节不保护：否则模型给新增小节起名带上评分项，整个新增
+    # 子树都动不得，只能去删用户原有章节（实测踩到）。
+    holder_of: dict[str, int] = {}
+    for prefer_existing in (True, False):
+        for index in range(len(entries)):
+            if in_added_tree[index] == prefer_existing:
+                continue
+            for key in node_keys[index]:
+                holder_of.setdefault(key, index)
+    protected = [False] * len(entries)
+    for key, index in holder_of.items():
+        protected[index] = True
+    kept = [True] * len(entries)
+    dropped: list[str] = []
+    dropped_added = 0
+
+    def free_leaves(only_added: bool) -> list[int]:
+        """可去掉的单个候选（未做安全校验）：未被保护、（按需）属于新增子树。
+
+        原有章节只取叶子（去掉带子节点的原有章节等于一次删掉一整块用户内容）。
+        新增子树里的中间节点也算候选：去掉它之后代由下游归一上提、仍独立成章——
+        否则「受保护的新增章节 + 它上面的单链祖先」会让整片新增子树没有候选可让，
+        只能转头去删用户原有章节（随机形状实测）。
+        """
+        return [
+            index for index in range(len(entries))
+            if kept[index] and not protected[index]
+            and (not only_added or in_added_tree[index])
+            and (child_count[index] == 0 or (only_added and in_added_tree[index]))
+        ]
+
+    def survivors_after(victims: list[int]) -> list[dict[str, Any]]:
+        """假设去掉 victims 后保留下来的节点（按原顺序，只保留脱独生关心的 title/level）。"""
+        dropped_set = set(victims)
+        return [
+            {"title": entries[index].get("title") or "", "level": levels[index]}
+            for index in range(len(entries))
+            if kept[index] and index not in dropped_set
+        ]
+
+    def existing_lost(survivors: list[dict[str, Any]]) -> set[str]:
+        """保留下来的「原有章节」里，过了下游归一管线后不再独立成章的标题键。
+
+        必须走与 revise_spec / _generate_spec_once 相同的管线：normalize_spec（层级平滑+
+        编号归一；去掉中间节点后子节点的层级会悬空，不做平滑 merge_single_child_spec 会
+        直接抛错或算错）→ merge_single_child_spec（脱独生）。
+        """
+        if not survivors:
+            return set()
+        merged = merge_single_child_spec(normalize_spec([dict(node) for node in survivors]))
+        merged_keys = {_spec_node_title_key(node) for node in merged}
+        return {
+            key for key in (_spec_node_title_key(node) for node in survivors)
+            if key in existing_keys and key not in merged_keys
+        }
+
+    existing_keys = {
+        _spec_node_title_key(raw) for index, raw in enumerate(entries) if not in_added_tree[index]
+    }
+    protected_keys_set = {
+        _spec_node_title_key(entries[index]) for index in range(len(entries)) if protected[index]
+    }
+    # 基线=「模型动手之前的原有大纲」过脱独生后哪些原有章节本来就不独立成章（输入自带的
+    # 独生结构，与取舍无关）。不能拿「保留全部节点」当基线：模型常往原有叶子旁边加兄弟，
+    # 那会把一个原本合规的原有结构搅成另一种形态，以它为参照会算错谁因取舍而受损。
+    baseline_lost = existing_lost(survivors_after([index for index in range(len(entries)) if in_added_tree[index]]))
+
+    def extra_loss(victims: list[int]) -> set[str]:
+        """去掉 victims 后，原有章节里额外不再独立成章的（超出输入自带的部分）。"""
+        return existing_lost(survivors_after(victims)) - baseline_lost
+
+    def safe_to_drop(victims: list[int]) -> bool:
+        """去掉 victims 后，没有保留下来的原有章节会额外被脱独生合并。"""
+        return not extra_loss(victims)
+
+    def tolerable(victims: list[int]) -> bool:
+        """名额不够、不得不接受连锁时的底线：不能让「响应评分项的章节」不再独立成章。
+
+        评分项保护高于「新增的先让位」——去掉一个新增叶子若会让受保护章节被并入上级，
+        确认门禁就又会拦住用户（2026-11-25 工单正是这样卡死的）。"""
+        return not (extra_loss(victims) & protected_keys_set)
+
+    def take(victims: list[int]) -> None:
+        nonlocal dropped_added
+        for victim in victims:
+            kept[victim] = False
+            dropped.append(_spec_node_title(entries[victim]))
+            # 实时判断：新增子树是逐层让位的，外层叶子去掉后内层节点才成为叶子，
+            # 不能用取舍开始前的快照（会把后让位的新增节点漏计）
+            dropped_added += int(in_added_tree[victim])
+            if parents[victim] >= 0:
+                child_count[parents[victim]] -= 1
+
+    def ordered(pool: list[int]) -> list[int]:
+        """让位顺序：层级深的先让，同级靠后的先让（开篇结构优先保留）。"""
+        return sorted(pool, key=lambda index: (levels[index], index), reverse=True)
+
+    def children_of(parent: int) -> list[int]:
+        return [index for index in range(len(entries)) if kept[index] and parents[index] == parent]
+
+    def removable_pair(only_added: bool) -> list[list[int]]:
+        """「仅剩两个子节点且都是可去掉叶子」的兄弟对，深的先让、靠后的先让。"""
+        pairs = [
+            children for parent in range(len(entries))
+            if len(children := children_of(parent)) == 2
+            and all(
+                child_count[index] == 0 and not protected[index]
+                and (not only_added or in_added_tree[index])
+                for index in children
+            )
+        ]
+        return sorted(pairs, key=lambda group: (max(levels[i] for i in group), max(group)), reverse=True)
+
+    def pick_victims(only_added: bool, require_safe: bool, acceptable: Callable[[list[int]], bool] | None = None) -> list[int] | None:
+        """在一类候选里挑一组可去掉的节点，没有返回 None。
+
+        候选=单个可去掉的叶子 + 「仅剩两个可去掉叶子」的兄弟对，统一按层级深浅排序：
+        层级深的先让、同级靠后的先让（开篇结构优先保留）。不能先扫完单个叶子再看兄弟对——
+        那会让层级很浅的单个叶子（如根级章节）排到很深的成对小节前面。
+
+        require_safe：只接受通过 safe_to_drop 的候选——去掉它不能让保留下来的原有章节
+        被下游脱独生逻辑合并（否则一次取舍实际拿掉两个原有小节，还会被错报成
+        「AI 修改并入」）。名额实在不够时（require_safe=False）用 acceptable 作底线。
+        """
+
+        def allowed(group: list[int]) -> bool:
+            if require_safe:
+                return safe_to_drop(group)
+            return acceptable is None or acceptable(group)
+
+        singles = [[leaf] for leaf in free_leaves(only_added)]
+        pairs = removable_pair(only_added)
+
+        def first_ok(groups) -> list[int] | None:
+            return next((group for group in sorted(
+                groups,
+                # 层级深的先让；同级里靠后的先让
+                key=lambda group: (min(levels[index] for index in group), max(group)),
+                reverse=True,
+            ) if allowed(group)), None)
+
+        # 只差 1 个名额时优先找单个叶子：成对去掉会一步腾出 2 个、超删一个本可保留的章节。
+        # 没有单个可选（或名额还差 ≥2 个）时，单个与成对同台按层级深浅排序。
+        if overflow == 1:
+            return first_ok(singles) or first_ok(pairs)
+        return first_ok(singles + pairs) or first_ok(pairs)
+
+    overflow = len(entries) - limit
+    while overflow > 0:
+        # 三档：安全的新增 → 安全的原有 → 不安全但动不到评分项章节的新增。
+        # 「不安全的原有」不设档——宁可走下面的兜底并如实说明，也不主动制造连锁。
+        victims = (
+            pick_victims(True, True) or pick_victims(False, True)
+            or pick_victims(True, False, acceptable=tolerable)
+        )
+        if victims is None:
+            break
+        take(victims)
+        overflow -= len(victims)
+    tail_cut = False
+    remaining = [index for index, keep in enumerate(kept) if keep]
+    if len(remaining) > limit:
+        # 剩下的候选都会伤及原有章节（名额实在不够）：退回去掉排在最后的非保护章节。
+        # 这时「少一个原有小节」已是不可避免的代价，如实记进取舍清单并说明。
+        tail_cut = True
+        for index in [index for index in reversed(remaining) if not protected[index]][: len(remaining) - limit]:
+            kept[index] = False
+            dropped.append(_spec_node_title(entries[index]))
+    if report is not None:
+        report.overflow = len(entries) - limit
+        report.dropped_titles = dropped
+        report.tail_cut = tail_cut
+        report.dropped_added = dropped_added
+    return [raw for index, raw in enumerate(entries) if kept[index]]
 
 
 _CHART_PLAN_LABELS = {
@@ -2221,10 +2618,20 @@ async def generate_questionnaire_round(
     return normalize_questionnaire(payload)
 
 
-async def _generate_spec_once(llm: WizardLLM, user_prompt: str) -> list[dict[str, Any]]:
+async def _generate_spec_once(
+    llm: WizardLLM,
+    user_prompt: str,
+    *,
+    protected_keys: Sequence[str] = (),
+    report: SpecFitReport | None = None,
+) -> list[dict[str, Any]]:
     payload = await llm.generate_json(SPEC_SYSTEM_PROMPT, user_prompt)
     nodes = payload if isinstance(payload, list) else payload.get("outline") if isinstance(payload, dict) else None
-    return normalize_spec(nodes if isinstance(nodes, list) else [])
+    # 超上限先取舍再归一——normalize_spec 内部的 V1 内核会按位置截尾（fit_spec_nodes_to_limit）
+    fitted = fit_spec_nodes_to_limit(
+        nodes if isinstance(nodes, list) else [], protected_keys=protected_keys, report=report
+    )
+    return normalize_spec(fitted)
 
 
 async def generate_spec(
@@ -2236,12 +2643,14 @@ async def generate_spec(
     generation_options: dict[str, Any] | None = None,
     time_budget_seconds: float | None = None,
     toc_reference_text: str = "",
+    report: SpecFitReport | None = None,
 ) -> list[dict[str, Any]]:
     """Spec 生成；首轮平级劣化（见 is_flat_degraded_spec）且时间预算够时带纠正指令重试一次。
 
     重试结果只有真正多级时才替换首轮；重试仍平级或抛错都保留首轮可用结果（用户可手工/AI 修订）。
     toc_reference_text（23 号 O7）：历史标书目录参照块（build_toc_reference_block 产物），
     为空时占位替换为空串、模板行为与存量一致；注入后 is_flat_degraded_spec 劣化判据照常生效。
+    report（出参，可选）：最终采纳那一轮的超上限取舍记录（被去掉的章节），供接口层告知用户。
     """
     user_prompt = (
         SPEC_USER_TEMPLATE.replace(
@@ -2251,11 +2660,19 @@ async def generate_spec(
         .replace("__GENERATION_CONSTRAINTS__", build_generation_constraints_text(generation_options))
         .replace("__MATERIAL_INDEX__", material_index_text or "（无素材）")
         .replace("__TOC_REFERENCE__", toc_reference_text or "")
-        .replace("__MAX_NODES__", str(OUTLINE_MAX_NODES))
+        .replace("__MAX_NODES__", str(SPEC_PLAN_MAX_NODES))
         .replace("__OUTLINE_DEPTH__", str(_outline_depth_of(generation_options)))
     )
     started = time.monotonic()
-    spec = await _generate_spec_once(llm, user_prompt)
+    # 每一轮各自记取舍，最终采纳哪一轮就用哪一轮的记录
+    protected_keys = scoring_protection_keys(analysis)
+
+    async def run_pass(prompt: str) -> tuple[list[dict[str, Any]], SpecFitReport]:
+        pass_report = SpecFitReport()
+        spec = await _generate_spec_once(llm, prompt, protected_keys=protected_keys, report=pass_report)
+        return spec, pass_report
+
+    spec, fit_report = await run_pass(user_prompt)
     if not spec:
         raise RuntimeError("Spec 生成结果为空，请重试")
     if is_flat_degraded_spec(spec):
@@ -2268,14 +2685,14 @@ async def generate_spec(
         else:
             logger.warning("bid-wizard spec is flat (%d nodes, all level=1); retrying once with correction", len(spec))
             try:
-                retried = await _generate_spec_once(
-                    llm, user_prompt + SPEC_FLAT_RETRY_ADDENDUM.replace("__FLAT_COUNT__", str(len(spec)))
+                retried, retried_report = await run_pass(
+                    user_prompt + SPEC_FLAT_RETRY_ADDENDUM.replace("__FLAT_COUNT__", str(len(spec)))
                 )
             except Exception as exc:  # 重试失败不能丢掉首轮可用结果
                 logger.warning("bid-wizard spec flat-retry failed, keeping first pass: %s", exc)
-                retried = []
+                retried, retried_report = [], fit_report
             if retried and not is_flat_degraded_spec(retried):
-                spec = retried
+                spec, fit_report = retried, retried_report
             elif retried:
                 logger.warning("bid-wizard spec flat-retry still flat (%d nodes); keeping first pass", len(retried))
     # 评分覆盖重试（2026-10-25 复盘轮）：技术类评分项零响应时点名漏项重试一次
@@ -2300,14 +2717,14 @@ async def generate_spec(
                     for item in uncovered[:10]
                 )
                 try:
-                    retried = await _generate_spec_once(
-                        llm, user_prompt + _SPEC_COVERAGE_RETRY_ADDENDUM.replace("__UNCOVERED_ITEMS__", items_text)
+                    retried, retried_report = await run_pass(
+                        user_prompt + _SPEC_COVERAGE_RETRY_ADDENDUM.replace("__UNCOVERED_ITEMS__", items_text)
                     )
                 except Exception as exc:
                     logger.warning("bid-wizard spec coverage-retry failed, keeping first pass: %s", exc)
-                    retried = []
+                    retried, retried_report = [], fit_report
                 if retried and len(gate_blocking_scoring_items(retried, analysis)) < len(uncovered):
-                    spec = retried
+                    spec, fit_report = retried, retried_report
                 elif retried:
                     logger.warning(
                         "bid-wizard spec coverage-retry not better (%d -> %d uncovered); keeping first pass",
@@ -2340,18 +2757,81 @@ async def generate_spec(
                 "章节总数与总字数区间、其余规则不变。"
             )
             try:
-                retried = merge_single_child_spec(await _generate_spec_once(llm, user_prompt + depth_addendum))
+                candidate, retried_report = await run_pass(user_prompt + depth_addendum)
+                retried = merge_single_child_spec(candidate)
             except Exception as exc:  # 重试失败保留首轮
                 logger.warning("bid-wizard spec depth-retry failed, keeping first pass: %s", exc)
-                retried = []
+                retried, retried_report = [], fit_report
             if retried and spec_max_level(retried) > first_max:
-                spec = retried
+                spec, fit_report = retried, retried_report
             elif retried:
                 logger.warning(
                     "bid-wizard spec depth-retry not deeper (%d -> %d); keeping first pass",
                     first_max, spec_max_level(retried),
                 )
+    if fit_report.dropped_titles:
+        logger.warning(
+            "bid-wizard spec exceeded %d nodes by %d; dropped %s",
+            OUTLINE_MAX_NODES, fit_report.overflow, "、".join(fit_report.dropped_titles)[:300],
+        )
+    if report is not None:
+        report.adopt(fit_report)
     return apply_generation_options_to_spec(spec, generation_options)
+
+
+def revise_spec_context(current_spec: list[dict[str, Any]]) -> str:
+    """AI 修改的「当前大纲」上下文：完整 JSON；超预算抛 ValueError（文案可直接给用户）。
+
+    修订是整份重写协议——模型看不到的章节带不回来，喂半份大纲等于默许它丢章节
+    （2026-11-25 生产工单：被截掉的 6 个节点每次修订都被模型凭印象重写）。
+    """
+    text = json.dumps(current_spec, ensure_ascii=False)
+    if len(text) > REVISE_SPEC_CONTEXT_MAX_CHARS:
+        raise ValueError(revise_spec_too_large_message())
+    return text
+
+
+def revise_quota_note(current_spec: list[dict[str, Any]]) -> str:
+    """大纲离章节上限不远时给模型的配额说明；余量充足时返回空串（prompt 不变）。
+
+    真实模型实测：措辞里写「把相近的现有小节合并」，模型在名额够用的情况下也主动重组了
+    6 个原有小节——修订不该动用户没要求动的结构，所以合并只能是名额不够时的最后手段。
+    """
+    if OUTLINE_MAX_NODES - len(current_spec) > REVISE_QUOTA_NOTE_HEADROOM:
+        return ""
+    return (
+        "\n章节配额（系统限制）：当前大纲共 %d 个章节，上限 %d 个——修订后的章节总数不得超过 %d 个。"
+        "现有章节尽量原样保留、保持原有结构；新增内容每个主题只设一个章节，不要为新章节展开子小节。"
+        "只有按此仍会超出上限时，才把内容相近的现有同级小节合并成一个章节（合并后的章节摘要须完整"
+        "吸收被合并小节的要点，不得丢失内容）；不得直接删除现有章节。\n"
+        % (len(current_spec), OUTLINE_MAX_NODES, OUTLINE_MAX_NODES)
+    )
+
+
+def revise_scoring_note(current_spec: list[dict[str, Any]], analysis: dict[str, Any] | None) -> str:
+    """评分台账里尚未被大纲响应的技术评分项，提醒模型原样点名。
+
+    覆盖判定是字面匹配（章节标题/摘要里出现评分项原文）。生成提示词的规则 7 早就要求
+    「标题照抄台账原文不得改写」，修订提示词里却没有——真实模型实测：让它补「响应文件制作」
+    的章节，它起名「响应文件编制…」，章节补上了门禁却照样拦。不设满额条件：任何大纲上
+    让模型补评分项章节都可能改写名称。已响应的评分项不提，免得模型重复补章。
+    """
+    missing = [
+        item["title"]
+        for item in uncovered_scoring_items(current_spec, scoring_items_of(analysis))
+    ]
+    if not missing:
+        return ""
+    return (
+        "\n\n尚未被大纲响应的技术评分项（如本次指令涉及，请为它们各安排一个章节，并在章节标题或摘要末尾"
+        "原样写出评分项名称——格式「响应得分点：<评分项名称>」，名称须与下例逐字一致，不得改写）：\n"
+        + "\n".join("- 响应得分点：%s" % title for title in missing[:15])
+    )
+
+
+def _spec_node_title_key(node: dict[str, Any]) -> str:
+    """节点标题的匹配键（去编号前缀、去空白标点）——用于认出修订输出里的原有章节。"""
+    return _norm_match_key(_strip_numeric_title_prefix(str(node.get("title") or "").strip()))
 
 
 async def revise_spec(
@@ -2360,21 +2840,43 @@ async def revise_spec(
     current_spec: list[dict[str, Any]],
     instruction: str,
     generation_options: dict[str, Any] | None = None,
+    analysis: dict[str, Any] | None = None,
+    report: SpecFitReport | None = None,
 ) -> list[dict[str, Any]]:
+    """按自然语言指令修订大纲（整份重写）。analysis 用于取舍时保护响应评分项的章节；
+    report（出参，可选）记录：修订结果超上限时被去掉的章节、不再独立成章的原有章节。"""
     user_prompt = (
-        REVISE_USER_TEMPLATE.replace(
-            "__CURRENT_SPEC__", json.dumps(current_spec, ensure_ascii=False)[:SPEC_CONTEXT_MAX_CHARS]
-        )
+        REVISE_USER_TEMPLATE.replace("__CURRENT_SPEC__", revise_spec_context(current_spec))
         .replace("__GENERATION_CONSTRAINTS__", build_generation_constraints_text(generation_options))
-        .replace("__INSTRUCTION__", (instruction or "").strip()[:2_000])
+        .replace("__QUOTA_NOTE__", revise_quota_note(current_spec))
+        # 评分项提醒紧跟用户指令，文本自带前后的换行；没有时提示词与加入该提醒之前逐字节一致
+        .replace(
+            "__INSTRUCTION__",
+            (instruction or "").strip()[:2_000] + revise_scoring_note(current_spec, analysis),
+        )
     )
     payload = await llm.generate_json(REVISE_SYSTEM_PROMPT, user_prompt)
     nodes = payload if isinstance(payload, list) else payload.get("outline") if isinstance(payload, dict) else None
-    spec = normalize_spec(nodes if isinstance(nodes, list) else [])
+    # 超上限先取舍再归一（同生成）：满额大纲上新增的章节若交给 V1 内核截尾会被整段丢掉
+    current_title_keys = {_spec_node_title_key(node) for node in current_spec}
+    fitted = fit_spec_nodes_to_limit(
+        nodes if isinstance(nodes, list) else [],
+        protected_keys=scoring_protection_keys(analysis),
+        is_added=lambda raw: _spec_node_title_key(raw) not in current_title_keys,
+        report=report,
+    )
+    spec = normalize_spec(fitted)
     if not spec:
         raise RuntimeError("Spec 修订结果为空，请重试")
     # AI 修订同样脱「独生章节」（2026-11-19）：修订指令容易产生单节点层级
     spec = merge_single_child_spec(spec)
+    if report is not None:
+        # 系统取舍已去掉的不再重复报（取舍说明里已点名）
+        dropped_keys = {_norm_match_key(title) for title in report.dropped_titles}
+        report.merged_titles = [
+            title for title in revise_merged_titles(current_spec, spec)
+            if _norm_match_key(title) not in dropped_keys
+        ]
     return apply_generation_options_to_spec(spec, generation_options)
 
 

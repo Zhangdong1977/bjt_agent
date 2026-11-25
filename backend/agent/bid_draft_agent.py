@@ -32,7 +32,9 @@ from mini_agent.schema import Message
 logger = logging.getLogger(__name__)
 
 ANALYSIS_CONTEXT_MAX_CHARS = 120_000
-OUTLINE_MAX_NODES = 60
+# 大纲章节总数上限（含子章节），与 AI编标向导共用。2026-11-25 自 60 调到 120：V1 的生成提示词
+# 仍按「不超过 60 个章节」规划，这里只放宽归一时的截尾线——模型偶发超出的章节不再被静默丢弃。
+OUTLINE_MAX_NODES = 120
 OUTLINE_CONTEXT_MAX_CHARS = 4_000
 ANALYSIS_JSON_MAX_CHARS = 8_000
 SECTION_RESULT_MAX_CHARS = 24_000

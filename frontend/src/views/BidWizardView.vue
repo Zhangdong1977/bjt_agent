@@ -52,6 +52,15 @@ import {
   GENERATION_WORD_COUNT_PRESETS,
   GENERATION_OUTLINE_DEPTH_CHOICES,
   OUTLINE_DEPTH_DEFAULT,
+  OUTLINE_MAX_NODES,
+  SPEC_ARTICLE_COUNT_MAX,
+  SPEC_ARTICLE_COUNT_MIN,
+  SPEC_CHARTS_MAX,
+  SPEC_LEVEL_MAX,
+  SPEC_SUMMARY_MAX_CHARS,
+  SPEC_TEXT_COUNT_MAX,
+  SPEC_TEXT_COUNT_MIN,
+  SPEC_TITLE_MAX_CHARS,
   type GenerationOptions,
   type GenerationPart,
   type CapabilityStance,
@@ -1682,6 +1691,19 @@ const specDirty = ref(false);
 const reviseInstruction = ref("");
 const collapsedUids = ref<Set<number>>(new Set());
 const openDetailUid = ref<number | null>(null);
+// 大纲区动作的出错原因就近显示（页顶 pageError 在窄任务面板里常滚出视野，反馈⑨教训）：
+// 保存/生成/AI 修改出错显示在工具栏下，确认大纲出错显示在「下一步」按钮上方
+const specActionError = ref("");
+const specErrorAt = ref<"toolbar" | "actions">("toolbar");
+// 生成/AI 修改的响应带回的超上限取舍说明（不落库，下一次大纲操作时清掉）
+const specNotice = ref("");
+const specAtLimit = computed(() => specNodes.value.length >= OUTLINE_MAX_NODES);
+const specLimitHint = `大纲最多 ${OUTLINE_MAX_NODES} 个章节（含子章节），请先删除或合并现有章节`;
+
+/** 「加子章」置灰的原因；空串=可加（已满额或已到最深层级）。 */
+function addChildDisabledReason(level: number): string {
+  return level >= SPEC_LEVEL_MAX ? `目录最多 ${SPEC_LEVEL_MAX} 级` : specAtLimit.value ? specLimitHint : "";
+}
 
 const canConfirmSpec = computed(() =>
   Boolean(specNodes.value.length && !wizard.value?.spec_stale),
@@ -1797,10 +1819,12 @@ function toggleDetail(uid: number) {
 }
 
 function addNode(afterIndex: number, level: number) {
+  if (specAtLimit.value) return;
   const node: EditableSpecNode = {
     node_id: "",
     title: "新章节",
-    level: Math.max(1, level),
+    // 「加子章」可能超出后端允许的最深层级（按钮已置灰，这里兜底）
+    level: Math.min(SPEC_LEVEL_MAX, Math.max(1, level)),
     summary: "",
     article_count: 2,
     text_count: 400,
@@ -1810,6 +1834,22 @@ function addNode(afterIndex: number, level: number) {
   specNodes.value.splice(afterIndex + 1, 0, node);
   openDetailUid.value = node._uid;
   markSpecDirty();
+}
+
+/** 段落数/每段字数失焦时收进后端允许的范围（越界的值保存会被拒）。用 blur 而非 change：
+ *  v-model.number 自己监听 change，同一个事件里钳制会被它写回原值。 */
+function clampSpecCount(
+  node: WizardSpecNode,
+  field: "article_count" | "text_count",
+  min: number,
+  max: number,
+) {
+  const numeric = Number(node[field]);
+  const clamped = Number.isFinite(numeric) ? Math.min(max, Math.max(min, Math.round(numeric))) : min;
+  if (node[field] !== clamped) {
+    node[field] = clamped;
+    markSpecDirty();
+  }
 }
 
 /** 删除整个子树（父章连子章一起删，避免旧实现残留深层级子章挂错父级）。 */
@@ -1934,19 +1974,38 @@ function onSpecDrop(targetIndex: number, event: DragEvent) {
 
 function addChart(node: WizardSpecNode) {
   if (!node.charts) node.charts = [];
+  if (node.charts.length >= SPEC_CHARTS_MAX) return; // 每章图表上限（按钮已置灰，这里兜底）
   node.charts.push({ type: "table", title: "新图表", points: "" });
   markSpecDirty();
+}
+
+/** 大纲区动作统一入口：清掉上一次的就近提示；出错时把原因在大纲按钮旁再显示一份。 */
+async function runSpecAction(
+  name: string,
+  errorAt: "toolbar" | "actions",
+  action: () => Promise<void>,
+): Promise<void> {
+  specActionError.value = "";
+  specErrorAt.value = errorAt;
+  pageError.value = "";
+  const completed = await withBusy(name, action);
+  if (!completed) specActionError.value = pageError.value;
 }
 
 function onGenerateSpec() {
   if (!wizard.value) return;
   if (wizard.value.requirements === null) {
-    pageError.value = "请先完成需求确认（保存 AI 提问的回答）";
+    specActionError.value = "请先完成需求确认（保存 AI 提问的回答）";
+    specErrorAt.value = "toolbar";
+    pageError.value = specActionError.value;
     return;
   }
-  void withBusy("spec", async () => {
+  specNotice.value = "";
+  void runSpecAction("spec", "toolbar", async () => {
     // 目录层数随生成就地提交（2026-11-19）：步骤三 chip 选择合并落库进生成要求，本轮即生效
     wizard.value = await generateSpec(wizard.value!.id, genOptions.outline_depth);
+    // 章节超上限被取舍时，后端会说明去掉了哪些章节
+    specNotice.value = wizard.value.spec_notice || "";
     loadSpecFromWizard();
     loadGenerationOptionsFromWizard();
   });
@@ -1955,8 +2014,9 @@ function onGenerateSpec() {
 function onReviseSpec() {
   if (!wizard.value || !reviseInstruction.value.trim()) return;
   // busy 名与生成区分开：状态条文案随动作而定（生成=编排结构，修订=按指令改结构）
-  void withBusy("specRevise", async () => {
+  void runSpecAction("specRevise", "toolbar", async () => {
     wizard.value = await apiReviseSpec(wizard.value!.id, reviseInstruction.value.trim());
+    specNotice.value = wizard.value.spec_notice || "";
     loadSpecFromWizard();
     reviseInstruction.value = "";
   });
@@ -1964,39 +2024,16 @@ function onReviseSpec() {
 
 function onRollbackSpec() {
   if (!wizard.value) return;
-  void withBusy("spec", async () => {
+  void runSpecAction("spec", "toolbar", async () => {
     wizard.value = await apiRollbackSpec(wizard.value!.id);
+    specNotice.value = "";
     loadSpecFromWizard();
   });
 }
 
-function onSaveSpec() {
-  if (!wizard.value || !specNodes.value.length) return;
-  void withBusy("spec", async () => {
-    const payload = specNodes.value.map((node) => ({
-      title: node.title,
-      level: node.level,
-      summary: node.summary || null,
-      article_count: node.article_count || 2,
-      text_count: node.text_count || 400,
-      charts: node.charts,
-    })) as WizardSpecNode[];
-    wizard.value = await apiSaveSpec(wizard.value!.id, payload);
-    loadSpecFromWizard();
-  });
-}
-
-function onConfirmSpec() {
-  if (!wizard.value) return;
-  void withBusy("spec", async () => {
-    if (specDirty.value) await onSaveSpecInner();
-    wizard.value = await confirmSpec(wizard.value!.id);
-    wizard.value = await updateWizardStage(wizard.value!.id, "writing");
-  });
-}
-
-async function onSaveSpecInner() {
-  const payload = specNodes.value.map((node) => ({
+/** 保存载荷：逐字段映射（_uid 等前端状态不提交）。 */
+function buildSpecPayload(): WizardSpecNode[] {
+  return specNodes.value.map((node) => ({
     title: node.title,
     level: node.level,
     summary: node.summary || null,
@@ -2004,7 +2041,27 @@ async function onSaveSpecInner() {
     text_count: node.text_count || 400,
     charts: node.charts,
   })) as WizardSpecNode[];
-  wizard.value = await apiSaveSpec(wizard.value!.id, payload);
+}
+
+function onSaveSpec() {
+  if (!wizard.value || !specNodes.value.length) return;
+  void runSpecAction("spec", "toolbar", async () => {
+    await onSaveSpecInner();
+  });
+}
+
+function onConfirmSpec() {
+  if (!wizard.value) return;
+  void runSpecAction("spec", "actions", async () => {
+    if (specDirty.value) await onSaveSpecInner();
+    wizard.value = await confirmSpec(wizard.value!.id);
+    wizard.value = await updateWizardStage(wizard.value!.id, "writing");
+  });
+}
+
+async function onSaveSpecInner() {
+  wizard.value = await apiSaveSpec(wizard.value!.id, buildSpecPayload());
+  specNotice.value = ""; // 手工保存不做取舍，上一次的取舍说明不再适用
   loadSpecFromWizard();
 }
 
@@ -3102,6 +3159,8 @@ function resetLocalState() {
   qaHistory.value = [];
   specNodes.value = [];
   specDirty.value = false;
+  specActionError.value = "";
+  specNotice.value = "";
   reviseInstruction.value = "";
   selectedNodes.value = new Set();
   pickCollapsed.value = new Set();
@@ -3979,6 +4038,7 @@ onUnmounted(() => {
             <div v-else-if="indexingMaterials.length" class="status-row">
               <StatusDot tone="waiting">{{ indexingSummary(indexingMaterials) }}；生成的大纲暂不包含这些素材，建议索引完成后再生成</StatusDot>
             </div>
+            <p v-if="specActionError && specErrorAt === 'toolbar'" class="spec-inline-error" role="alert">{{ specActionError }}</p>
           </template>
           <template v-else>
             <div class="spec-toolbar">
@@ -3989,10 +4049,20 @@ onUnmounted(() => {
                 <button type="button" class="ghost" @click="setAllCollapsed(true)">全部收起</button>
                 <span v-if="specDirty" class="dirty-tip">有未保存的修改</span>
               </div>
-              <span class="spec-stat" :title="specWordTarget ? '字数目标来自需求确认阶段的生成要求；仅作对照，不强制' : ''">
-                <template v-if="specWordTarget">目标 {{ formatWordCount(specWordTarget) }}<template v-if="specScopeLabel">（{{ specScopeLabel }}）</template> · </template>{{ specNodes.length }} 章 · 当前约 {{ formatWordCount(specTotalWords) }}
+              <span
+                class="spec-stat"
+                :class="{ 'at-limit': specAtLimit }"
+                :title="specAtLimit ? specLimitHint : '字数目标来自需求确认阶段的生成要求；仅作对照，不强制'"
+              >
+                <template v-if="specWordTarget">目标 {{ formatWordCount(specWordTarget) }}<template v-if="specScopeLabel">（{{ specScopeLabel }}）</template> · </template>{{ specNodes.length }}/{{ OUTLINE_MAX_NODES }} 章 · 当前约 {{ formatWordCount(specTotalWords) }}
               </span>
             </div>
+            <p v-if="specActionError && specErrorAt === 'toolbar'" class="spec-inline-error" role="alert">{{ specActionError }}</p>
+            <div v-if="specNotice" class="spec-notice" role="status">
+              <!-- 系统取舍与 AI 合并是两件事（后端用换行分段），分行显示 -->
+              <p v-for="(part, index) in specNotice.split('\n')" :key="index">{{ part }}</p>
+            </div>
+            <p v-else-if="specAtLimit" class="spec-at-limit">大纲已达 {{ OUTLINE_MAX_NODES }} 个章节上限，不能再添加章节；如需新增，请先删除或合并现有章节。</p>
             <div class="spec-revise">
               <input
                 v-model="reviseInstruction"
@@ -4040,6 +4110,7 @@ onUnmounted(() => {
                   <input
                     v-model="row.node.title"
                     class="spec-title"
+                    :maxlength="SPEC_TITLE_MAX_CHARS"
                     @input="markSpecDirty"
                     @focus="openDetailUid = row.uid"
                   >
@@ -4049,8 +4120,8 @@ onUnmounted(() => {
                   <span class="row-actions">
                     <button type="button" class="link-btn" title="上移（含子树）" @click="moveNode(row.index, -1)">↑</button>
                     <button type="button" class="link-btn" title="下移（含子树）" @click="moveNode(row.index, 1)">↓</button>
-                    <button type="button" class="link-btn" @click="addNode(subtreeEndOf(row.index), row.node.level + 1)">加子章</button>
-                    <button type="button" class="link-btn" @click="addNode(subtreeEndOf(row.index), row.node.level)">加同级</button>
+                    <button type="button" class="link-btn" :disabled="Boolean(addChildDisabledReason(row.node.level))" :title="addChildDisabledReason(row.node.level)" @click="addNode(subtreeEndOf(row.index), row.node.level + 1)">加子章</button>
+                    <button type="button" class="link-btn" :disabled="specAtLimit" :title="specAtLimit ? specLimitHint : ''" @click="addNode(subtreeEndOf(row.index), row.node.level)">加同级</button>
                     <button type="button" class="link-btn danger" @click="removeNode(row.index)">删</button>
                     <button type="button" class="link-btn" @click="toggleDetail(row.uid)">{{ openDetailUid === row.uid ? "收起" : "编辑" }}</button>
                   </span>
@@ -4060,12 +4131,13 @@ onUnmounted(() => {
                     v-model="row.node.summary"
                     class="spec-summary"
                     rows="2"
+                    :maxlength="SPEC_SUMMARY_MAX_CHARS"
                     placeholder="本章摘要（写作纲领：回应什么、引用哪些素材）"
                     @input="markSpecDirty"
                   />
                   <div class="spec-meta">
-                    <label>段落数 <input v-model.number="row.node.article_count" type="number" min="1" max="8" @input="markSpecDirty"></label>
-                    <label>每段字数 <input v-model.number="row.node.text_count" type="number" min="100" max="3000" step="50" @input="markSpecDirty"></label>
+                    <label>段落数 <input v-model.number="row.node.article_count" type="number" min="1" max="8" @input="markSpecDirty" @blur="clampSpecCount(row.node, 'article_count', SPEC_ARTICLE_COUNT_MIN, SPEC_ARTICLE_COUNT_MAX)"></label>
+                    <label>每段字数 <input v-model.number="row.node.text_count" type="number" min="100" max="3000" step="50" @input="markSpecDirty" @blur="clampSpecCount(row.node, 'text_count', SPEC_TEXT_COUNT_MIN, SPEC_TEXT_COUNT_MAX)"></label>
                   </div>
                   <!-- 配图=否（决策 41）：隐藏图表编辑入口；后端保存时同样强制清空 -->
                   <template v-if="specChartsEnabled">
@@ -4086,13 +4158,14 @@ onUnmounted(() => {
                         <button type="button" class="link-btn danger" @click="row.node.charts?.splice(chartIndex, 1); markSpecDirty()">删</button>
                       </div>
                     </div>
-                    <button type="button" class="link-btn" @click="addChart(row.node)">＋图表计划</button>
+                    <button type="button" class="link-btn" :disabled="(row.node.charts?.length || 0) >= SPEC_CHARTS_MAX" :title="(row.node.charts?.length || 0) >= SPEC_CHARTS_MAX ? `每章最多规划 ${SPEC_CHARTS_MAX} 个图表` : ''" @click="addChart(row.node)">＋图表计划</button>
                   </template>
                   <p v-else class="hint" style="margin:4px 0 0">生成要求已选择「不配图」：本章不规划图表，正文全部以文字表达。</p>
                 </div>
               </div>
             </div>
           </template>
+          <p v-if="specNodes.length && specActionError && specErrorAt === 'actions'" class="spec-inline-error" style="margin:10px 0 0" role="alert">{{ specActionError }}</p>
         </div>
         <div v-if="specNodes.length" class="stage-actions">
           <button type="button" class="ghost" :disabled="Boolean(busy)" @click="gotoStage(1)">上一步</button>
@@ -4541,6 +4614,7 @@ onUnmounted(() => {
 .material-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
 .material-row,.section-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border:1px solid #f0f0f0;border-radius:7px}
 .link-btn{border:0;background:transparent;color:#1677ff;cursor:pointer;padding:0 2px;font-size:12px}
+.link-btn:disabled{color:#bfbfbf;cursor:not-allowed}
 /* 2026-10-25 按键优化：成稿动作行——主流程按钮组 + 次要链接 + 破坏性操作右置隔开 */
 .writing-tools{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin:2px 0 8px}
 .flow-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
@@ -4640,6 +4714,12 @@ button.ghost:disabled{opacity:.5;cursor:not-allowed}
 .spec-row:hover .row-actions,.spec-node.open .row-actions{display:flex}
 .spec-detail{margin:0 8px 8px 46px;border-top:1px dashed #e8e8e8;padding:8px 2px 0}
 .spec-stat{color:#999;font-size:12px;line-height:1.5}
+.spec-stat.at-limit{color:#d46b08;font-weight:600}
+/* 大纲区就近提示（2026-11-25）：出错原因 / 超上限取舍说明 / 满额提示 */
+.spec-inline-error{margin:0 0 10px;padding:8px 12px;border:1px solid #ffccc7;border-radius:7px;background:#fff1f0;color:#c23b3b;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.spec-notice,.spec-at-limit{margin:0 0 10px;padding:8px 12px;border:1px solid #ffd591;border-radius:7px;background:#fff7e6;color:#ad6800;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.spec-notice p{margin:0}
+.spec-notice p+p{margin-top:6px}
 .spec-summary{margin:7px 0 5px;resize:vertical}
 .spec-meta{display:flex;gap:16px;color:#777;font-size:12px;align-items:center}
 .spec-meta input{width:70px;border:1px solid #e5e5e5;border-radius:5px;padding:3px 5px;margin-left:4px}

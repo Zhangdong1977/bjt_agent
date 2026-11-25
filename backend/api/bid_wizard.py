@@ -15,10 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
+from backend.agent.bid_draft_agent import OUTLINE_MAX_NODES
 from backend.api.bid_draft import _node_sort_key
 from backend.api.deps import CurrentUser, DBSession
 from backend.agent.bidfig import render_bidfig_fences
@@ -74,10 +75,15 @@ router = APIRouter(prefix="/bid-wizard", tags=["Bid Wizard"])
 
 _STAGE_ORDER = {"material": 0, "requirement": 1, "outline": 2, "writing": 3}
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
-_QA_TIMEOUT_SECONDS = 120  # 轻交互（AI 修订 / 追问 / 反问）
+_QA_TIMEOUT_SECONDS = 120  # 轻交互（追问 / 反问）
 # 重交互（解读 / 问卷 / Spec 生成）：2026-09-09 联调实测，9 份素材索引 + 11k 解读
 # 的问卷生成在 TokenHub 上 >120s，被一刀切超时打成「AI 处理超时」——按动作分级放宽。
 _QA_HEAVY_TIMEOUT_SECONDS = 300
+# AI 修改是整份重写：输出时长随大纲章数增长，思考长度另算（真实模型实测：60 章 49~90s、
+# 118 章 58s；思考长的时候 60 章也会冲破 120s——2026-11-25 生产工单里就有一次 504）。
+# 章节上限调到 120 后按当前大纲章数给预算，封顶取重交互预算。
+_SPEC_REVISE_BASE_SECONDS = 60
+_SPEC_REVISE_SECONDS_PER_NODE = 2.0
 # 「额外的需求」问答历史上限（决策 43）：超出丢最旧，防向导行 JSON 无界膨胀
 _QA_HISTORY_MAX = 50
 # 默认项目名「标书生成 YYYY-MM-DD」（决策 26：仍是默认名时，传招标文件后自动改用文件名）。
@@ -86,6 +92,12 @@ _DEFAULT_PROJECT_NAME_RE = re.compile(r"^(?:标书生成|AI编标) \d{4}-\d{2}-\
 
 
 # ------------------------------------------------------------------ helpers
+
+
+def _spec_revise_timeout_seconds(spec_size: int) -> int:
+    """AI 修改的时间预算（秒）：随当前大纲章数线性放宽，下限轻交互预算、上限重交互预算。"""
+    scaled = _SPEC_REVISE_BASE_SECONDS + _SPEC_REVISE_SECONDS_PER_NODE * max(0, spec_size)
+    return int(max(_QA_TIMEOUT_SECONDS, min(_QA_HEAVY_TIMEOUT_SECONDS, scaled)))
 
 
 async def _effective_access_mode(db: DBSession) -> str:
@@ -1521,13 +1533,40 @@ async def save_capability(
     return wizard
 
 
+async def _reject_spec_over_limit(request: Request) -> None:
+    """PUT /spec 的路由级前置校验：章节数超上限直接给可读的 422。
+
+    交给 Pydantic 报错的话，detail 是把整份大纲回显进去的错误数组（30KB），页面只能显示
+    「请求失败（422）」——2026-11-25 生产工单：用户照门禁提示加章节，2 分钟重试 30 次不知原因。
+    其余字段校验仍走 Pydantic 标准报错。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return  # 非法 JSON 交给 Pydantic 报标准校验错误
+    spec = payload.get("spec") if isinstance(payload, dict) else None
+    if isinstance(spec, list) and len(spec) > OUTLINE_MAX_NODES:
+        from backend.agent.bid_wizard_agent import outline_limit_message
+
+        raise HTTPException(status_code=422, detail=outline_limit_message(len(spec)))
+
+
+def _with_spec_notice(wizard: BidWizard, fit_report: SpecFitReport) -> WizardResponse:
+    """生成/修订的响应附上大纲取舍与合并的说明（spec_notice 只随本次响应下发、不落库）。"""
+    response = WizardResponse.model_validate(wizard)
+    response.spec_notice = "\n".join(
+        part for part in (fit_report.notice, fit_report.merged_notice) if part
+    ) or None
+    return response
+
+
 @router.post("/wizards/{wizard_id}/spec", response_model=WizardResponse)
 async def generate_spec(
     wizard_id: str,
     db: DBSession,
     current_user: CurrentUser,
     body: SpecGenerateRequest | None = None,
-) -> BidWizard:
+) -> WizardResponse:
     """同步微任务：编写需求 + 招标要素 + 素材索引 → Spec（目录/摘要/图表规划）。
 
     body.outline_depth（2026-11-19 目录层数）：步骤三生成前就地选层级，合并落库进
@@ -1548,7 +1587,10 @@ async def generate_spec(
         merged["generation_options"] = normalize_generation_options(options)
         wizard.requirements = merged
 
+    from backend.agent.bid_wizard_agent import SpecFitReport
+
     wizard_ref = wizard
+    fit_report = SpecFitReport()
 
     async def runner() -> list[dict[str, Any]]:
         from backend.agent.bid_wizard_agent import (
@@ -1572,6 +1614,7 @@ async def generate_spec(
             time_budget_seconds=_QA_HEAVY_TIMEOUT_SECONDS,
             # 历史模板素材（23 号 O7）：索引里带目录结构小节时注入大纲生成参照
             toc_reference_text=build_toc_reference_block(material_entries),
+            report=fit_report,
         )
 
     spec = await _run_qa_task(
@@ -1588,10 +1631,14 @@ async def generate_spec(
     wizard.spec_confirmed_at = None
     await db.commit()
     await db.refresh(wizard)
-    return wizard
+    return _with_spec_notice(wizard, fit_report)
 
 
-@router.put("/wizards/{wizard_id}/spec", response_model=WizardResponse)
+@router.put(
+    "/wizards/{wizard_id}/spec",
+    response_model=WizardResponse,
+    dependencies=[Depends(_reject_spec_over_limit)],
+)
 async def save_spec(
     wizard_id: str, body: SpecUpdate, db: DBSession, current_user: CurrentUser
 ) -> BidWizard:
@@ -1632,6 +1679,16 @@ async def revise_spec(
     current_spec = wizard.spec
     instruction = body.instruction
     wizard_ref = wizard
+    from backend.agent.bid_wizard_agent import SpecFitReport, revise_spec_context
+
+    try:
+        # 修订要看到完整大纲；装不下的在建任务行、调模型之前就拦下
+        revise_spec_context(current_spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    fit_report = SpecFitReport()
+    # 大纲越大、整份重写越久：预算按章数给，否则满额大纲的 AI 修改必然超时
+    revise_timeout = _spec_revise_timeout_seconds(len(current_spec))
 
     async def runner() -> list[dict[str, Any]]:
         from backend.agent.bid_wizard_agent import (
@@ -1640,22 +1697,26 @@ async def revise_spec(
             revise_spec as rev_spec,
         )
 
-        llm = WizardLLM(timeout=_QA_TIMEOUT_SECONDS)
+        llm = WizardLLM(timeout=revise_timeout)
         return await rev_spec(
             llm,
             current_spec=current_spec,
             instruction=instruction,
             generation_options=generation_options_of(wizard_ref.requirements),
+            analysis=wizard_ref.analysis if isinstance(wizard_ref.analysis, dict) else {},
+            report=fit_report,
         )
 
-    spec = await _run_qa_task(db, wizard, current_user, action="spec_revise", runner=runner)
+    spec = await _run_qa_task(
+        db, wizard, current_user, action="spec_revise", runner=runner, timeout_seconds=revise_timeout
+    )
     wizard.spec_previous = wizard.spec
     wizard.spec = spec
     wizard.spec_stale = False
     wizard.spec_confirmed_at = None
     await db.commit()
     await db.refresh(wizard)
-    return wizard
+    return _with_spec_notice(wizard, fit_report)
 
 
 @router.post("/wizards/{wizard_id}/spec/rollback", response_model=WizardResponse)
@@ -1685,23 +1746,15 @@ async def confirm_spec(wizard_id: str, db: DBSession, current_user: CurrentUser)
     # 评分覆盖硬门禁（2026-10-25 真实成稿复盘：技术类最高分项 12 分零章节响应、
     # 系统自知却放行到成稿）：未覆盖的技术类评分项（证书/资质类除外）阻断确认，
     # 写作前拦截＝费用止损；用户可通过「AI 修改」或手工补章节后重试。
-    from backend.agent.bid_wizard_agent import gate_blocking_scoring_items
+    from backend.agent.bid_wizard_agent import gate_blocking_scoring_items, spec_coverage_gate_message
 
     blocking = gate_blocking_scoring_items(
         wizard.spec, wizard.analysis if isinstance(wizard.analysis, dict) else {}
     )
     if blocking:
-        names = "、".join(
-            "「%s」%s" % (item.get("title") or "?", item.get("weight") or "")
-            for item in blocking[:5]
-        )
-        more = " 等 %d 项" % len(blocking) if len(blocking) > 5 else ""
         raise HTTPException(
             status_code=422,
-            detail=(
-                "大纲还没有任何章节响应技术类评分项 %s%s——请点「AI 修改」下达指令"
-                "（如：为技术规范书逐条应答增设专门章节），或手动添加对应章节后再确认" % (names, more)
-            ),
+            detail=spec_coverage_gate_message(blocking, len(wizard.spec)),
         )
     wizard.spec_confirmed_at = utc_now()
     await db.commit()

@@ -289,7 +289,7 @@ backend 不改框架源码，通过三个接缝组合出领域能力：
 
 ### 5.4 BidDraftAgent / bid_wizard —— 代码编排的生成管线
 
-**V1 BidDraftAgent**（`bid_draft_agent.py`）：文件头注释明言不走 Mini-Agent 循环。四阶段：`_analyze`（招标要素提取 JSON）→ `_build_outline`（大纲规范化：层级编号、剥重复前缀、clamp 段落数，上限 60 节）→ `_generate_section` 逐节撰写（产物做 markdown 围栏修复、每节 mermaid 上限 2 张）→ `_assemble` 拼装。写作红线内置于 prompt：**严禁虚构，事实空白写（请补充）**。
+**V1 BidDraftAgent**（`bid_draft_agent.py`）：文件头注释明言不走 Mini-Agent 循环。四阶段：`_analyze`（招标要素提取 JSON）→ `_build_outline`（大纲规范化：层级编号、剥重复前缀、clamp 段落数，上限 120 节——2026-11-25 自 60 调高，与 AI编标向导共用；V1 提示词仍按 60 规划）→ `_generate_section` 逐节撰写（产物做 markdown 围栏修复、每节 mermaid 上限 2 张）→ `_assemble` 拼装。写作红线内置于 prompt：**严禁虚构，事实空白写（请补充）**。
 
 **V2 AI 编标**（`bid_wizard_agent.py`，复用 V1 内核 import 而非复制）新增三件武器：
 

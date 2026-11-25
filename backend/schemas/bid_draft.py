@@ -5,7 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-OUTLINE_MAX_NODES = 60
+# 与内核 backend.agent.bid_draft_agent.OUTLINE_MAX_NODES 保持一致（test_bid_wizard_quality_gates 守护两处相等）
+OUTLINE_MAX_NODES = 120
 
 
 class OutlineNode(BaseModel):
