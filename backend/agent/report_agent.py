@@ -3,7 +3,11 @@
 设计要点：
 - 输入：TodoItem（各大类 check_items / result）+ ReviewResult（非合规 findings，
   评分类大类的合规项说明从 TodoItem.result 补充取）。
-- 统计、分组、废标风险评级全部由代码确定性计算，不依赖 LLM 算数：
+- 统计、分组、废标风险评级全部由代码确定性计算，不依赖 LLM 算数。
+  清单行可得时（doc 33 的 3.4）：高 = 存在涉废标、严重、且不是待确认的清单行；
+  中 = 有涉废标的待确认行，或严重项全部是待确认；低 = 没有涉废标行。
+  LLM 只写评级理由，不定等级（rejection_risk.level_source = "code"）。
+  拿不到清单行（或清单行没带这两个标记）时退回按风险条目的旧规则：
   高 = 存在涉及废标条款的严重风险；中 = 存在严重/重要风险但无废标相关；
   低 = 仅一般风险或无风险。
 - 一次 LLM 调用只负责三件事：
@@ -12,13 +16,18 @@
   3) 评分类大类（D001/D002/D003）的满分/预估得分提取。
 - LLM 失败 / 输出不合法 → 降级为规则聚合版（原文摘录截断，degraded=true），
   不向上抛异常，绝不阻塞审查主流程。
+- 汇总层（doc 29，services/review_consolidation）挂在编排入口里：
+  A 原子化 ∥ C1 评分台账 →（B 归组 ∥ C2 对账 ∥ 总体报告 LLM）→ 收尾，产出
+  整体修改清单（action_checklist）与预估评分表（score_table），随报告落到
+  overall_report（schema_version 2）。汇总层各部件独立降级，最坏退回
+  "一个不合规明细一行"的 P0 粒度，任何失败都不阻塞报告。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -26,6 +35,13 @@ from typing import Any, Callable, Optional
 from sqlalchemy import select
 
 from backend.services.llm_factory import create_llm_client
+from backend.services.review_consolidation.common import (
+    UNNAMED_CHECK_ITEM,
+    build_check_item_rows,
+    norm_name,
+    page_limit_from_counts,
+)
+from backend.utils.llm_json import parse_json_object as _parse_json
 
 from mini_agent.schema import Message
 
@@ -40,7 +56,8 @@ SEVERITY_ORDER = ("critical", "major", "minor")
 SEVERITY_LABELS = {"critical": "严重", "major": "重要", "minor": "一般"}
 _SEVERITY_RANK = {"critical": 3, "major": 2, "minor": 1}
 
-SCHEMA_VERSION = 1
+# 2 = 带 action_checklist / score_table；1 = 旧任务（前端据此走 P0 兜底）
+SCHEMA_VERSION = 2
 
 _REQUIREMENT_TRUNC = 200
 _ISSUE_TRUNC = 200
@@ -49,6 +66,12 @@ _SCORE_NOTE_TRUNC = 300
 _FALLBACK_PART_TRUNC = 50
 _FALLBACK_SUMMARY_MAX = 160
 _MAX_SCORE_EVIDENCE = 12
+# 清单行标题进总体报告输入时的单条长度与条数上限
+_ITEM_TITLE_TRUNC = 60
+_ITEM_TITLE_MAX = 5
+_ITEM_TITLES_TOTAL_MAX = 400
+# 同项目查台账复用时回看的最近任务数
+_LEDGER_REUSE_LOOKBACK = 5
 
 REPORT_SYSTEM_PROMPT = (
     "你是标书审查总体报告撰写专家。你的任务是汇总各检查大类的审查发现，"
@@ -79,6 +102,21 @@ __INPUT_JSON__
 2. rejection_judgments：仅对 severity=critical 且所属大类 rejection_by_rule=false 的风险项（id 取 risk_groups[].id）逐项判断——该风险对应的要求若不满足，是否会导致投标被否决/废标/无效（依据 requirement 中是否含"否决/废标/无效/不予受理"等后果表述，或属于未按要求签字盖章、报价超最高限价、资格证明材料缺失等典型废标情形）。涉及为 true，不涉及为 false。
 3. rejection_reason：针对全部严重风险与废标判定的总体结论，一句话说明是否触及废标条款及主要触发点；没有严重风险时说明整体风险水平。
 4. score_items：仅针对 is_scoring=true 的大类，从 score_evidence 的 note 文本中提取"满分分值/可得（预估）分值/损失分值"；full_score、estimated_score 为数字（确实提取不到填 null）；note 一句话说明得分/失分要点；没有评分类大类时输出空数组。"""
+
+# 清单行可得时，规则 3 换成这一条：等级由系统按清单判定，模型只写依据
+_LEVEL_FIXED_RULE = (
+    "3. rejection_reason：废标风险等级已由系统按修改清单判定为「__LEVEL__」，不需要你评定级、"
+    "也不要在理由里写等级高低。请用一句话说明这一等级的依据：__LEVEL_HINT__"
+    "只依据上面给出的风险项与清单标题，不添加输入里没有的问题。"
+)
+_LEVEL_HINTS = {
+    "高": "指出是哪几条已坐实的涉废标严重问题（引用其清单标题）导致判定为高。",
+    "中": "指出涉废标的问题目前都还需要人工确认，并列出其中最主要的一两条。",
+    "低": "说明本次发现的问题都不直接触及否决/废标条款，并概括最主要的风险。",
+}
+# 提示词里规则 3 / 规则 4 的行首标记（_replace_level_rule 按它们切片）
+_LEVEL_RULE_START = "3. rejection_reason："
+_SCORE_RULE_START = "4. score_items："
 
 
 # ---------------------------------------------------------------------------
@@ -113,24 +151,6 @@ def _rule_doc_label(name: str) -> str:
 def _normalize_severity(severity: Any) -> str:
     s = str(severity or "").lower()
     return s if s in SEVERITY_LABELS else "major"
-
-
-def _parse_json(content: str) -> Optional[dict]:
-    """解析 LLM 输出的 JSON 对象；容忍代码围栏与前后杂文，失败返回 None."""
-    text = (content or "").strip()
-    if not text:
-        return None
-    m = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
-    if m:
-        text = m.group(1)
-    start, end = text.find("{"), text.rfind("}")
-    if start >= 0 and end > start:
-        text = text[start:end + 1]
-    try:
-        data = json.loads(text)
-        return data if isinstance(data, dict) else None
-    except json.JSONDecodeError:
-        return None
 
 
 def _num_or_none(value: Any) -> Optional[float]:
@@ -171,12 +191,37 @@ def _score_evidence(todo: Any) -> list[dict]:
     return out[:_MAX_SCORE_EVIDENCE]
 
 
-def build_report_input(todos: list[Any], findings: list[Any]) -> dict:
+def _join_item_titles(titles: list[str]) -> str:
+    joined = "；".join(titles[:_ITEM_TITLE_MAX])
+    if len(titles) > _ITEM_TITLE_MAX:
+        joined += f"（等共 {len(titles)} 条）"
+    return joined[:_ITEM_TITLES_TOTAL_MAX]
+
+
+def build_report_input(
+    todos: list[Any],
+    findings: list[Any],
+    action_items: Optional[list] = None,
+) -> dict:
     """从 TodoItem / ReviewResult 组装 LLM 输入与确定性统计.
 
     风险项按"检查项"去重（同一检查项多条 finding 合为一组，取最重等级），
     与前端结果页 risk_item_count 的口径一致。
+
+    action_items 是汇总层的清单行（可选）。某个检查项有清单行时，风险组的
+    issue 用该组各行的标题拼接（每行 ≤60 字，最多 5 条），取代"说明前 200 字"；
+    同时把行键记到返回值的 item_keys（供涉废标回填，不进 LLM 输入）。
     """
+    titles_by_unit: dict[tuple[str, str], list[str]] = {}
+    keys_by_unit: dict[tuple[str, str], list[str]] = {}
+    if action_items is not None:
+        for row in action_items:
+            if not isinstance(row, dict) or not row.get("group_primary", True):
+                continue
+            unit = (str(row.get("rule_code") or ""), norm_name(row.get("check_item")))
+            titles_by_unit.setdefault(unit, []).append(str(row.get("title") or ""))
+            keys_by_unit.setdefault(unit, []).append(str(row.get("key") or ""))
+
     # 1) 非合规 findings → 按大类+检查项分组
     groups_by_category: dict[str, list[dict]] = {}
     identity_map: dict[tuple[str, str], dict] = {}
@@ -184,6 +229,7 @@ def build_report_input(todos: list[Any], findings: list[Any]) -> dict:
         if bool(_get(f, "is_compliant")):
             continue  # review_results 只存非合规，防御性过滤
         cat_name = _get(f, "rule_doc_name") or "未分类"
+        named = bool(_get(f, "check_item_name"))
         ident = _get(f, "check_item_name") or _get(f, "requirement_key") or ""
         if not ident:
             ident = f"req-{sum(len(v) for v in groups_by_category.values()) + 1}"
@@ -191,13 +237,26 @@ def build_report_input(todos: list[Any], findings: list[Any]) -> dict:
         severity = _normalize_severity(_get(f, "severity"))
         g = identity_map.get(key)
         if g is None:
+            titles: list[str] = []
+            unit_keys: list[str] = []
+            if action_items is not None:
+                unit = (
+                    _rule_doc_code(cat_name),
+                    norm_name(str(ident) if named else UNNAMED_CHECK_ITEM),
+                )
+                titles = titles_by_unit.get(unit, [])
+                unit_keys = keys_by_unit.get(unit, [])
             g = {
                 "id": None,  # 稍后统一编号
                 "severity": severity,
                 "check_item": _truncate(_get(f, "check_item_name"), _CHECK_ITEM_TRUNC),
                 "requirement": _truncate(_get(f, "requirement_content"), _REQUIREMENT_TRUNC),
-                "issue": _truncate(_get(f, "explanation"), _ISSUE_TRUNC),
+                "issue": (
+                    _join_item_titles(titles) if titles
+                    else _truncate(_get(f, "explanation"), _ISSUE_TRUNC)
+                ),
                 "count": 0,
+                "_item_keys": unit_keys if titles else [],
             }
             identity_map[key] = g
             groups_by_category.setdefault(cat_name, []).append(g)
@@ -245,9 +304,13 @@ def build_report_input(todos: list[Any], findings: list[Any]) -> dict:
     # 统一风险项编号（LLM 判定废标时的引用键），大类按编码字典序稳定排序
     categories.sort(key=lambda c: c["code"])
     dist = {sev: 0 for sev in SEVERITY_ORDER}
+    item_keys: dict[str, list[str]] = {}
     for cat in categories:
         for i, g in enumerate(cat["risk_groups"], start=1):
             g["id"] = f"{cat['code']}#{i}"
+            keys = g.pop("_item_keys", [])
+            if keys:
+                item_keys[g["id"]] = keys
             dist[g["severity"]] += 1
 
     risk_item_count = sum(dist.values())
@@ -258,16 +321,47 @@ def build_report_input(todos: list[Any], findings: list[Any]) -> dict:
         "severity_dist": dist,
         "failed_categories": failed_categories,
     }
-    return {"summary": summary, "categories": categories}
+    return {"summary": summary, "categories": categories, "item_keys": item_keys}
 
 
 # ---------------------------------------------------------------------------
 # LLM 精简（一次调用 + 校验）
 # ---------------------------------------------------------------------------
 
-def build_user_prompt(report_input: dict) -> str:
-    input_json = json.dumps(report_input, ensure_ascii=False)
-    return REPORT_USER_PROMPT.replace("__INPUT_JSON__", input_json)
+def build_user_prompt(report_input: dict, *, rejection_level: Optional[str] = None) -> str:
+    """组装总体报告的用户提示.
+
+    item_keys 只供代码回填涉废标标记，不进 LLM 输入。
+    rejection_level 是系统已按清单判定的废标风险等级：给了就把规则 3 换成"等级已定，
+    只写依据"，模型不再自行评级；不给（拿不到清单行）时沿用原规则 3。
+    """
+    # item_keys 只供代码回填涉废标标记，不进 LLM 输入
+    payload = {k: v for k, v in report_input.items() if k != "item_keys"}
+    input_json = json.dumps(payload, ensure_ascii=False)
+    prompt = REPORT_USER_PROMPT.replace("__INPUT_JSON__", input_json)
+    if rejection_level in _LEVEL_HINTS:
+        prompt = _replace_level_rule(prompt, rejection_level)
+    return prompt
+
+
+def _replace_level_rule(prompt: str, level: str) -> str:
+    """把提示词里的规则 3（模型自评废标结论）换成"等级已由系统判定，只写依据".
+
+    规则 3 以行首 "3. rejection_reason：" 起、到行首 "4. score_items：" 止，按这两个
+    稳定标记切片替换，不依赖整段原文逐字相等。找不到标记时原样返回并记日志——
+    此时模型会沿用原规则 3 自行描述，但报告里的等级仍由代码判定，不受影响。
+    """
+    start = prompt.find(_LEVEL_RULE_START)
+    end = prompt.find(_SCORE_RULE_START, start + 1)
+    if start < 0 or end < 0:
+        logger.warning(
+            "[OverallReport] level rule markers not found; prompt keeps legacy rule 3 (level=%s)", level,
+        )
+        return prompt
+    rule = (
+        _LEVEL_FIXED_RULE.replace("__LEVEL__", level).replace("__LEVEL_HINT__", _LEVEL_HINTS[level])
+    )
+    return prompt[:start] + rule + "\n" + prompt[end:]
 
 
 def _validated_summaries(llm_output: dict) -> dict[str, dict[str, str]]:
@@ -327,14 +421,19 @@ async def refine_with_llm(
     llm_client=None,
     timeout: float = 180.0,
     meter_usage: bool = True,
+    rejection_level: Optional[str] = None,
 ) -> Optional[dict]:
-    """调用 LLM 生成精简描述/废标判定/得分提取；任何失败返回 None（由上层降级）."""
+    """调用 LLM 生成精简描述/废标判定/得分提取；任何失败返回 None（由上层降级）.
+
+    rejection_level：系统已按清单判定的废标风险等级，写进提示词让模型只写依据
+    （见 build_user_prompt）；None 时模型沿用原规则自行描述。
+    """
     from backend.services.usage_recorder import record_llm_usage
 
     client = llm_client or create_llm_client(timeout=timeout)
     messages = [
         Message(role="system", content=REPORT_SYSTEM_PROMPT),
-        Message(role="user", content=build_user_prompt(report_input)),
+        Message(role="user", content=build_user_prompt(report_input, rejection_level=rejection_level)),
     ]
     started = time.monotonic()
     try:
@@ -387,8 +486,8 @@ def _fallback_summary(risk_groups: list[dict]) -> str:
     return joined[:_FALLBACK_SUMMARY_MAX] + ("…" if len(joined) > _FALLBACK_SUMMARY_MAX else "")
 
 
-def compute_rejection_risk(sections: dict[str, list[dict]], llm_output: Optional[dict]) -> tuple[str, str]:
-    """废标风险评级（确定性规则）：高=有废标相关严重项；中=有严重/重要但无废标相关；低=仅一般或无风险."""
+def _legacy_rejection_level(sections: dict[str, list[dict]]) -> tuple[str, str]:
+    """按风险条目评级的旧规则（清单行不可得时沿用）：高=有废标相关严重项；中=有严重/重要但无废标相关；低=仅一般或无风险."""
     critical_entries = sections.get("critical", [])
     rejection_count = sum(
         e["count"] for e in critical_entries if e.get("rejection_related")
@@ -398,21 +497,101 @@ def compute_rejection_risk(sections: dict[str, list[dict]], llm_output: Optional
     minor_total = sum(e["count"] for e in sections.get("minor", []))
 
     if rejection_count > 0:
-        level = "高"
-        fallback = f"存在 {rejection_count} 项严重风险直接涉及否决/废标条款"
-    elif crit_total + major_total > 0:
-        level = "中"
-        fallback = f"存在严重/重要风险 {crit_total + major_total} 项，未发现直接触发废标条款的问题"
-    elif minor_total > 0:
-        level = "低"
-        fallback = f"仅存在一般风险 {minor_total} 项"
+        return "高", f"存在 {rejection_count} 项严重风险直接涉及否决/废标条款"
+    if crit_total + major_total > 0:
+        return "中", f"存在严重/重要风险 {crit_total + major_total} 项，未发现直接触发废标条款的问题"
+    if minor_total > 0:
+        return "低", f"仅存在一般风险 {minor_total} 项"
+    return "低", "未发现风险项"
+
+
+def rejection_level_from_items(action_items: list) -> Optional[tuple[str, str, str]]:
+    """按清单行评定废标风险等级（doc 33 的 3.4）；清单行没带涉废标/待确认标记时返回 None.
+
+    返回 (等级, 代码给出的说明, 判级所依据的清单粒度)，粒度取 "atomic"（有一行来自模型
+    拆分或规则切分）或 "check_item"（全是检查项一行）。检查项粒度下"待确认"是对整个
+    检查项说明做的关键词判定：同一检查项里只要混着一条"无法确认"，已坐实的严重问题
+    也跟着被算成待确认，等级会偏保守——这个字段用来在线上观察它的占比。
+
+    只看清单主行（同组其余行是重复报出，不重复计）：
+
+    - 高：存在 涉废标 + 严重 + 不是待确认 的行——问题已坐实且直接触及否决条款；
+    - 中：有涉废标的待确认行（含严重的），或严重行全部是待确认——触及否决条款但还需人工确认；
+    - 低：没有涉废标行（其余问题再严重也不直接导致废标）。
+    """
+    if action_items is None:
+        return None                                  # 没给清单：交回旧规则（空清单 [] 才是"没有问题"）
+    rows = [row for row in action_items if isinstance(row, dict)]
+    primary = [row for row in rows if row.get("group_primary", True)]
+    # 给了清单但没有一行可用的主行（全是非字典 / 全被归成次要行），或主行没带涉废标/待确认
+    # 标记：不能按清单判，交回旧规则——绝不把"读不懂的清单"当成"没有问题"
+    if len(action_items) and (not primary or not all(
+        isinstance(row.get("rejection_related"), bool) and isinstance(row.get("needs_confirmation"), bool)
+        for row in primary
+    )):
+        return None
+    basis = "atomic" if any(row.get("origin") in ("atomic", "rule_split") for row in primary) else "check_item"
+
+    rejection_rows = [row for row in primary if row["rejection_related"]]
+    if not rejection_rows:
+        return "低", "修改清单中没有直接触及否决/废标条款的问题", basis
+    confirmed = [
+        row for row in rejection_rows
+        if row.get("severity") == "critical" and not row["needs_confirmation"]
+    ]
+    if confirmed:
+        titles = "；".join(_truncate(row.get("title"), _ITEM_TITLE_TRUNC) or "" for row in confirmed[:_ITEM_TITLE_MAX])
+        suffix = f"（等共 {len(confirmed)} 条）" if len(confirmed) > _ITEM_TITLE_MAX else ""
+        return "高", f"存在 {len(confirmed)} 项已坐实的涉废标严重问题：{titles}{suffix}", basis
+    pending = [row for row in rejection_rows if row["needs_confirmation"]]
+    if pending:
+        return "中", f"存在 {len(pending)} 项涉废标问题待人工确认，确认后可能导致废标", basis
+    if all(row.get("severity") == "critical" for row in rejection_rows):
+        return "中", f"存在 {len(rejection_rows)} 项涉废标严重问题，均待人工确认", basis
+    return "中", f"存在 {len(rejection_rows)} 项涉及否决条款的问题，尚未构成已坐实的废标风险", basis
+
+
+def compute_rejection_risk(
+    sections: dict[str, list[dict]],
+    llm_output: Optional[dict],
+    action_items: Optional[list] = None,
+) -> tuple[str, str]:
+    """废标风险评级（确定性规则），返回 (等级, 理由)；等级来源见 compute_rejection_risk_with_source.
+
+    清单行可得且带涉废标/待确认标记时按清单行评定，否则退回按风险条目的旧规则。
+    理由优先取 LLM 的 rejection_reason（模型只写依据，不定级），没有则用代码给出的说明。
+    """
+    level, reason, _source, _basis = compute_rejection_risk_with_source(sections, llm_output, action_items)
+    return level, reason
+
+
+def compute_rejection_risk_with_source(
+    sections: dict[str, list[dict]],
+    llm_output: Optional[dict],
+    action_items: Optional[list] = None,
+) -> tuple[str, str, str, str]:
+    """同 compute_rejection_risk，多返回等级来源与判级粒度.
+
+    等级来源："code"=按清单行评定；"rule"=退回旧规则。判级粒度见 rejection_level_from_items。
+    """
+    judged = rejection_level_from_items(action_items) if action_items is not None else None
+    if judged is not None:
+        level, source, basis, fallback = judged[0], "code", judged[2], judged[1]
     else:
-        level = "低"
-        fallback = "未发现风险项"
+        level, fallback = _legacy_rejection_level(sections)
+        source, basis = "rule", "risk_sections"
 
     raw = (llm_output or {}).get("rejection_reason")
     reason = _truncate(raw, 200) if isinstance(raw, str) and raw.strip() else ""
-    return level, reason or fallback
+    return level, reason or fallback, source, basis
+
+
+def _primary_action_keys(action_items: Optional[list]) -> set[str]:
+    """清单主行的行键集合（同组其余行不计）。"""
+    return {
+        str(row.get("key") or "") for row in action_items or []
+        if isinstance(row, dict) and row.get("group_primary", True)
+    }
 
 
 def assemble_report(
@@ -421,9 +600,20 @@ def assemble_report(
     *,
     degraded: bool = False,
     generated_at: Optional[datetime] = None,
+    action_items: Optional[list] = None,
+    action_checklist: Optional[dict] = None,
+    score_table: Optional[dict] = None,
 ) -> dict:
-    """组装最终总体报告；LLM 输出逐项校验，缺失/不合法的部分就地降级。"""
+    """组装最终总体报告；LLM 输出逐项校验，缺失/不合法的部分就地降级.
+
+    action_items：清单行（可选）。给了就给每个风险条目加 action_count（该条目
+    下各检查项的清单主行数 = item_keys 里的主行数；原 count = 检查项数不动），
+    并带上 item_keys 供回填涉废标标记。
+    action_checklist / score_table：给了才是 schema_version 2。
+    """
     categories = report_input["categories"]
+    item_keys = report_input.get("item_keys") or {}
+    primary_keys = _primary_action_keys(action_items) if action_items is not None else set()
     summaries = _validated_summaries(llm_output or {})
     judgments = _validated_judgments(llm_output or {})
 
@@ -440,6 +630,13 @@ def assemble_report(
                 "count": len(groups),
                 "summary": summary,
             }
+            keys = [k for g in groups for k in item_keys.get(g["id"], [])]
+            if action_items is not None:
+                n = sum(1 for k in keys if k in primary_keys)
+                if n:
+                    entry["action_count"] = n
+            if keys:
+                entry["item_keys"] = keys
             if sev == "critical":
                 entry["rejection_related"] = bool(
                     cat["rejection_by_rule"]
@@ -447,22 +644,121 @@ def assemble_report(
                 )
             sections[sev].append(entry)
 
-    level, reason = compute_rejection_risk(sections, llm_output)
+    level, reason, level_source, level_basis = compute_rejection_risk_with_source(
+        sections, llm_output, action_items,
+    )
+    if level_source == "code":
+        logger.info("[OverallReport] rejection risk level=%s source=code basis=%s", level, level_basis)
 
-    return {
-        "schema_version": SCHEMA_VERSION,
+    report = {
+        "schema_version": SCHEMA_VERSION if action_checklist is not None else 1,
         "generated_at": (generated_at or datetime.now(timezone.utc)).isoformat(),
         "degraded": degraded,
         "summary": report_input["summary"],
-        "rejection_risk": {"level": level, "reason": reason},
+        "rejection_risk": {
+            "level": level, "reason": reason,
+            "level_source": level_source, "level_basis": level_basis,
+        },
         "risk_sections": sections,
         "score_items": _validated_score_items(llm_output or {}, categories),
     }
+    if action_checklist is not None:
+        report["action_checklist"] = action_checklist
+    if score_table is not None:
+        report["score_table"] = score_table
+    return report
+
+
+def _wants_score_table(ctx: Any) -> bool:
+    """汇总层开关里评分表是否开启；上下文拿不到时按默认（开启）处理."""
+    try:
+        return bool(getattr(getattr(ctx, "options", None), "score_table_enabled", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _assemble_fallback_report(
+    todos: list[Any],
+    findings: list[Any],
+    llm_output: Optional[dict],
+    *,
+    degraded: bool,
+    score_table_enabled: bool = True,
+    page_limit: Optional[int] = None,
+) -> dict:
+    """汇总层整体失败时的报告：P0 清单 + 与之自洽的风险条目 + 大类级评分表.
+
+    这条路径自己绝不能再失败：清单和评分表各自兜底，最坏也要交出一份 schema 2 报告。
+    """
+    checklist: Optional[dict] = None
+    try:
+        checklist = build_check_item_rows(findings, todos, page_limit=page_limit)
+    except Exception as e:  # noqa: BLE001 — 连 P0 清单都建不出来：只交旧键
+        logger.exception(f"[OverallReport] fallback checklist failed: {e}")
+
+    # 风险条目按 P0 清单重新组装：item_keys / action_count 指向的正是清单里的行
+    report_input = build_report_input(
+        todos, findings, action_items=checklist["items"] if checklist is not None else None,
+    )
+    report = assemble_report(
+        report_input, llm_output, degraded=degraded,
+        action_items=checklist["items"] if checklist is not None else None,
+    )
+    report["schema_version"] = SCHEMA_VERSION
+    if checklist is not None:
+        report["action_checklist"] = checklist
+    if score_table_enabled:
+        try:
+            from backend.services.review_consolidation.scoring import category_table
+
+            # 逐项对账已不可能完成：退回 3 行大类级（mode=category，前端与 PDF 都认这个值）
+            report["score_table"] = category_table(report["score_items"], ledger_status="not_found")
+        except Exception as e:  # noqa: BLE001 — 没有评分表不影响报告其余部分
+            logger.exception(f"[OverallReport] fallback score table failed: {e}")
+    return report
 
 
 # ---------------------------------------------------------------------------
 # 编排入口
 # ---------------------------------------------------------------------------
+
+async def find_reusable_ledger(
+    session_factory,
+    project_id: str,
+    exclude_task_id: str,
+    tender_doc_ids: list[str],
+) -> Optional[dict]:
+    """同项目最近的已完成任务里，评分台账记录的招标文件 id 集合与本次相同的，直接复用.
+
+    台账只取决于招标文件；同项目重审时省掉一次提取调用。任何失败返回 None。
+    """
+    if not tender_doc_ids:
+        return None
+    from backend.models import ReviewTask
+
+    try:
+        async with session_factory() as db:
+            rows = (await db.execute(
+                select(ReviewTask.id, ReviewTask.overall_report)
+                .where(
+                    ReviewTask.project_id == project_id,
+                    ReviewTask.id != exclude_task_id,
+                    ReviewTask.task_type == "review",
+                    ReviewTask.status == "completed",
+                    ReviewTask.overall_report.isnot(None),
+                )
+                .order_by(ReviewTask.created_at.desc())
+                .limit(_LEDGER_REUSE_LOOKBACK)
+            )).all()
+        wanted = set(tender_doc_ids)
+        for _task_id, report in rows:
+            ledger = (((report or {}).get("score_table") or {}).get("ledger")) or {}
+            if ledger.get("items") and set(ledger.get("tender_doc_ids") or []) == wanted:
+                return ledger
+    except Exception as e:  # noqa: BLE001 — 复用只是省一次调用，失败就走正常提取
+        logger.warning(f"[OverallReport] ledger reuse lookup failed: {e}")
+    return None
+
 
 async def generate_overall_report(
     task_id: str,
@@ -474,6 +770,8 @@ async def generate_overall_report(
 ) -> Optional[dict]:
     """为审查任务生成总体报告（不落库，由调用方持久化）.
 
+    报告含汇总层产出的整体修改清单与预估评分表（schema_version 2）。
+
     Args:
         task_id: ReviewTask.id（= session_id）.
         session_factory: async session factory.
@@ -484,7 +782,17 @@ async def generate_overall_report(
     Returns:
         报告 dict；任务不存在或组装异常返回 None（尽力而为，不抛异常）.
     """
-    from backend.models import Project, ReviewResult, ReviewTask, TodoItem, User
+    from backend.models import Document, Project, ReviewResult, ReviewTask, TodoItem, User
+    from backend.services.review_consolidation.pipeline import (
+        ConsolidationContext,
+        collect_tool_calls,
+        finish,
+        log_line,
+        options_from_settings,
+        p0_rows,
+        run_stage1,
+        run_stage2,
+    )
 
     def _emit(event_type: str, data: dict):
         if event_callback:
@@ -518,15 +826,72 @@ async def generate_overall_report(
                     .order_by(ReviewResult.created_at.asc())
                 )
             ).scalars().all()
+            documents = (await db.execute(
+                select(Document.id, Document.original_filename, Document.parsed_markdown_path)
+                .where(
+                    Document.project_id == task.project_id,
+                    Document.doc_type == "tender",
+                    Document.status == "parsed",
+                )
+                .order_by(Document.created_at.asc())
+            )).all()
+            tender_docs = [(d.id, d.original_filename, d.parsed_markdown_path) for d in documents]
+            # 投标文档的页数：汇总层据此把超过文档页数的页码置空（doc 33 的 3.5）。
+            # 放在既有查询之后；拿不到（老任务 / 查询出错）就不做越界判断。
+            bid_page_counts: list = []
+            try:
+                bid_page_counts = (await db.execute(
+                    select(Document.page_count).where(
+                        Document.project_id == task.project_id,
+                        Document.doc_type == "bid",
+                        Document.status == "parsed",
+                    )
+                )).scalars().all()
+            except Exception as e:  # noqa: BLE001 — 只是少一道页码校验
+                logger.warning(f"[OverallReport] bid page_count lookup failed: {e}")
             owner_id = str(project.user_id) if project else ""
             user = None
             if owner_id:
                 user = (
                     await db.execute(select(User).where(User.id == owner_id))
                 ).scalar_one_or_none()
+            project_id = str(task.project_id) if task.project_id is not None else ""
+            # 子代理的工具调用记录：汇总层的图片取证门禁用（doc 33 的 3.2）。放在既有查询之后；
+            # 拿不到（老任务 / 查询出错）门禁不生效，不影响报告。
+            agent_steps: list = []
+            try:
+                from backend.models import AgentStep
 
-        report_input = build_report_input(todos, findings)
+                agent_steps = (await db.execute(
+                    select(AgentStep)
+                    .where(AgentStep.task_id == task_id, AgentStep.todo_id.isnot(None))
+                    .order_by(AgentStep.created_at.asc(), AgentStep.step_number.asc())
+                )).scalars().all()
+            except Exception as e:  # noqa: BLE001 — 只是少一道取证校验
+                logger.warning(f"[OverallReport] agent steps lookup failed: {e}")
+
         _emit("report_llm_started", {"message": "正在汇总生成总体报告"})
+
+        # 汇总层上下文：开关读不到（配置异常）时为 None，清单退回 P0 粒度
+        ctx: Optional[ConsolidationContext] = None
+        try:
+            async def _reuse_lookup(tender_doc_ids: list[str]) -> Optional[dict]:
+                return await find_reusable_ledger(session_factory, project_id, task_id, tender_doc_ids)
+
+            ctx = ConsolidationContext(
+                task_id=task_id,
+                todos=todos,
+                findings=findings,
+                options=options_from_settings(),
+                tender_docs=tender_docs,
+                page_limit=page_limit_from_counts(bid_page_counts),
+                tool_calls_by_rule=collect_tool_calls(agent_steps, todos),
+                llm_client=llm_client,
+                meter_usage=meter_usage,
+                reuse_lookup=_reuse_lookup,
+            )
+        except Exception as e:
+            logger.exception(f"[OverallReport] consolidation init failed: {e}")
 
         usage_token = None
         if meter_usage:
@@ -541,7 +906,7 @@ async def generate_overall_report(
                     user_name=(getattr(user, "username", None) or owner_id or "unknown"),
                     enterprise_name=getattr(user, "enterprise_name", None),
                     interior_user=bool(getattr(user, "interior_user", False) or False),
-                    project_id=str(task.project_id),
+                    project_id=project_id,
                     task_id=task_id,
                     todo_id=None,
                 ))
@@ -549,9 +914,48 @@ async def generate_overall_report(
                 logger.warning(f"[OverallReport] set_usage_context failed: {e}")
 
         try:
-            llm_output = await refine_with_llm(
-                report_input, llm_client=llm_client, meter_usage=meter_usage,
+            # 第 1 步：A 原子化 ∥ C1 评分台账（共用阶段预算）
+            if ctx is not None:
+                _emit("progress", {"message": "正在整理修改清单与评分办法…"})
+                try:
+                    await run_stage1(ctx)
+                except Exception as e:
+                    logger.exception(f"[OverallReport] consolidation stage 1 failed: {e}")
+                    ctx.rows = p0_rows(ctx)
+            action_items = ctx.rows if ctx is not None else None
+            report_input = build_report_input(todos, findings, action_items=action_items)
+            # 废标风险等级由代码按清单判定；先按手头的清单行预判一次写进提示词
+            # （规则直接涉废标的行此时已知，其余大类的行要等下面的 LLM 判定后回填）
+            prompt_level = None
+            if ctx is not None:
+                try:
+                    prompt_level = rejection_level_from_items(ctx.rows or [])[0]
+                except Exception as e:  # noqa: BLE001 — 预判失败只是让模型沿用原规则写理由
+                    logger.warning(f"[OverallReport] pre-level failed: {e}")
+                ctx.prompt_level = prompt_level
+
+            # 第 2 步：B 归组 ∥ C2 对账 ∥ 总体报告 LLM（汇总层的两次调用与报告调用并行，
+            # 不拖长报告等待）
+            _emit("progress", {"message": "正在核对评分并生成总体报告…"})
+            stage2 = asyncio.ensure_future(
+                run_stage2(ctx) if ctx is not None else asyncio.sleep(0)
             )
+            results = await asyncio.gather(
+                refine_with_llm(
+                    report_input, llm_client=llm_client, meter_usage=meter_usage,
+                    rejection_level=prompt_level,
+                ),
+                stage2,
+                return_exceptions=True,
+            )
+            llm_output, stage2_result = results
+            if isinstance(llm_output, BaseException):
+                logger.error("[OverallReport] refine crashed", exc_info=llm_output)
+                llm_output = None
+            if isinstance(stage2_result, BaseException):
+                logger.error("[OverallReport] consolidation stage 2 crashed", exc_info=stage2_result)
+                if ctx is not None:
+                    ctx.score_failed = True
         finally:
             if usage_token is not None:
                 try:
@@ -561,7 +965,22 @@ async def generate_overall_report(
                     pass
 
         degraded = llm_output is None
-        report = assemble_report(report_input, llm_output, degraded=degraded)
+        try:
+            if ctx is None:
+                raise RuntimeError("consolidation context unavailable")
+            report = assemble_report(
+                report_input, llm_output, degraded=degraded, action_items=ctx.rows,
+            )
+            finish(ctx, report)          # 就地挂上 action_checklist / score_table，schema_version → 2
+        except Exception as e:
+            # 汇总层整体失败：报告照常生成。清单退回 P0 粒度，风险条目与评分表都按这份
+            # P0 清单重新组装——否则风险条目的 item_keys 指向已不存在的原子行，评分表缺失。
+            logger.exception(f"[OverallReport] consolidation finish failed: {e}")
+            report = _assemble_fallback_report(
+                todos, findings, llm_output, degraded=degraded,
+                score_table_enabled=_wants_score_table(ctx),
+                page_limit=getattr(ctx, "page_limit", None) if ctx is not None else None,
+            )
         logger.info(
             "[OverallReport] generated for task=%s: level=%s, risks=%d, degraded=%s",
             task_id,
@@ -569,6 +988,8 @@ async def generate_overall_report(
             report["summary"]["risk_item_count"],
             degraded,
         )
+        if ctx is not None:
+            logger.info("[Consolidation] %s", log_line(ctx, report.get("action_checklist") or {}))
         return report
     except Exception as e:
         logger.exception(f"[OverallReport] generation failed for task {task_id}: {e}")

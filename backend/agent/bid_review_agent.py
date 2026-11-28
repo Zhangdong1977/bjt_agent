@@ -6,6 +6,7 @@ and identifying non-compliant items.
 
 import asyncio
 import json
+import logging
 import re
 from pathlib import Path
 from datetime import datetime, timezone
@@ -24,6 +25,11 @@ from mini_agent.tools.file_tools import WriteTool, ReadTool
 
 from backend.config import get_settings
 from backend.utils.time_utils import ensure_utc_aware, utc_now
+from backend.utils.review_report_md import (
+    extract_field as _extract_md_field,
+    parse_page_number,
+    split_check_item_sections,
+)
 from backend.agent.tools.doc_search import DocSearchTool
 from backend.agent.tools.rag_search import RAGSearchTool
 from backend.agent.tools.comparator import ComparatorTool
@@ -38,6 +44,12 @@ from backend.agent.tools import MergeDeciderTool
 from backend.agent.prompt import SYSTEM_PROMPT_WITH_RULE
 
 settings = get_settings()
+
+# 模块级 logger：向 root 传播、**进节点主日志**（node*_review_*.log）。子代理实例的
+# self._logger 是 `sub_agent.<todo_id>`，logging_config 里对它 propagate=False、只写
+# per-todo 的 sub_agent_*.log——所以原有的超时 logger.error 在节点日志里一条都搜不到
+# （复盘 §7.3：usage 表 14 条 timeout、节点日志 0 条）。需要进节点日志的告警走这个 logger。
+_observability_logger = logging.getLogger(__name__)
 
 # Module-level LLM concurrency semaphore: shared across all BidReviewAgent instances
 # within the same process (Celery worker). Limits concurrent LLM API calls to
@@ -393,16 +405,22 @@ class BidReviewAgent(BaseAgent):
             # 生产实测：deepseek-v4-flash 偶发单次调用卡死 180s，原实现直接放弃，已积累的
             # 数十步核实成果全丢。此处对 TimeoutError 重试 N 次，每次全新调用（新 timeout 窗口）。
             # 只对 TimeoutError 重试；其他异常（429/网络错误等）由内层 async_retry 处理，不在此重试。
-            from backend.services.llm_rate_limiter import acquire_llm_rate_limit
+            from backend.services.llm_rate_limiter import (
+                acquire_llm_rate_limit,
+                estimate_tokens_from_messages,
+            )
             timeout_max_retries = settings.llm_timeout_max_retries
             timeout_retry_delay = settings.llm_timeout_retry_delay
             llm_call_timeout = settings.llm_call_timeout
+            # 集群级 TPM 令牌桶按本次请求的估算 token 数扣减（doc 33 号 4.2.1）；
+            # messages 在本次重试循环内不变，估算一次即可。
+            estimated_tokens = estimate_tokens_from_messages(messages, tools)
 
             response = None
             for timeout_attempt in range(timeout_max_retries + 1):
                 try:
                     # Distributed rate limit across all worker processes
-                    async with acquire_llm_rate_limit():
+                    async with acquire_llm_rate_limit(estimated_tokens=estimated_tokens):
                         async with _get_llm_semaphore():
                             async with asyncio.timeout(llm_call_timeout):
                                 response = await original_generate(*args, **kwargs)
@@ -412,11 +430,35 @@ class BidReviewAgent(BaseAgent):
                         f"[LLM Interaction #{call_index}] TIMEOUT after {llm_call_timeout}s "
                         f"(attempt {timeout_attempt + 1}/{timeout_max_retries + 1})"
                     )
-                    # 用量记录：timeout（失败可见但不计费）
+                    # 上面那行走的是子代理 logger（sub_agent.<todo>，propagate=False），只进
+                    # per-todo 文件、进不了节点主日志。再用模块级 logger 打一行，带 task_id /
+                    # todo_id / 规则，让它在节点日志里可搜（复盘 §7.3）。todo_id 从子代理
+                    # logger 的名字反推——executor 没有把它传给 agent。
+                    _observability_logger.warning(
+                        "[LLM-TIMEOUT] task_id=%s todo_id=%s rule=%s attempt=%d/%d timeout=%ss "
+                        "will_retry=%s call_index=%s",
+                        getattr(agent_ref, "_task_id", None),
+                        agent_ref._sub_agent_todo_id(),
+                        getattr(agent_ref, "_rule_doc_name", None),
+                        timeout_attempt + 1,
+                        timeout_max_retries + 1,
+                        llm_call_timeout,
+                        timeout_attempt < timeout_max_retries,
+                        call_index,
+                    )
+                    # 用量记录：timeout（失败可见但不计费）。重试序号进 raw_usage（零迁移），
+                    # 巡检据此算「靠重试救回来」的比例。
                     try:
                         from backend.services.usage_recorder import record_llm_usage
-                        record_llm_usage(latency_ms=llm_call_timeout * 1000, status="timeout",
-                                         error_message=f"asyncio.timeout exceeded {llm_call_timeout}s")
+                        record_llm_usage(
+                            latency_ms=llm_call_timeout * 1000, status="timeout",
+                            error_message=f"asyncio.timeout exceeded {llm_call_timeout}s",
+                            extra_raw_usage={
+                                "_retry_attempt": timeout_attempt + 1,
+                                "_retry_max": timeout_max_retries + 1,
+                                "_retry_kind": "timeout",
+                            },
+                        )
                     except Exception:
                         pass
                     agent_ref._interactions_log.append({
@@ -508,10 +550,14 @@ class BidReviewAgent(BaseAgent):
             # Write metrics to Redis for perf_monitor.py to read
             agent_ref._write_llm_metrics(call_index, latency_ms, response)
 
-            # 用量记录：success（含 token + 预估费用）
+            # 用量记录：success（含 token + 预估费用）。timeout_retries_before = 这次成功之前重试了几次
+            # （0 = 一次成功）；它让「重试救回了多少次调用」可以在 usage 表里直接统计。
             try:
                 from backend.services.usage_recorder import record_llm_usage
-                record_llm_usage(response=response, latency_ms=latency_ms, status="success")
+                record_llm_usage(
+                    response=response, latency_ms=latency_ms, status="success",
+                    extra_raw_usage={"_timeout_retries_before": timeout_attempt} if timeout_attempt else None,
+                )
             except Exception:
                 pass
 
@@ -777,6 +823,18 @@ class BidReviewAgent(BaseAgent):
                 logger.debug(f"[BidReviewAgent._send_event] Successfully sent event type={event_type}")
             except Exception as e:
                 logger.error(f"[BidReviewAgent._send_event] Failed to send event: {e}")
+
+    def _sub_agent_todo_id(self) -> str | None:
+        """子代理 logger 名为 ``sub_agent.<todo_id>``，据此反推 todo_id；取不到返回 None。
+
+        仅供节点主日志里的告警行使用。绝不抛出：调用点在 LLM 超时处理路径上。
+        """
+        try:
+            name = str(getattr(self._logger, "name", "") or "")
+            prefix = "sub_agent."
+            return name[len(prefix):] if name.startswith(prefix) and len(name) > len(prefix) else None
+        except Exception:
+            return None
 
     async def _update_heartbeat(self) -> None:
         """Update last_heartbeat in DB to signal agent is still alive.
@@ -2261,39 +2319,23 @@ class BidReviewAgent(BaseAgent):
         findings = []
         requirement_counter = 1
 
-        # Pattern to match finding sections
-        # Looking for "## 检查项{N}: {name}" headers
-        import re
-        section_pattern = r'##\s*检查项\d+:\s*(.+?)(?=\n##|\Z)'
-        sections = re.split(r'(?=##\s*检查项)', md_content)
-
-        for section in sections:
-            if not section.strip():
-                continue
-
-            # Extract section name
-            header_match = re.match(r'##\s*检查项\d+:\s*(.+)', section)
-            if not header_match:
-                continue
-            check_item_name = header_match.group(1).strip()
-
+        # 小节切分 / 字段提取 / 页码解析都在 utils/review_report_md.py（与汇总层共用）
+        for section in split_check_item_sections(md_content):
             # Extract fields from section
-            rule_desc = self._extract_field(section, '规则项')
-            tender_req = self._extract_field(section, '招标书要求')
-            bid_content = self._extract_field(section, '投标文件内容')
-            explanation = self._extract_field(section, '不符合项说明')
-            severity = self._extract_severity_from_section(section)
+            rule_desc = self._extract_field(section.text, '规则项')
+            tender_req = self._extract_field(section.text, '招标书要求')
+            bid_content = self._extract_field(section.text, '投标文件内容')
+            explanation = self._extract_field(section.text, '不符合项说明')
+            severity = self._extract_severity_from_section(section.text)
             # Optional sections introduced for finding anchoring; absent in
             # legacy reports → stay None (fields are nullable).
-            page_text = self._extract_field(section, '页码')
+            # 页码取"第一个有页码的行的首个页码"。旧实现取页码段第一个数字，而报告
+            # 常写 `- 不符合项1：12`，取到的是条目序号 1（未知页码也被存成数字）。
+            page_text = self._extract_field(section.text, '页码')
             suggestion = self._extract_field(
-                section, '整改建议'
-            ) or self._extract_field(section, '建议')
-            location_page = None
-            if page_text:
-                page_match = re.search(r'\d+', page_text)
-                if page_match:
-                    location_page = int(page_match.group())
+                section.text, '整改建议'
+            ) or self._extract_field(section.text, '建议')
+            location_page = parse_page_number(page_text)
 
             if tender_req:
                 finding = {
@@ -2309,7 +2351,7 @@ class BidReviewAgent(BaseAgent):
                     # 按输出文档「## 检查项N: 名称」头部归位检查项；此前该值被丢弃，
                     # 全部落到 _enrich_findings 的第一个检查项兜底，总体报告按
                     # （规则×检查项）聚合时同规则多条问题会被并成一组、只留一条摘要。
-                    "check_item_name": check_item_name,
+                    "check_item_name": section.name,
                 }
                 findings.append(finding)
                 requirement_counter += 1
@@ -2329,12 +2371,7 @@ class BidReviewAgent(BaseAgent):
         Returns:
             Field value or None if not found.
         """
-        import re
-        pattern = rf'###\s*{re.escape(field_name)}\s*\n(.+?)(?=\n###|\Z)'
-        match = re.search(pattern, section, re.DOTALL)
-        if match:
-            return match.group(1).strip()
-        return None
+        return _extract_md_field(section, field_name)
 
     def _extract_severity_from_section(self, section: str) -> Optional[str]:
         """Extract severity from section.

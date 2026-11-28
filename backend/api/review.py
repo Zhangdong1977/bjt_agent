@@ -830,10 +830,28 @@ async def export_review_pdf(
         }),
     }
 
+    # 修改清单：优先用总体报告里的（schema_version≥2，含原子化/归组）；报告为空的
+    # 旧任务按 P0 粒度兜底（一个不合规明细一行），保证任何任务导出都含清单章。
+    overall_report = task.overall_report or {}
+    checklist = ((overall_report.get("action_checklist") or {}).get("items")) or None
+    if checklist is None:
+        from backend.services.review_consolidation import build_check_item_rows
+
+        todos_result = await db.execute(
+            select(TodoItem).where(TodoItem.session_id == task_id)
+        )
+        checklist = build_check_item_rows(findings, todos_result.scalars().all())["items"]
+
     try:
-        pdf_bytes = build_review_pdf(
+        from fastapi.concurrency import run_in_threadpool
+
+        # reportlab 构建是同步 CPU 活，放到线程池，避免清单/评分表变长后阻塞事件 loop
+        pdf_bytes = await run_in_threadpool(
+            build_review_pdf,
             project.name, task.completed_at, summary, groups,
             overall_report=task.overall_report,
+            checklist=checklist,
+            score_table=overall_report.get("score_table"),
         )
     except HTTPException:
         raise

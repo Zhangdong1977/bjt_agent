@@ -102,7 +102,7 @@ function fmtScore(v: number | null | undefined): string {
               <span class="entry-doc" :style="{ color: SEV_META[sev].color }">
                 {{ entry.rule_doc }}
               </span>
-              <span class="entry-count">{{ entry.count }} 项</span>
+              <span class="entry-count">{{ entry.action_count ?? entry.count }} 项</span>
               <span
                 v-if="sev === 'critical' && entry.rejection_related"
                 class="rejection-tag"
@@ -114,8 +114,8 @@ function fmtScore(v: number | null | undefined): string {
         <div v-else class="section-empty">无</div>
       </div>
 
-      <!-- 评分项得分摘要 -->
-      <div v-if="report.score_items?.length" class="risk-section">
+      <!-- 评分项得分摘要：schema_version≥2 由"预估评分表"页签取代，只给旧任务显示 -->
+      <div v-if="report.score_items?.length && !report.score_table" class="risk-section">
         <div class="section-title section-score">
           <span class="section-bar bar-score"></span>
           评分项得分摘要
@@ -144,7 +144,7 @@ function fmtScore(v: number | null | undefined): string {
     <!-- 报告生成中 -->
     <div v-else-if="generating" class="pending-box">
       <span class="spin"></span>
-      检查已完成，正在汇总生成总体报告…
+      检查已完成，正在汇总修改清单、评分表与总体报告…
     </div>
 
     <!-- 无报告且可补生成（历史任务） -->
