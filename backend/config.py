@@ -330,6 +330,31 @@ class Settings(BaseSettings):
     # 无论事件流如何都会终止卡死任务。与 Celery soft_time_limit/time_limit 配合。
     agent_total_timeout: int = 21600  # Absolute max seconds for a review task, 6h (env: AGENT_TOTAL_TIMEOUT)
 
+    # 标书审查汇总层（doc 29）：任务完成时在总体报告里产出"整体修改清单 + 预估评分表"。
+    # 默认值按 doc 33 §3.1「P0 + 页码解析先发」：P0（清单 = 一个检查项一行、critical 全呈现、页码不再把
+    # 序号当页码）与代码判定的废标风险等级默认生效；P1 原子化/归组与 P2 评分表默认关闭——它们每个任务
+    # 多 5～18 次 LLM 调用且尚未在预发布用真实模型验收，验收通过后置 true 即开启，无需改代码。
+    # 节点没有 .env，改值走 deploy/node-configs/nodeN.env 后重启。
+    # REVIEW_CONSOLIDATION_ENABLED=true：开启原子化（一条问题一行，依赖 LLM）
+    review_consolidation_enabled: bool = False
+    # REVIEW_GROUPING_ENABLED=true：开启跨大类归组（只标记不删除，依赖 LLM）
+    review_grouping_enabled: bool = False
+    # REVIEW_SCORE_TABLE_ENABLED=true：开启预估评分表（招标评分办法台账 + 逐项对账，依赖 LLM）
+    review_score_table_enabled: bool = False
+    # 原子化 + 评分台账阶段的预算（秒）；耗尽后未完成的检查项按条目切分，报告照常生成
+    review_consolidation_budget_seconds: float = 90.0
+    # 单次汇总调用的超时（秒）
+    review_consolidation_call_timeout: float = 60.0
+    # 单进程内汇总调用的并行上限
+    review_consolidation_concurrency: int = 6
+    # 严重度判定表（doc 33 §3.3，只覆盖 A009/B001/C001/E001）：按表改写清单行等级、表外行不许以 critical
+    # 出现。默认关闭——表的 critical/major 划分是按规则反例编制的，尚无业务方确认；开启后 E001 的
+    # 「未加盖公章」会从 major 变为 critical。 REVIEW_SEVERITY_TABLE_ENABLED=true 开启。
+    review_severity_table_enabled: bool = False
+    # 图片取证完整性门禁（doc 33 §3.2）：指控「与所附证照不一致」而子代理列出的同类图片没有全部识别时，
+    # 该清单行只能判待确认（等级不动）。零 LLM、确定性，默认开启。 REVIEW_IMAGE_EVIDENCE_GATE_ENABLED=false 关闭。
+    review_image_evidence_gate_enabled: bool = True
+
     # Heartbeat Fail-Closed
     heartbeat_fail_threshold: int = 3  # Consecutive heartbeat check failures before fail-closed (x5s poll ≈ 15s tolerance) (env: HEARTBEAT_FAIL_THRESHOLD)
 

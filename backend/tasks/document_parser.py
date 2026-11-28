@@ -14,6 +14,7 @@ from billiard.exceptions import SoftTimeLimitExceeded
 
 from backend.celery_app import celery_app
 from backend.models import Document
+from backend.parsers.scan_detection import scanned_pdf_keys
 from backend.utils.markdown_images import IMAGE_SRC_NO_WS
 
 logger = logging.getLogger(__name__)
@@ -417,13 +418,23 @@ async def _save_parsed_content(file_path: Path, parsed_data: dict, document: Doc
     # 基线），PDF/XLSX 暂无；供巡检与运营排查"解析静默丢内容"类问题
     # （2026-10-21，doc 21 §八）。
     parse_quality = parsed_data.get("parse_quality")
-    if parse_quality:
+    scan_detection = parsed_data.get("scan_detection")
+    if parse_quality or scan_detection:
         metadata = dict(document.source_metadata or {})
-        metadata["parse_quality"] = parse_quality
+        if parse_quality:
+            metadata["parse_quality"] = parse_quality
+            logger.info(
+                f"[PARSE] quality: document_id={document_id}, {parse_quality}"
+            )
+        if scan_detection:
+            # 扫描件判定（复盘 §6.3）：前端文档列表读 source_metadata.scan_detection
+            # 提示"识别耗时与耗点较高"；coverage_summary 里另有 is_scanned 键供 SQL 巡检
+            metadata["scan_detection"] = scan_detection
+            if scan_detection.get("is_scanned"):
+                logger.info(
+                    f"[PARSE] scanned-copy pdf: document_id={document_id}, {scan_detection}"
+                )
         document.source_metadata = metadata
-        logger.info(
-            f"[PARSE] quality: document_id={document_id}, {parse_quality}"
-        )
     if not parsed_data.get("source_basis"):
         parsed_data["source_basis"] = _SOURCE_BASIS_BY_DOC_TYPE.get(
             document.doc_type, "unknown"
@@ -500,6 +511,14 @@ async def _save_parsed_content(file_path: Path, parsed_data: dict, document: Doc
             "unresolved_objects": 1,
             "warnings": [f"artifact_generation_failed:{type(exc).__name__}"],
         }
+
+    # 扫描件的两个键补进 coverage_summary（两条分支都要）。coverage_summary.status 的
+    # 三值不动——它是后端 Literal / duplicate_results 的 DB CHECK / 前端类型的共同约束，
+    # 不能加枚举值；扫描件事实用独立键表达，供 SQL 巡检：
+    #   select ... where coverage_summary @> '{"is_scanned": true}'
+    scan_keys = scanned_pdf_keys(scan_detection)
+    if scan_keys:
+        document.coverage_summary = {**(document.coverage_summary or {}), **scan_keys}
 
     document.status = "parsed"
 
@@ -1168,6 +1187,7 @@ async def _parse_pdf_with_markitdown(file_path: Path, document_id: str = "") -> 
         f"{len(result.images)} images, pages={result.page_count}"
     )
 
+    # 扫描件判定（backend.parsers.scan_detection）：检测在转换器里做，这里只透传
     return {
         "text": result.markdown_content,
         "images": [{"filename": img.filename, "data": img.data} for img in result.images],
@@ -1175,6 +1195,7 @@ async def _parse_pdf_with_markitdown(file_path: Path, document_id: str = "") -> 
         "parser_name": "markitdown",
         "parser_version": "pymupdf-markdown",
         "parsed_page_count": result.page_count,
+        "scan_detection": getattr(result, "scan_detection", None),
     }
 
 

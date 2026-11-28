@@ -656,8 +656,13 @@ export const useProjectStore = defineStore("project", () => {
 
   // 进入检查页时调用：
   //  - 解析中（pending/parsing）的草稿：恢复进 store 并重连 SSE + 轮询，续上进度；
-  //  - 已结束（parsed/failed）的草稿：上次未走完「立即检查」流程的遗留物，不展示，
-  //    并在后台静默删除，使上传卡片回到初始状态、避免数据库累积脏数据。
+  //  - 已解析（parsed）的草稿：上次未走完「立即检查」流程的遗留物，不展示，
+  //    在后台静默删除，使上传卡片回到初始状态、避免数据库累积脏数据。
+  //  - **解析失败（failed）的草稿：保留在库里并展示**（2026-11-28 复盘 §6.3）。原本它们和
+  //    parsed 一样被静默 DELETE，17 次解析失败从 DB 里消失、documents.status 看起来
+  //    100% 成功。保留并展示，用户能看到失败原因（含"假 .docx"的可读提示）并手动删除。
+  //    failed 卡不阻塞「立即检查」（后端审查只取 status=parsed 的文档）。
+  //    retainFinished=true 时（查重页）parsed/failed 都进 store 展示，不删任何行。
   async function loadDraftDocuments(
     docTypes: DocumentType[] = ["tender", "bid"],
     retainFinished = false,
@@ -677,17 +682,25 @@ export const useProjectStore = defineStore("project", () => {
       const finishedDrafts = scopedDrafts.filter(
         (d) => d.status === "parsed" || d.status === "failed",
       );
+      // 留痕：解析失败的草稿无论 retainFinished 与否都进 store（卡片显示原因 + 删除按钮）
+      const failedDrafts = finishedDrafts.filter((d) => d.status === "failed");
 
-      documents.value.push(...activeDrafts, ...(retainFinished ? finishedDrafts : []));
+      documents.value.push(
+        ...activeDrafts,
+        ...failedDrafts,
+        ...(retainFinished ? finishedDrafts.filter((d) => d.status === "parsed") : []),
+      );
       for (const doc of activeDrafts) {
         connectDocParseSSE(doc.id);
         pollDraftStatus(doc.id);
       }
 
-      // 后台并行清理遗留的已结束草稿（不阻塞页面渲染，单个失败不影响其它）
-      if (!retainFinished && finishedDrafts.length > 0) {
+      // 后台并行清理遗留的已解析草稿（不阻塞页面渲染，单个失败不影响其它）。
+      // 只删 parsed：failed 行是解析失败的留痕，不在这里删（见函数头注释）。
+      if (!retainFinished) {
+        const parsedDrafts = finishedDrafts.filter((d) => d.status === "parsed");
         await Promise.allSettled(
-          finishedDrafts.map((doc) => documentsApi.deleteDraft(doc.id)),
+          parsedDrafts.map((doc) => documentsApi.deleteDraft(doc.id)),
         );
       }
     } catch (err) {

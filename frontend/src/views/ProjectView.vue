@@ -9,9 +9,10 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import DocumentParseProgress from '@/components/DocumentParseProgress.vue'
 import RuleDocSelectModal from '@/components/RuleDocSelectModal.vue'
-import { isLegacyDocFile, legacyDocWarning, uploadDocumentWarning } from '@/utils/uploadValidation'
+import { isLegacyDocFile, legacyDocWarning, uploadDocumentWarning, parseErrorText } from '@/utils/uploadValidation'
 import { showCheckDurationNotice } from '@/utils/checkDurationNotice'
 import { apiErrorText } from '@/utils/apiError'
+import { isScannedPdf, scannedPdfNotice } from '@/utils/scanNotice'
 
 // Configure DOMPurify to allow base64 images and table tags
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
@@ -89,8 +90,12 @@ async function handleUpload(event: Event, docType: 'tender' | 'bid') {
     try {
       await projectStore.uploadDocument(docType, file)
       message.success(`${file.name} 上传成功`)
-    } catch {
-      message.error(`${file.name} 上传失败`)
+    } catch (err) {
+      // 透传后端文案：文件头判型拒收（"文件实为旧版 .doc，请另存为 .docx…"）、文件名过长等
+      // 都在 400 的 detail 里，原来一律显示"上传失败"用户不知道该改什么
+      const detail =
+        err instanceof Error && err.message ? err.message : apiErrorText(err)
+      message.error(detail || `${file.name} 上传失败`)
     }
   }
   // Reset input so the same file can be re-uploaded
@@ -204,13 +209,16 @@ function getStatusClass(status: string) {
                     />
                     <div v-else-if="doc.status === 'failed'" class="parse-error-block">
                       <span class="status status-error">解析失败</span>
-                      <p class="error-message">{{ doc.parse_error || '文档解析失败，请重试' }}</p>
+                      <p class="error-message">{{ parseErrorText(doc.parse_error) || '文档解析失败，请重试' }}</p>
                     </div>
                     <span v-else :class="['status', getStatusClass(doc.status)]">
                       {{ doc.status }}
                     </span>
                     <p v-if="doc.page_count" class="doc-meta text-mono">
                       {{ doc.page_count }} 页, {{ doc.word_count }} 字
+                    </p>
+                    <p v-if="doc.status === 'parsed' && isScannedPdf(doc)" class="scan-notice">
+                      {{ scannedPdfNotice(doc) }}
                     </p>
                   </div>
                 </div>
@@ -286,13 +294,16 @@ function getStatusClass(status: string) {
                     />
                     <div v-else-if="doc.status === 'failed'" class="parse-error-block">
                       <span class="status status-error">解析失败</span>
-                      <p class="error-message">{{ doc.parse_error || '文档解析失败，请重试' }}</p>
+                      <p class="error-message">{{ parseErrorText(doc.parse_error) || '文档解析失败，请重试' }}</p>
                     </div>
                     <span v-else :class="['status', getStatusClass(doc.status)]">
                       {{ doc.status }}
                     </span>
                     <p v-if="doc.page_count" class="doc-meta text-mono">
                       {{ doc.page_count }} 页, {{ doc.word_count }} 字
+                    </p>
+                    <p v-if="doc.status === 'parsed' && isScannedPdf(doc)" class="scan-notice">
+                      {{ scannedPdfNotice(doc) }}
                     </p>
                   </div>
                 </div>
@@ -499,6 +510,18 @@ function getStatusClass(status: string) {
   color: var(--muted);
   font-size: 0.8rem;
   margin: 0.25rem 0 0 0;
+}
+
+/* 扫描件提示：解析成功但无文本层，审查靠逐页 OCR（耗时/耗点高）——用警示色但不标红 */
+.scan-notice {
+  color: #ad6800;
+  background: #fffbe6;
+  border: 1px solid #ffe58f;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 6px 0 0 0;
+  padding: 4px 8px;
 }
 
 .upload-area {

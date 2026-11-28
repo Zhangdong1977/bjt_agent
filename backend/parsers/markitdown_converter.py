@@ -103,6 +103,9 @@ class ConversionResult:
     # 由 document_parser 持久化到 documents.source_metadata 供巡检/运营查询；
     # 不进 markdown，对审查 agent 不可见。
     parse_quality: Optional[dict] = None
+    # 扫描件判定（PDF 路径填充，backend.parsers.scan_detection.ScanDetection.to_dict()）。
+    # 同样由 document_parser 持久化到 source_metadata 供前端提示与巡检；不进 markdown。
+    scan_detection: Optional[dict] = None
 
 
 class DirectFileImageHandler:
@@ -830,6 +833,9 @@ class MarkitdownConverter:
 
         page_parts: list[str] = []
         all_images: list[ImageInfo] = []
+        # 扫描件检测（2026-11-28 复盘 §6.3）：逐页记 (文本字符数, 图片数)，零额外 I/O
+        per_page_text_lengths: list[int] = []
+        per_page_image_counts: list[int] = []
 
         doc = fitz.open(str(file_path))
         if doc.is_encrypted:
@@ -843,9 +849,14 @@ class MarkitdownConverter:
             page = doc[page_num]
             page_text = page.get_text().strip()
             page_image_refs: list[str] = []
+            per_page_text_lengths.append(len(page_text))
+            per_page_image_counts.append(0)
 
             try:
-                for img_index, img in enumerate(page.get_images()):
+                page_images = page.get_images()
+                # 该页位图数（与是否成功落盘无关）：扫描件判定的"有页图"证据
+                per_page_image_counts[page_num] = len(page_images)
+                for img_index, img in enumerate(page_images):
                     try:
                         xref = img[0]
                         base_image = doc.extract_image(xref)
@@ -874,10 +885,31 @@ class MarkitdownConverter:
         markdown_content = "\n\n".join(page_parts)
         logger.info(f"PDF fitz conversion result: {len(markdown_content)} chars, {len(all_images)} images, {total_pages} pages")
 
+        # 扫描件检测：判定失败不能影响解析结果本身（检测是提示性的）
+        scan_detection: Optional[dict] = None
+        try:
+            from backend.parsers.scan_detection import (
+                detect_scanned_pdf,
+                page_flags_from_lengths,
+            )
+
+            detection = detect_scanned_pdf(
+                page_flags_from_lengths(per_page_text_lengths, per_page_image_counts)
+            )
+            scan_detection = detection.to_dict()
+            if detection.is_scanned:
+                logger.info(
+                    f"PDF scanned-copy detected: {file_path.name}, "
+                    f"{detection.no_text_pages}/{detection.total_pages} pages without text layer"
+                )
+        except Exception as e:
+            logger.warning(f"Scanned-copy detection skipped for {file_path.name}: {e}")
+
         return ConversionResult(
             markdown_content=markdown_content,
             images=all_images,
             page_count=total_pages,
+            scan_detection=scan_detection,
         )
 
 

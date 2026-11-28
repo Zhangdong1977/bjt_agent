@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, status, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.exc import IntegrityError
 
 from backend.api.deps import DBSession, CurrentUser, is_interior_user
@@ -184,6 +184,58 @@ def _allowed_doc_types(project_type: str, duplicate_mode: str = "pair") -> set[s
     return {"duplicate_left", "duplicate_right", *DUPLICATE_SOURCE_TYPES}
 
 
+# 上传即拒的行：parse_error 带这个前缀，与「解析期失败」的行在 SQL 里可区分（巡检用）：
+#   select count(*) from documents where status='failed' and parse_error like '[上传被拒:%'
+REJECTED_UPLOAD_PARSE_ERROR_PREFIX = "[上传被拒:文件头与扩展名不符] "
+# 上传即拒的行不落盘：file_path 列非空，用这个标记值占位（下载接口的存在性检查自然 404）
+_REJECTED_UPLOAD_FILE_PATH = "rejected:file-format-mismatch"
+
+
+async def _record_rejected_upload(
+    db: DBSession,
+    *,
+    project_id: str | None,
+    owner_user_id: str,
+    doc_type: str,
+    original_filename: str,
+    detail: str,
+) -> None:
+    """上传被文件头判型拒收时，在 documents 表留一行 status='failed'。
+
+    复盘 §6.3：解析失败不留痕，DB 看起来 100% 成功。判型拒收发生在落盘之前，同样
+    需要留痕才能统计「假 .docx」的发生次数。不抛出：留痕失败不能影响给用户的 400 响应。
+    留下的行 status='failed'，不占上传配额（见 _count_uploads_toward_limit）。
+    """
+    try:
+        db.add(
+            Document(
+                project_id=project_id,
+                owner_user_id=owner_user_id,
+                doc_type=doc_type,
+                original_filename=(original_filename or "")[:255],
+                file_path=_REJECTED_UPLOAD_FILE_PATH,
+                status="failed",
+                parse_error=f"{REJECTED_UPLOAD_PARSE_ERROR_PREFIX}{detail}"[:4000],
+            )
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+
+
+async def _count_uploads_toward_limit(db: DBSession, **filters) -> int:
+    """数某角色下占配额的文档数；``status='failed'`` 的行不占配额。
+
+    解析失败的行现在会保留在库里（复盘 §6.3：失败留痕），若照常计数，一个坏文件就会
+    永久占住名额——查重 A/B 侧各只允许一份，用户删掉失败文件之前将再也传不了。
+    失败的文档不占配额，用户随时可以重传；``status`` 列有索引。
+    """
+    conditions = [getattr(Document, key) == value for key, value in filters.items()]
+    conditions.append(Document.status != "failed")
+    result = await db.execute(select(Document.id).where(and_(*conditions)))
+    return len(result.scalars().all())
+
+
 def _document_role_limit(project_type: str, doc_type: str) -> int:
     """Return a fail-closed per-project/draft limit for one document role."""
 
@@ -280,13 +332,10 @@ async def upload_document(
         )
 
     # Check the per-role document limit directly to avoid relationship lazy loading.
-    count_result = await db.execute(
-        select(Document).where(
-            Document.project_id == project_id,
-            Document.doc_type == doc_type,
-        )
+    # 解析失败（含上传即拒）的 failed 行不占配额（见 _count_uploads_toward_limit）
+    existing_count = await _count_uploads_toward_limit(
+        db, project_id=project_id, doc_type=doc_type
     )
-    existing_count = len(count_result.scalars().all())
     max_count = _document_role_limit(project.project_type, doc_type)
     if existing_count >= max_count:
         raise HTTPException(
@@ -294,7 +343,19 @@ async def upload_document(
             detail=f"该类型文档已达上限（{max_count}个），请先删除后再上传",
         )
 
-    _validate_upload_file(file)
+    try:
+        _validate_upload_file(file)
+    except UploadFileFormatMismatch as exc:
+        # 留痕：documents 表留一行 status='failed'（复盘：失败不留痕则 DB 看起来 100% 成功）
+        await _record_rejected_upload(
+            db,
+            project_id=project_id,
+            owner_user_id=str(current_user.id),
+            doc_type=doc_type,
+            original_filename=file.filename or "",
+            detail=str(exc.detail),
+        )
+        raise
 
     # Create project directory
     project_dir = settings.workspace_path / str(current_user.id) / project_id
@@ -556,13 +617,112 @@ MARKDOWN_EXTENSIONS = {"md", "markdown"}
 # 上述 md 后缀的文件名形式（带点），内容预览按 markdown 返回
 MARKDOWN_FILE_EXTS = {f".{ext}" for ext in MARKDOWN_EXTENSIONS}
 
+# 文件头判型（2026-11-28，复盘 §6.3）：改扩展名的旧 .doc（OLE 头 D0 CF 11 E0）落盘后
+# 解析必败（File is not a zip file），用户只看到一句英文报错且反复重传——11-04 一个用户
+# 一次 13 个全失败后删了项目。上传时按首部字节判型，给出可读提示。
+# 值 = 可接受的首部签名元组（任一命中即通过）。
+_MAGIC_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    # OOXML 均为 zip 容器；只认局部文件头 PK\x03\x04，空包/spanned 头不是合法 Office 文档
+    "docx": (b"PK\x03\x04",),
+    "xlsx": (b"PK\x03\x04",),
+    # PDF 头可在前 1024 字节内（规范允许前置字节）；首部直接是 %PDF- 的占绝大多数
+    "pdf": (b"%PDF-",),
+    "png": (b"\x89PNG\r\n\x1a\n",),
+    "jpg": (b"\xff\xd8\xff",),
+    "jpeg": (b"\xff\xd8\xff",),
+    "bmp": (b"BM",),
+    "webp": (b"RIFF",),
+}
+# 声明扩展名 → 实际内容（按首部判定），用于生成「文件实为 X」的可读提示
+_MAGIC_KIND_HINTS: tuple[tuple[bytes, str], ...] = (
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "旧版 .doc/.xls 等 Office 97-2003 文件"),
+    (b"PK\x03\x04", "zip 压缩包"),
+    (b"%PDF-", "PDF 文件"),
+    (b"{\\rtf", "RTF 文档"),
+    (b"<html", "HTML 网页文件"),
+    (b"<!DOCTYPE html", "HTML 网页文件"),
+)
+FILE_FORMAT_MISMATCH = "FILE_FORMAT_MISMATCH"
+# 旧版二进制 Office 的可读提示：按声明扩展名给出另存为建议
+_LEGACY_OFFICE_HINT = {
+    "docx": "文件实为旧版 .doc（Word 97-2003），请用 Word 打开后另存为 .docx 再上传",
+    "xlsx": "文件实为旧版 .xls（Excel 97-2003），请用 Excel 打开后另存为 .xlsx 再上传",
+}
+
+
+class UploadFileFormatMismatch(HTTPException):
+    """上传文件的扩展名与文件头不符。
+
+    ``status_code`` 恒为 400、``detail`` 为可直接展示给用户的中文文案（前端 XHR 上传把
+    ``detail`` 原样当错误文案显示，故必须是字符串而不是对象）；错误码放在 ``code`` 上。
+    调用方据 ``code`` 决定是否在 ``documents`` 表留一行 ``status='failed'``（复盘：解析
+    失败不留痕，DB 看起来 100% 成功）。
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+        self.code = FILE_FORMAT_MISMATCH
+
+
+def _detect_magic_kind(head: bytes) -> str | None:
+    """按文件首部返回可读的内容类型描述；识别不出返回 None。"""
+    lowered = head[:64].lstrip().lower()
+    for signature, hint in _MAGIC_KIND_HINTS:
+        if head.startswith(signature) or lowered.startswith(signature):
+            return hint
+    return None
+
+
+def _validate_upload_magic(file: "UploadFile", file_ext: str) -> None:
+    """声明扩展名与文件首部不符时抛 :class:`UploadFileFormatMismatch`。
+
+    只读首 8 字节，读完 ``seek(0)`` 复位——后续 ``throttled_save`` 从头读，不复位会把
+    落盘文件截掉头部。无法读取（非可 seek 流等）时放行，交给解析器兜底：判型是提示性的，
+    不能因为读不了头把合法上传拒掉。
+    """
+    signatures = _MAGIC_SIGNATURES.get(file_ext)
+    if not signatures:
+        # md/markdown 等文本格式无固定签名，不判
+        return
+    head = b""
+    try:
+        head = file.file.read(1024)
+        file.file.seek(0)
+    except Exception:
+        try:
+            file.file.seek(0)
+        except Exception:
+            pass
+        return
+    if not head:
+        return
+    if any(head.startswith(signature) for signature in signatures):
+        return
+    kind = _detect_magic_kind(head)
+    # 只有首部确实是 OLE 时才说"文件实为旧版 .doc/.xls"：按扩展名硬套会把 RTF、下载损坏的
+    # docx 也说成旧版 .doc，用户照着提示另存为也解决不了。
+    if kind is None:
+        kind = "无法识别的文件内容"
+        hint = (
+            f"文件内容与扩展名 .{file_ext} 不符（首部不是有效的 .{file_ext}），"
+            f"文件可能已损坏或不完整，请重新导出为 .{file_ext} 后上传"
+        )
+    elif kind.startswith("旧版") and file_ext in _LEGACY_OFFICE_HINT:
+        hint = _LEGACY_OFFICE_HINT[file_ext]
+    else:
+        hint = (
+            f"文件内容与扩展名 .{file_ext} 不符（首部像{kind}），"
+            f"请确认文件未损坏，或重新导出为 .{file_ext} 后上传"
+        )
+    raise UploadFileFormatMismatch(hint)
+
 
 def _validate_upload_file(
     file: UploadFile,
     allowed_extensions: set[str] | None = None,
     allowed_hint: str = "PDF、DOCX 或 XLSX",
 ) -> None:
-    """上传文件的通用校验：先大小，再校验文件名和扩展名。
+    """上传文件的通用校验：先大小，再校验文件名、扩展名和文件头。
 
     allowed_extensions 为 None 时用文档白名单；素材等放宽场景传入扩集
     （如 SUPPORTED_EXTENSIONS | IMAGE_EXTENSIONS）并同步 allowed_hint 文案。"""
@@ -593,6 +753,9 @@ def _validate_upload_file(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=detail,
         )
+
+    # 扩展名合法，再核文件头与扩展名是否相符（OLE 改名的假 .docx 在这里被拦下）
+    _validate_upload_magic(file, file_ext)
 
 
 async def _save_upload_file(
@@ -656,17 +819,17 @@ async def upload_draft_document(
             detail="文档类型不正确",
         )
 
+    # 数量上限一律排除「上传即被文件头判型拒收」的 failed 行（不占草稿配额，见
+    # _count_uploads_toward_limit）
+    draft_scope = {
+        "owner_user_id": current_user.id,
+        "project_id": None,
+        "source": "web",
+    }
+
     if doc_type in {"duplicate_left", "duplicate_right"}:
-        existing_result = await db.execute(
-            select(Document).where(
-                Document.owner_user_id == current_user.id,
-                Document.project_id.is_(None),
-                Document.doc_type == doc_type,
-                # 只数 Web 草稿：开放通道（source='api'）的上传不占 Web 配额
-                Document.source == "web",
-            )
-        )
-        if existing_result.scalars().first() is not None:
+        existing_count = await _count_uploads_toward_limit(db, **draft_scope, doc_type=doc_type)
+        if existing_count > 0:
             side = "A方" if doc_type == "duplicate_left" else "B方"
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -674,37 +837,35 @@ async def upload_draft_document(
             )
 
     if doc_type in {"tender", "bid"}:
-        existing_result = await db.execute(
-            select(Document).where(
-                Document.owner_user_id == current_user.id,
-                Document.project_id.is_(None),
-                Document.doc_type == doc_type,
-                Document.source == "web",
-            )
-        )
+        existing_count = await _count_uploads_toward_limit(db, **draft_scope, doc_type=doc_type)
         tender_bid_limit = _document_role_limit("review", doc_type)
-        if len(existing_result.scalars().all()) >= tender_bid_limit:
+        if existing_count >= tender_bid_limit:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"该类型文档已达上限（{tender_bid_limit}个），请先删除后再上传",
             )
 
     if doc_type in {"duplicate_bid", "duplicate_tender", "duplicate_public_reference"}:
-        existing_result = await db.execute(
-            select(Document).where(
-                Document.owner_user_id == current_user.id,
-                Document.project_id.is_(None),
-                Document.doc_type == doc_type,
-                Document.source == "web",
-            )
-        )
-        if len(existing_result.scalars().all()) >= _document_role_limit("duplicate", doc_type):
+        existing_count = await _count_uploads_toward_limit(db, **draft_scope, doc_type=doc_type)
+        if existing_count >= _document_role_limit("duplicate", doc_type):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="该查重文档类型已达到草稿上限，请先删除后再上传",
             )
 
-    _validate_upload_file(file)
+    try:
+        _validate_upload_file(file)
+    except UploadFileFormatMismatch as exc:
+        # 留痕：documents 表留一行 status='failed'（复盘：失败不留痕则 DB 看起来 100% 成功）
+        await _record_rejected_upload(
+            db,
+            project_id=None,
+            owner_user_id=str(current_user.id),
+            doc_type=doc_type,
+            original_filename=file.filename or "",
+            detail=str(exc.detail),
+        )
+        raise
 
     # 草稿文档落盘到 workspace/{user_id}/_drafts/{doc_type}/
     draft_dir = settings.workspace_path / str(current_user.id) / "_drafts" / doc_type

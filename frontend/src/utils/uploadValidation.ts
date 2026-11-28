@@ -102,3 +102,20 @@ export function uploadFilenameWarning(filename: string): string | null {
 export function uploadDocumentWarning(file: File): string | null {
   return uploadSizeWarning(file) ?? uploadFilenameWarning(file.name)
 }
+
+/**
+ * 与后端 REJECTED_UPLOAD_PARSE_ERROR_PREFIX 保持一致。后端在 documents.parse_error 前加这个
+ * 前缀，是为了让「上传即被文件头判型拒收」与「解析期失败」在 SQL 巡检里可区分；它是给
+ * 巡检看的标记，不该原样显示在文档卡片的失败原因里。
+ */
+const REJECTED_UPLOAD_PARSE_ERROR_PREFIX = '[上传被拒:文件头与扩展名不符] '
+
+/** 文档卡片显示的解析失败原因：去掉巡检用的方括号前缀。
+ *  只负责去前缀——空值返回空串，兜底文案由调用点自己的 `|| '…'` 决定（各页兜底不同）。 */
+export function parseErrorText(parseError: string | null | undefined): string {
+  const text = (parseError ?? '').trim()
+  if (text.startsWith(REJECTED_UPLOAD_PARSE_ERROR_PREFIX)) {
+    return text.slice(REJECTED_UPLOAD_PARSE_ERROR_PREFIX.length).trim()
+  }
+  return text
+}

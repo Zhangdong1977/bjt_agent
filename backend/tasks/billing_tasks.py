@@ -309,6 +309,13 @@ def settle_task_billing(self, task_kind: str, task_id: str) -> dict:
 @celery_app.task(bind=True, name="backend.tasks.billing_tasks.dispatch_pending_task_outbox")
 def dispatch_pending_task_outbox(self) -> dict:
     from backend.services.task_lifecycle import dispatch_pending_task_outbox as dispatch
+    from backend.services.task_observability import write_beat_heartbeat
+
+    # beat 心跳（2026-11-28 复盘 §7.3：beat 单点，停摆 121s 未登记）。本任务由 beat 每 10s
+    # 调度一次，是现成的周期信号——不新增 Celery 任务。写在 DB 那步**之前**：心跳只证明
+    # "beat 派发了且 worker 执行到了这里"，DB 故障不该伪装成 beat 停摆。
+    # 写失败绝不影响派发本身（write_beat_heartbeat 内部吞异常）。
+    write_beat_heartbeat()
 
     return asyncio.run(_run_with_global_engine(dispatch(limit=100)))
 

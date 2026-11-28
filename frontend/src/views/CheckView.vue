@@ -9,9 +9,10 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import DocumentParseProgress from '@/components/DocumentParseProgress.vue'
 import RuleDocSelectModal from '@/components/RuleDocSelectModal.vue'
-import { isLegacyDocFile, legacyDocWarning, isLegacyXlsFile, legacyXlsWarning, uploadDocumentWarning } from '@/utils/uploadValidation'
+import { isLegacyDocFile, legacyDocWarning, isLegacyXlsFile, legacyXlsWarning, uploadDocumentWarning, parseErrorText } from '@/utils/uploadValidation'
 import { showCheckDurationNotice } from '@/utils/checkDurationNotice'
 import { apiErrorText } from '@/utils/apiError'
+import { isScannedPdf, scannedPdfNotice } from '@/utils/scanNotice'
 import promoIllustration from '@/assets/images/ui/promo-illustration.jpg'
 import iconFileTheme from '@/assets/images/ui/common-icon-file-theme.png'
 import iconSearch from '@/assets/images/ui/common-icon-search.png'
@@ -518,11 +519,15 @@ function getStatusClass(status: string) {
                   />
                   <div v-else-if="doc.status === 'failed'" class="parse-error-block">
                     <span class="status status-error">解析失败</span>
-                    <p class="error-message">{{ doc.parse_error || '文档解析失败，请重试' }}</p>
+                    <p class="error-message">{{ parseErrorText(doc.parse_error) || '文档解析失败，请重试' }}</p>
                   </div>
                   <span v-else :class="['status', getStatusClass(doc.status)]">解析完成</span>
                   <p v-if="doc.page_count" class="doc-meta text-mono">
                     {{ doc.page_count }} 页, {{ doc.word_count }} 字
+                  </p>
+                  <!-- 扫描件：解析成功但无文本层，审查靠逐页 OCR，耗时与耗点明显更高 -->
+                  <p v-if="doc.status === 'parsed' && isScannedPdf(doc)" class="scan-notice">
+                    {{ scannedPdfNotice(doc) }}
                   </p>
                 </div>
               </div>
@@ -604,11 +609,15 @@ function getStatusClass(status: string) {
                   />
                   <div v-else-if="doc.status === 'failed'" class="parse-error-block">
                     <span class="status status-error">解析失败</span>
-                    <p class="error-message">{{ doc.parse_error || '文档解析失败，请重试' }}</p>
+                    <p class="error-message">{{ parseErrorText(doc.parse_error) || '文档解析失败，请重试' }}</p>
                   </div>
                   <span v-else :class="['status', getStatusClass(doc.status)]">解析完成</span>
                   <p v-if="doc.page_count" class="doc-meta text-mono">
                     {{ doc.page_count }} 页, {{ doc.word_count }} 字
+                  </p>
+                  <!-- 扫描件：解析成功但无文本层，审查靠逐页 OCR，耗时与耗点明显更高 -->
+                  <p v-if="doc.status === 'parsed' && isScannedPdf(doc)" class="scan-notice">
+                    {{ scannedPdfNotice(doc) }}
                   </p>
                 </div>
               </div>
@@ -989,6 +998,18 @@ function getStatusClass(status: string) {
   color: #999;
   font-size: 0.8rem;
   margin: 4px 0 0 0;
+}
+
+/* 扫描件提示：解析成功但无文本层，审查靠逐页 OCR（耗时/耗点高）——警示色，不标红 */
+.scan-notice {
+  color: #ad6800;
+  background: #fffbe6;
+  border: 1px solid #ffe58f;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 6px 0 0 0;
+  padding: 4px 8px;
 }
 
 .status {
