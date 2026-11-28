@@ -2882,7 +2882,14 @@ def test_scoring_items_of_and_render_text():
 
     assert scoring_items_of(None) == []
     assert scoring_items_of({"scoring_items": [{"title": "技术方案", "weight": "12分"}]}) == [
-        {"title": "技术方案", "weight": "12分", "criteria": "", "is_business": False}
+        {
+            "title": "技术方案",
+            "weight": "12分",
+            "criteria": "",
+            "is_business": False,
+            # 33 号 §5.1/§5.2：得分依据是否投标人既有事实（持证人数/行驶证/过往经验…）
+            "needs_bidder_facts": False,
+        }
     ]
     text = render_score_items_text([{"title": "技术方案", "weight": "12分", "criteria": "完整可行"}])
     assert "技术方案" in text and "12分" in text and "完整可行" in text

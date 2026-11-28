@@ -1392,14 +1392,31 @@ const supplementMaterialIds = ref<string[]>([]); // 本次会话补充上传的�
 const supplementBindings = ref<Record<string, string[]>>({}); // 问题 id → 本次会话为该问题补充的素材 id（反馈⑲：进度就地显示在问题卡下方）
 const reqActionError = ref(""); // 就近展示（页顶 pageError 在任务面板里易滚出视野，反馈⑨教训）
 
-/** 素材行状态灯（替代 Tag 色块）：解析/索引中呼吸，失败红，已索引绿。 */
-function materialStatus(item: WizardMaterial): { tone: "running" | "waiting" | "done" | "error"; text: string } {
+/** 素材「部分索引」说明（33 号 §1.3）：索引到单素材上限即停，其后内容未参与生成。
+ *  后端零迁移——index_status 仍是 indexed，只把说明写进 index_error，并以固定前缀开头
+ *  （与后端 MATERIAL_TRUNCATED_PREFIX 一致）；其余 index_error（解析/索引失败）不走此判定。 */
+const MATERIAL_TRUNCATED_PREFIX = "已索引前";
+
+function materialTruncationNote(item: WizardMaterial): string | null {
+  const message = String(item.index_error || "").trim();
+  return item.index_status === "indexed" && message.startsWith(MATERIAL_TRUNCATED_PREFIX)
+    ? message
+    : null;
+}
+
+function materialTruncationHint(item: WizardMaterial): string {
+  return `${materialTruncationNote(item) || ""}；建议拆分后分批上传（如按单位工程/章节拆成多份），让全部内容都进入索引。`;
+}
+
+/** 素材行状态灯（替代 Tag 色块）：解析/索引中呼吸，失败红，已索引绿，部分索引橙。 */
+function materialStatus(item: WizardMaterial): { tone: "running" | "waiting" | "done" | "error" | "todo"; text: string } {
   if (item.doc_status === "pending" || item.doc_status === "parsing") {
     return { tone: "running", text: item.doc_status === "pending" ? "排队解析" : "解析中" };
   }
   if (item.index_status === "indexing") return { tone: "running", text: "AI 索引中" };
   if (item.index_status === "pending") return { tone: "waiting", text: "排队索引" };
   if (item.index_status === "indexed") {
+    if (materialTruncationNote(item)) return { tone: "todo", text: "部分索引" };
     return { tone: "done", text: item.chunk_count ? `已索引（${item.chunk_count} 段）` : "已索引" };
   }
   return { tone: "error", text: "索引失败" };
@@ -1670,10 +1687,33 @@ function onAskQuestion() {
   });
 }
 
+// 追问侧栏「采纳并入需求」的出错原因就近显示（33 号 §5.1：生产 43 次 POST /qa/adopt 400——
+// 问卷没保存就点采纳，报错却经 withBusy 跑到页顶、在窄任务面板里被挤出视野，6317157b 因此流失）
+const qaActionError = ref("");
+
+/** 问卷是否已保存过（与后端 /qa/adopt 的 400 条件一致：requirements 为空＝没保存过作答）。 */
+const questionnaireSaved = computed(() => wizard.value?.requirements != null);
+// 作答一保存成功，「请先保存作答」的就近提示即过时，立即撤掉
+watch(questionnaireSaved, (saved) => {
+  if (saved) qaActionError.value = "";
+});
+
 function onAdoptQaAnswer(item: WizardQaHistoryItem) {
   if (!wizard.value || item.adopted) return;
+  // 前置校验：没保存过作答时后端必 400——就近提示、不发请求
+  if (!questionnaireSaved.value) {
+    qaActionError.value = "请先保存作答：上方「生成要求/问卷」区点「保存作答」后，再来采纳这条问答。";
+    return;
+  }
+  qaActionError.value = "";
   void withBusy("qaAdopt", async () => {
-    wizard.value = await apiAdoptAnswer(wizard.value!.id, item.question, item.answer);
+    try {
+      wizard.value = await apiAdoptAnswer(wizard.value!.id, item.question, item.answer);
+    } catch (error) {
+      // 采纳失败就近显示（含「请先保存作答」类的 400），不再只依赖页顶 pageError
+      qaActionError.value = friendlyError(error, "采纳失败，请稍后重试");
+      throw error;
+    }
     item.adopted = true;
     loadQaHistoryFromWizard(); // 服务端已同步置 adopted，以其为准（刷新后一致）
   });
@@ -2785,15 +2825,27 @@ const scoreCoverage = computed<WizardScoreCoverage[]>(() => {
       weight: typeof item.weight === "string" ? item.weight : "",
       criteria: typeof item.criteria === "string" ? item.criteria : "",
       is_business: item.is_business === true,
+      needs_bidder_facts: item.needs_bidder_facts === true,
       covered_by: Array.isArray(item.covered_by) ? (item.covered_by as unknown[]).map(String) : [],
     }))
     .filter((item) => item.title);
 });
 /** 商务/报价类得分点（E3）：商务人工准备、不计入覆盖；技术类未覆盖才提示补章。 */
 const businessScoreItems = computed(() => scoreCoverage.value.filter((item) => item.is_business));
-const uncoveredScoreItems = computed(
-  () => scoreCoverage.value.filter((item) => !item.is_business && !item.covered_by.length)
+/** 得分依据为投标人既有事实的得分点（33 号 §5.2）：靠商务附件得分、技术章认领不了，
+ *  既不算「已覆盖」也不算「未覆盖」——混进未覆盖会变成虚假的补章提示。 */
+const bidderFactScoreItems = computed(
+  () => scoreCoverage.value.filter((item) => !item.is_business && item.needs_bidder_facts),
 );
+const uncoveredScoreItems = computed(
+  () => scoreCoverage.value.filter((item) => !item.is_business && !item.needs_bidder_facts && !item.covered_by.length)
+);
+/** 覆盖卡每行徽标文案：商务 → 人工准备；既有事实 → 需商务附件支撑；其余看有无章节响应。 */
+function coverageBadgeText(item: WizardScoreCoverage): string {
+  if (item.is_business) return "商务人工准备";
+  if (item.needs_bidder_facts) return "需商务附件支撑";
+  return item.covered_by.length ? "已覆盖" : "未覆盖";
+}
 /** summary.fig_stats（批次五 E1 观察）：全稿图表块计数；旧任务无该字段。 */
 const figStats = computed<WizardFigStats | null>(() => {
   const raw = task.value?.summary?.fig_stats;
@@ -3562,6 +3614,8 @@ onUnmounted(() => {
               <span class="doc-name">{{ item.original_filename }}</span>
               <Tag v-if="item.category" color="default">{{ item.category }}</Tag>
               <StatusDot :tone="materialStatus(item).tone">{{ materialStatus(item).text }}</StatusDot>
+              <!-- 部分索引（33 号 §1.3）：后端到单素材上限即停，其后内容未参与生成——必须让用户看见 -->
+              <Tag v-if="materialTruncationNote(item)" color="orange" :title="materialTruncationHint(item)">部分索引</Tag>
               <button v-if="item.index_status === 'indexed'" type="button" class="link-btn" @click="viewMaterialIndex(item)">查看索引</button>
               <button v-if="item.index_status === 'failed'" type="button" class="link-btn" @click="reindexFailed(item)">重试索引</button>
               <button type="button" class="link-btn danger" @click="removeMaterial(item)">删除</button>
@@ -3703,7 +3757,7 @@ onUnmounted(() => {
               </div>
               <div v-for="item in supplementProgressItems" :key="item.id" class="sp-row">
                 <span class="sp-name" :title="item.original_filename || ''">{{ item.original_filename }}</span>
-                <StatusDot :tone="materialStatus(item).tone">{{ materialStatus(item).text }}</StatusDot>
+                <StatusDot :tone="materialStatus(item).tone" :title="materialTruncationNote(item) ? materialTruncationHint(item) : undefined">{{ materialStatus(item).text }}</StatusDot>
                 <button
                   v-if="item.index_status === 'failed'"
                   type="button"
@@ -3735,7 +3789,7 @@ onUnmounted(() => {
                 <div v-if="ensureAnswerDraft(question).action === 'supplemented'" class="q-supplement">
                   <div v-for="item in qSupplementItems(question.id)" :key="item.id" class="sp-row">
                     <span class="sp-name" :title="item.original_filename || ''">{{ item.original_filename }}</span>
-                    <StatusDot :tone="materialStatus(item).tone">{{ materialStatus(item).text }}</StatusDot>
+                    <StatusDot :tone="materialStatus(item).tone" :title="materialTruncationNote(item) ? materialTruncationHint(item) : undefined">{{ materialStatus(item).text }}</StatusDot>
                     <button
                       v-if="item.index_status === 'failed'"
                       type="button"
@@ -3952,6 +4006,7 @@ onUnmounted(() => {
               <StatusDot tone="running">正在结合素材作答…</StatusDot>
             </div>
           </div>
+          <p v-if="qaActionError" class="wiz-error" style="margin:0 0 8px" role="alert">{{ qaActionError }}</p>
           <div class="qa-input-row">
             <input
               v-model="qaQuestion"
@@ -4371,15 +4426,15 @@ onUnmounted(() => {
             <div v-if="!taskRunning && scoreCoverage.length" class="card qc-card">
               <h3>得分点覆盖</h3>
               <p class="hint" style="margin:0 0 8px">
-                {{ scoreCoverage.length }} 个评分项已映射<template v-if="businessScoreItems.length">（含商务/报价类 {{ businessScoreItems.length }} 项，商务人工准备、不计入覆盖）</template>；<template v-if="uncoveredScoreItems.length">技术类尚有 {{ uncoveredScoreItems.length }} 项未覆盖——超出技术标生成范围或需在大纲补章（商务标请线下编制）。</template><template v-else>技术类评分项均有章节响应。</template>
+                {{ scoreCoverage.length }} 个评分项已映射<template v-if="businessScoreItems.length">（含商务/报价类 {{ businessScoreItems.length }} 项，商务人工准备、不计入覆盖）</template><template v-if="bidderFactScoreItems.length">（{{ bidderFactScoreItems.length }} 项靠持证人数/行驶证/过往经验等投标人既有材料得分，技术章只在正文写「（请补充）」指向商务附件，不计入覆盖）</template>；<template v-if="uncoveredScoreItems.length">技术类尚有 {{ uncoveredScoreItems.length }} 项未覆盖——超出技术标生成范围或需在大纲补章（商务标请线下编制）。</template><template v-else>技术类评分项均有章节响应。</template>
               </p>
               <ul class="qc-list coverage-list">
                 <li
                   v-for="(item, index) in scoreCoverage"
                   :key="index"
-                  :class="{ error: !item.is_business && !item.covered_by.length }"
+                  :class="{ error: !item.is_business && !item.needs_bidder_facts && !item.covered_by.length, facts: item.needs_bidder_facts }"
                 >
-                  <span class="qc-badge">{{ item.is_business ? "商务人工准备" : item.covered_by.length ? "已覆盖" : "未覆盖" }}</span>
+                  <span class="qc-badge">{{ coverageBadgeText(item) }}</span>
                   <span class="score-title">{{ item.title }}</span>
                   <span v-if="item.weight" class="score-weight">{{ item.weight }}</span>
                   <span v-if="item.covered_by.length" class="qc-node">{{ item.covered_by.join("、") }}</span>
@@ -4572,6 +4627,8 @@ onUnmounted(() => {
 .qc-list>li.error{background:#fff1f0;color:#a8071a}
 .qc-badge{flex:none;padding:0 7px;border-radius:8px;background:#ededed;color:#666;font-size:10.5px;font-weight:600}
 .qc-list>li.error .qc-badge{background:#ffccc7;color:#a8071a}
+/* 既有事实类得分点（33 号 §5.2）：橙色「需商务附件支撑」——不是错误，但不能算已覆盖 */
+.qc-list>li.facts .qc-badge{background:#ffe7ba;color:#ad4e00}
 .qc-node{flex:none;padding:0 6px;border-radius:6px;border:1px solid #e8e8e8;color:#888;font-size:10.5px}
 /* 审读报告（23 号 O5）：严重红/中等橙/轻微灰徽标，中等行浅橙底 */
 .qc-badge.rev-high{background:#ffccc7;color:#a8071a}

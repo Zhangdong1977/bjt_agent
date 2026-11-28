@@ -56,6 +56,7 @@ from backend.agent.bid_doc_checks import (
     renumber_captions,
     stance_conflict_targets,
     strip_leading_title_headings,
+    subject_is_software_bid,
 )
 from backend.agent.bidfig import (
     INVALID_PLACEHOLDER,
@@ -69,7 +70,21 @@ logger = logging.getLogger(__name__)
 
 MATERIAL_CHUNK_MAX_CHARS = 1_500
 MATERIAL_CHUNK_META_CONTEXT_CHARS = 600
-MATERIAL_MAX_CHUNKS = 200
+# 单素材索引上限＝字数预算 + 块数上限，取先到者（2026-11-28 生产复盘 32 号 §5.2：146,366 字的
+# 概算书只索引到第 43,926 行、其后 66% 未进索引，索引任务却显示 completed/已索引）。
+# - MATERIAL_MAX_CHARS 300_000：生产素材最长约 14.6 万字（803 页），留 2 倍余量；
+#   按实际进索引的分块字符数计。
+# - MATERIAL_MAX_CHUNKS 3_000：只作「超多小块」的保护，不能反过来成为字数预算内的瓶颈。
+#   块上限原本是 200，而生产实测每块 111～732 字——同一块数上限下短段落文档只覆盖
+#   2.2 万字、长表格文档 14.6 万字，覆盖率相差 6 倍，这才是截断的真因。
+#   取值依据：要保证 300k 字预算内**任何**块尺寸分布都先到字数上限，块数上限须 ≥
+#   预算 / 最小块尺寸 = 300_000 / 111 ≈ 2,703；取 3_000（留 11% 余量）。
+#   注：方案文档里举例的 900 对应平均 333 字/块，150k 字的短段落文档仍会被 900 块先截断
+#   在约 10 万字处（≈1,350 块），不满足「150k 字短段落文档不截断」的验收，故不取 900。
+MATERIAL_MAX_CHARS = 300_000
+MATERIAL_MAX_CHUNKS = 3_000
+# 截断覆盖率写进 index_error / index.md 头部时的文案前缀（前端素材卡按此前缀识别「部分索引」）
+MATERIAL_TRUNCATED_PREFIX = "已索引前"
 QUESTIONNAIRE_MAX_QUESTIONS = 15
 SPEC_CONTEXT_MAX_CHARS = 16_000
 # AI 修改时「当前大纲」的上下文预算，单独给、不与上面的通用预算共用（2026-11-25 生产工单：
@@ -507,6 +522,187 @@ def estimate_review_continue_points(
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 
 
+@dataclass
+class MaterialSplitResult:
+    """切块结果 + 覆盖统计（2026-11-28 生产复盘：满上限直接静默丢弃，无日志无状态）。
+
+    truncated=True 表示原文有内容没进索引。
+
+    覆盖口径（两个数字必须同口径，否则未截断的文档也会显示「已索引前 97%」——
+    切块器本来就不把标题行/空行放进分块）：covered_chars 是「原文中已被索引到的字符
+    位置」＝最后一个已发出分块所属段落在原文中的结束偏移；total_chars=len(markdown)。
+    未截断时二者恒等；截断时 covered/total 就是「索引到原文的百分之几」。
+    """
+
+    chunks: list[dict[str, Any]]
+    truncated: bool
+    covered_chars: int
+    total_chars: int
+    limit_reason: str = ""  # ""=未截断；"chars"=字数预算先到；"chunks"=块数上限先到
+
+    @property
+    def covered_ratio(self) -> float:
+        return covered_char_ratio(self.covered_chars, self.total_chars)
+
+
+def covered_char_ratio(covered_chars: int, total_chars: int) -> float:
+    """覆盖率（0~1）；total<=covered 或 total 为 0 时按 1 计。"""
+    if total_chars <= 0 or covered_chars >= total_chars:
+        return 1.0
+    return max(0.0, min(1.0, covered_chars / total_chars))
+
+
+def material_coverage_header(total_chars: int, covered_chars: int) -> str:
+    """index.md 头部的边界说明行：让子代理与用户都知道这份素材索引到哪里为止。
+
+    未截断时也写一行（共 N 字、已全部索引）——子代理据此判断「素材里没找到」是否可信。
+    「已全部」只看 covered>=total（不看取整后的百分比，99.99% 不得说成全部）。
+    """
+    if covered_chars >= total_chars:
+        return f"<!-- 索引范围：本文档共 {total_chars} 字，已全部索引 -->"
+    percent = int(covered_char_ratio(covered_chars, total_chars) * 100)
+    return f"<!-- 索引范围：本文档共 {total_chars} 字，已索引前 {percent}%（其后的内容未参与生成） -->"
+
+
+def material_truncated_error(covered_chars: int, total_chars: int, limit_reason: str = "") -> str:
+    """截断时写进 bid_wizard_materials.index_error 的说明（零迁移：status 仍为 indexed）。
+
+    文案以 MATERIAL_TRUNCATED_PREFIX 开头，前端素材卡据此显示「部分索引」徽标。
+    """
+    percent = int(covered_char_ratio(covered_chars, total_chars) * 100)
+    cause = "达到单素材块数上限" if limit_reason == "chunks" else "达到单素材字数上限"
+    return f"{MATERIAL_TRUNCATED_PREFIX} {percent}%（{cause}），其余内容未参与生成"
+
+
+def split_material_chunks_with_stats(
+    markdown: str,
+    *,
+    max_chars: int = MATERIAL_CHUNK_MAX_CHARS,
+    max_total_chars: int | None = None,
+    max_chunks: int | None = None,
+) -> MaterialSplitResult:
+    """split_material_chunks 的带统计版本：返回 chunks + 是否截断 + 覆盖率。
+
+    上限语义＝字数预算（MATERIAL_MAX_CHARS，按实际发出去的分块字符数计）与块数上限
+    （MATERIAL_MAX_CHUNKS）取先到者。覆盖口径见 MaterialSplitResult。
+    """
+    budget = MATERIAL_MAX_CHARS if max_total_chars is None else max_total_chars
+    chunk_cap = MATERIAL_MAX_CHUNKS if max_chunks is None else max_chunks
+    text = markdown or ""
+    total_chars = len(text)
+    # (heading, location, paragraph, 段落在原文中的结束偏移)
+    units: list[tuple[str, str, str, int]] = []
+    stack: list[tuple[int, str]] = []  # (heading level, heading) 栈 → 标题路径
+    heading = ""
+    location = ""
+    buffer: list[str] = []
+    buffer_end = 0
+    offset = 0
+    # keepends 只为算偏移；buffer 里存不带行尾的行——分块文本由 "\n".join 还原，
+    # 与改动前（splitlines() 不带行尾）逐字节一致，段落之间不会多出空行
+    for raw_line in text.splitlines(keepends=True):
+        line_end = offset + len(raw_line)
+        offset = line_end
+        line = raw_line.rstrip("\r\n")
+        match = _HEADING_RE.match(line.strip())
+        if match:
+            if buffer:
+                units.append((heading, location, "\n".join(buffer).strip(), buffer_end))
+                buffer = []
+            level = len(match.group(1))
+            heading = match.group(2).strip()[:200]
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, heading))
+            location = " > ".join(text_ for _, text_ in stack)[:300]
+            continue
+        buffer.append(line)
+        if line.strip():
+            buffer_end = line_end  # 只记到最后一行有内容的行，段尾空行不算「已覆盖的内容」
+    if buffer:
+        units.append((heading, location, "\n".join(buffer).strip(), buffer_end))
+
+    chunks: list[dict[str, Any]] = []
+    emitted = 0  # 实际发出去的分块字符数（字数预算按此计）
+    covered = 0  # 原文中已被索引到的字符位置（覆盖率按此计）
+    limit_reason = ""
+    dropped = False  # 有内容被丢弃或削短（无论是否还有后续段落）
+
+    def _room() -> bool:
+        return len(chunks) < chunk_cap and emitted < budget
+
+    def _stop_reason() -> str:
+        return "chunks" if len(chunks) >= chunk_cap else "chars"
+
+    def _emit(heading: str, location: str, text: str, piece_end: int) -> None:
+        """发出一片；piece_end 是这一片内容在原文中的结束偏移（用于覆盖位置）。"""
+        nonlocal emitted, covered, limit_reason, dropped
+        text = text.strip()
+        if not text:
+            return
+        if not _room():
+            limit_reason = limit_reason or _stop_reason()
+            dropped = True
+            return
+        # 字数预算先到：这一片只发预算内剩下的部分（片内再截，不丢整片）
+        if emitted + len(text) > budget:
+            text = text[: budget - emitted].rstrip()
+            limit_reason = limit_reason or "chars"
+            dropped = True
+            if not text:
+                return
+        chunks.append(
+            {
+                "no": len(chunks) + 1,
+                "heading": heading,
+                "location": location or f"第{len(chunks) + 1}段",
+                "text": text,
+            }
+        )
+        emitted += len(text)
+        covered = piece_end
+
+    for heading, location, paragraph, unit_end in units:
+        if not paragraph:
+            continue
+        if not _room():
+            dropped = True
+            limit_reason = limit_reason or _stop_reason()
+            break
+        if len(paragraph) <= max_chars:
+            _emit(heading, location, paragraph, unit_end)
+            continue
+        # oversized paragraph: hard split on sentence boundaries
+        start = 0
+        while start < len(paragraph):
+            if not _room():
+                dropped = True
+                limit_reason = limit_reason or _stop_reason()
+                break
+            window = paragraph[start : start + max_chars]
+            cut = max(window.rfind("。"), window.rfind("；"), window.rfind("\n"))
+            if cut < max_chars // 2:
+                cut = max_chars
+            piece_end = min(start + cut, len(paragraph))
+            # 片在原文中的结束位置＝段落结束偏移减去段落里尚未发出的字符数。
+            # 解析产物是 LF 文本，段落文本与原文区间等长；CRLF 时段落比原文短若干个 \r，
+            # 误差仅为 \r 个数（远小于 1%），且结果恒 ≤ unit_end，不影响 covered ≤ total。
+            piece_offset = unit_end if piece_end >= len(paragraph) else max(0, unit_end - (len(paragraph) - piece_end))
+            _emit(heading, location, paragraph[start:piece_end], piece_offset)
+            start += cut
+        if dropped and not _room():
+            break
+    if not dropped and covered < total_chars and not text[covered:].strip():
+        covered = total_chars  # 原文尾部只有空白：视为全部覆盖（与「已全部索引」一致）
+    return MaterialSplitResult(
+        chunks=chunks,
+        truncated=dropped,
+        covered_chars=covered,
+        total_chars=total_chars,
+        limit_reason=limit_reason if dropped else "",
+    )
+
+
 def split_material_chunks(
     markdown: str, *, max_chars: int = MATERIAL_CHUNK_MAX_CHARS
 ) -> list[dict[str, Any]]:
@@ -515,59 +711,9 @@ def split_material_chunks(
     解析产物是 markdown：按标题分块、按段落打包到 max_chars 附近；单段超长硬切。
     分段文本由代码确定性生成（可回溯原文），LLM 只负责摘要/关键词（见 INDEX_META_*）。
     每段携带 location（标题路径，§5.3 frontmatter 的「原文定位」）。
+    上限与截断统计见 split_material_chunks_with_stats（本函数只返回分段列表）。
     """
-    units: list[tuple[str, str, str]] = []  # (heading, location, paragraph)
-    stack: list[tuple[int, str]] = []  # (heading level, heading) 栈 → 标题路径
-    heading = ""
-    location = ""
-    buffer: list[str] = []
-    for raw_line in (markdown or "").splitlines():
-        match = _HEADING_RE.match(raw_line.strip())
-        if match:
-            if buffer:
-                units.append((heading, location, "\n".join(buffer).strip()))
-                buffer = []
-            level = len(match.group(1))
-            heading = match.group(2).strip()[:200]
-            while stack and stack[-1][0] >= level:
-                stack.pop()
-            stack.append((level, heading))
-            location = " > ".join(text for _, text in stack)[:300]
-            continue
-        buffer.append(raw_line)
-    if buffer:
-        units.append((heading, location, "\n".join(buffer).strip()))
-
-    chunks: list[dict[str, Any]] = []
-
-    def _emit(heading: str, location: str, text: str) -> None:
-        text = text.strip()
-        if text and len(chunks) < MATERIAL_MAX_CHUNKS:
-            chunks.append(
-                {
-                    "no": len(chunks) + 1,
-                    "heading": heading,
-                    "location": location or f"第{len(chunks) + 1}段",
-                    "text": text,
-                }
-            )
-
-    for heading, location, paragraph in units:
-        if not paragraph:
-            continue
-        if len(paragraph) <= max_chars:
-            _emit(heading, location, paragraph)
-            continue
-        # oversized paragraph: hard split on sentence boundaries
-        start = 0
-        while start < len(paragraph) and len(chunks) < MATERIAL_MAX_CHUNKS:
-            window = paragraph[start : start + max_chars]
-            cut = max(window.rfind("。"), window.rfind("；"), window.rfind("\n"))
-            if cut < max_chars // 2:
-                cut = max_chars
-            _emit(heading, location, paragraph[start : start + cut])
-            start += cut
-    return chunks
+    return split_material_chunks_with_stats(markdown, max_chars=max_chars).chunks
 
 
 def render_chunk_file(chunk: dict[str, Any], meta: dict[str, Any]) -> str:
@@ -755,7 +901,14 @@ def build_requirements_text(requirements: dict[str, Any] | None) -> str:
     if style_line:
         lines.append(style_line)
     # 应答口径（23 号 O3）：已确认的三态口径按措辞模板注入；未确认（AI 建议草稿）不注入
-    lines.extend(build_capability_lines((requirements or {}).get("capability_map")))
+    # existing 句主语取口径卡统一称谓（2026-11-28：不再写死「本系统已实现」）
+    style_card = normalize_style_card((requirements or {}).get("style_card")) or {}
+    lines.extend(
+        build_capability_lines(
+            (requirements or {}).get("capability_map"),
+            self_reference=str(style_card.get("self_reference") or ""),
+        )
+    )
     for question in (requirements or {}).get("questions") or []:
         if not isinstance(question, dict):
             continue
@@ -803,6 +956,9 @@ def normalize_style_card(raw: Any) -> dict[str, Any] | None:
 
     非 dict/全空返回 None（存量无口径卡语义）；self_reference 不在候选池时回退「我司」；
     forbidden_words 去重限长（脱敏词表只放短词，防把整句塞进机检 count）。
+    notes 与统一称谓对齐（2026-11-28 生产复盘：self_reference=「我公司」而 notes 写
+    「统一以『我方』指代」——同一张卡两种说法，下游 prompt 自相矛盾）：notes 里「以『X』指代」
+    句式的 X 若是候选池里的另一种称谓，以 self_reference 为准改写。
     """
     if not isinstance(raw, dict):
         return None
@@ -819,12 +975,33 @@ def normalize_style_card(raw: Any) -> dict[str, Any] | None:
         "project_short_name": str(raw.get("project_short_name") or "").strip()[:200],
         "self_reference": self_reference,
         "forbidden_words": words,
-        "notes": str(raw.get("notes") or "").strip()[:500],
+        "notes": align_notes_with_self_reference(str(raw.get("notes") or "").strip()[:500], self_reference),
     }
     if not any((card["company_name"], card["project_short_name"], card["notes"], words)):
         # 只有默认称谓也算有效口径卡（统一称谓是 O4 机检的驱动项）
         return card if raw.get("self_reference") else None
     return card
+
+
+# notes 里「以『X』指代/自称/称呼」句式：X 被「」『』"" 或裸文字包着，后跟「指代/自称/称呼/简称」
+_NOTES_REFERENCE_RE = re.compile(
+    r"(以|用|使用)\s*[『「“\"']?\s*(我司|我公司|我方|本公司)\s*[』」”\"']?\s*(?:来)?\s*(指代|自称|称呼|简称)"
+)
+
+
+def align_notes_with_self_reference(notes: str, self_reference: str) -> str:
+    """把 notes 里的「以『另一种称谓』指代」改写成所选称谓；其余文字不动。
+
+    只在 notes 明确点名的称谓 ≠ self_reference 时改写（用户手写的其它内容一律不碰）。
+    """
+    if not notes or self_reference not in SELF_REFERENCE_CHOICES:
+        return notes
+
+    def _replace(match: re.Match) -> str:
+        return match.group(0).replace(match.group(2), self_reference)
+
+    aligned, count = _NOTES_REFERENCE_RE.subn(_replace, notes)
+    return aligned if count else notes
 
 
 def build_style_card_text(style_card: Any) -> str:
@@ -844,14 +1021,20 @@ def build_style_card_text(style_card: Any) -> str:
     return "- [口径卡] " + "；".join(parts)
 
 
-def build_capability_lines(capability_map: Any) -> list[str]:
+def build_capability_lines(capability_map: Any, self_reference: str = "") -> list[str]:
     """已确认口径 → 章节措辞规则行（O3 措辞模板注入；未确认条目不注入）。
 
-    existing→「本系统已实现」+引用素材依据；build→「本项目建设内容」+实施交付安排；
+    existing→「{称谓}已具备/已有成果」+引用素材依据；build→「本项目建设内容」+实施交付安排；
     confirm→不得写具体能力参数，用（请补充）占位（不虚构）。
+
+    self_reference＝口径卡的统一称谓（我公司/我方/我司/本公司），作 existing 句的主语；
+    2026-11-28 生产复盘（32 号 §5.2）：模板曾写死「本系统已实现」——母本是软件标，套到
+    施工图设计标上产出 21 章 30 处病句，其中两处把指令原文写进标书。现在不得用「本系统」
+    指代投标人；无口径卡/非法值时回退中性的「我方」（不替用户挑公司称谓）。
     """
     if not isinstance(capability_map, list):
         return []
+    subject = resolve_self_reference(self_reference)
     lines: list[str] = []
     for raw in capability_map[:CAPABILITY_MAX_ITEMS]:
         if not isinstance(raw, dict) or raw.get("confirmed") is not True:
@@ -867,12 +1050,25 @@ def build_capability_lines(capability_map: Any) -> list[str]:
         if stance == "existing":
             evidence = str(raw.get("evidence") or "").strip()
             basis = f"，依据素材「{evidence[:100]}」中的能力事实" if evidence else "，须引用素材池中的真实能力事实"
-            lines.append(f"- [口径-现有已实现] {label}：表述为「本系统已实现」{basis}")
+            lines.append(
+                f"- [口径-现有已实现] {label}：表述为「{subject}已具备该项能力/已有相应成果」{basis}；"
+                f"不得用「本系统」指代投标人"
+            )
         elif stance == "build":
             lines.append(f"- [口径-本项目建设] {label}：表述为「本项目建设内容」，并给出实施与交付阶段安排")
         else:
             lines.append(f"- [口径-待确认] {label}：未确认前不得写具体能力参数与指标，用（请补充）占位，严禁虚构")
     return lines[:12]
+
+
+# 无口径卡时 existing 句主语的中性回退（SELF_REFERENCE_CHOICES 里不带「公司」字样的那个）
+_DEFAULT_SELF_REFERENCE = "我方"
+
+
+def resolve_self_reference(raw: Any) -> str:
+    """口径卡统一称谓归一：候选池内原样返回，否则回退中性「我方」。"""
+    value = str(raw or "").strip()
+    return value if value in SELF_REFERENCE_CHOICES else _DEFAULT_SELF_REFERENCE
 
 
 def normalize_capability_map(raw: Any) -> list[dict[str, Any]]:
@@ -1078,6 +1274,51 @@ def is_business_scoring_item(title: str, criteria: str = "") -> bool:
     )
 
 
+# 「得分依据是否为投标人既有事实」（2026-11-28 生产复盘 32 号 §5.1/§5.3，33 号 §5.1/§5.2）。
+# 这类评分项靠的是投标人已经拥有、无法靠写技术标正文产生的东西——持证人数、车辆行驶证、
+# 过往经验/业绩、资质证书、获奖、研发团队规模、认证、软件 license、设备产权。
+# 技术标正文只能写「（请补充）」指向商务附件，所以：
+#   ① confirm 硬门禁不阻断（d90043a0 的 7 项阻断全是企业资质/历史类，用户点 39 次全 422 后流失）；
+#   ② 覆盖矩阵不算「已覆盖」（87 个已覆盖里 12 项实为自有事实类，矩阵给了虚假安心）。
+# 与 is_business_scoring_item 的区别：商务项是「商务分」；这里是「技术分但只能靠附件得」。
+# 判据取自复盘 s29_overclaim.py 的强信号（已在生产 12 项上验证）+ d90043a0 的 7 项原文。
+# 宁漏勿误：只收「一眼就是既有事实」的给分句式；拿不准按普通技术项处理。
+_BIDDER_FACT_STRONG_RE = re.compile(
+    r"(?:承担过|承揽过|完成过|近\s*\d+\s*年(?:内|以来)?|自\s*\d{4}\s*年以来|累计(?:金额|合同额)|合同额|"
+    r"每(?:有|提供|多提供|增加)\s*\d*\s*(?:名|人|辆|套|台|个)|每有\s*1\s*人持证|"
+    r"需提供|须提供|(?:提供|出示|提交)[^，。；]{0,16}(?:行驶证|产权证|发票|执照|license|许可|证明材料|证明)|"
+    r"行驶证|产权|自有(?:设备|车辆|仪器|工具|软件)|软件\s*license|license|许可(?:证)?|"
+    r"(?:具有|具备|拥有|取得)[^，。；]{0,12}(?:资质|认证|证书|执照|许可)|"
+    r"(?:证书|证照|认证)[^，。；]{0,8}得\s*\d+(?:\.\d+)?\s*分)"
+)
+# 标题本身即既有事实（无需再看评审标准是否要求出示证明）：这些对象只能靠投标人已有的材料得分
+_BIDDER_FACT_TITLE_ONLY_RE = re.compile(
+    r"(?:获奖|奖项|荣誉|凭证|研发团队(?:规模)?|科研经费|创新(?:成果|激励机制)|绩效评价|履约评价|"
+    r"优质工程|公正性|企业信用|信用(?:评价|等级|记录)|纳税|绿色认证|不良行为|通报|"
+    r"服务团队作业人员|专用车辆|仪表工具)"
+)
+# 既有事实类信号词（弱）：标题点名 + 评审标准要求出示证明材料，两个条件同时成立才算
+# （「项目经验」「业绩」这类词单独出现可能是技术内容，防误伤）
+_BIDDER_FACT_WEAK_TITLE_RE = re.compile(r"(?:业绩|经验|资质|证书|认证)")
+_BIDDER_FACT_EVIDENCE_RE = re.compile(r"(?:提供|出示|附|提交)[^，。；]{0,10}(?:证明|证书|证件|扫描件|复印件|照片|发票|材料)")
+
+
+def is_bidder_fact_scoring_item(title: str, criteria: str = "") -> bool:
+    """评分项的得分依据是否为投标人既有事实（见上方注释；True 的项不阻断确认、不算已覆盖）。"""
+    title = str(title or "")
+    criteria = str(criteria or "")
+    if not title.strip() and not criteria.strip():
+        return False
+    if _BIDDER_FACT_STRONG_RE.search(criteria) or _BIDDER_FACT_STRONG_RE.search(title):
+        return True
+    if _BIDDER_FACT_TITLE_ONLY_RE.search(title):
+        return True
+    # 弱信号词 + 评审标准明确要求出示证明材料（两个条件同时成立）
+    if _BIDDER_FACT_WEAK_TITLE_RE.search(title) and _BIDDER_FACT_EVIDENCE_RE.search(criteria):
+        return True
+    return False
+
+
 def scoring_items_of(analysis: dict[str, Any] | None) -> list[dict[str, str]]:
     """从招标要素里取结构化评分台账；旧向导/无评分办法时为空列表（全链路判空跳过，决策 42 口径）。"""
     if not isinstance(analysis, dict):
@@ -1100,6 +1341,9 @@ def scoring_items_of(analysis: dict[str, Any] | None) -> list[dict[str, str]]:
                 "criteria": criteria,
                 # 商务/报价类评分项（E3）：不注入章节 prompt、覆盖矩阵不认领
                 "is_business": is_business_scoring_item(title, criteria),
+                # 得分依据是投标人既有事实（持证人数/行驶证/过往经验/资质/获奖…）：
+                # 技术标正文只能写「（请补充）」——不阻断确认、覆盖矩阵不算已覆盖（2026-11-28）
+                "needs_bidder_facts": is_bidder_fact_scoring_item(title, criteria),
             }
         )
     return result
@@ -1189,16 +1433,28 @@ def score_coverage_matrix(
     generated_node_ids: list[str],
     scoring_items: list[dict[str, str]],
 ) -> list[dict[str, Any]]:
-    """得分点覆盖矩阵（S9 判定点核查）：每个评分项被哪些已生成章节响应（自身或祖先命中）。"""
+    """得分点覆盖矩阵（S9 判定点核查）：每个评分项被哪些已生成章节响应（自身或祖先命中）。
+
+    两类不认领（covered_by 恒空）：商务项（E3，标"商务人工准备"）；得分依据为投标人既有事实的项
+    （2026-11-28：持证人数/行驶证/过往经验等，技术章正文只写得出「（请补充）」，标
+    "需商务附件支撑"——生产 87 个已覆盖里 12 项是这种，矩阵给了虚假安心）。
+    needs_bidder_facts 未随 item 传入时（存量调用方）在此现算，行为一致。
+    """
     matrix: list[dict[str, Any]] = []
     generated = [str(node_id) for node_id in generated_node_ids or []]
     for item in scoring_items:
         is_business = bool(item.get("is_business"))
+        needs_facts = (
+            bool(item.get("needs_bidder_facts"))
+            if "needs_bidder_facts" in item
+            else is_bidder_fact_scoring_item(str(item.get("title") or ""), str(item.get("criteria") or ""))
+        )
         key = _norm_match_key(item["title"])
         covered_by: list[str] = []
         # 商务项不认领（E3）：covered_by 恒空、前端覆盖卡标"商务人工准备"——
         # 技术章写的是产品/方案实现，不等于响应了本标书的商务得分点
-        if key and not is_business:
+        # 既有事实项同理不认领：技术章即使点了名，也只是写了「（请补充）」指向商务附件
+        if key and not is_business and not needs_facts:
             for node_id in generated:
                 chain_text = "".join(
                     _norm_match_key(f"{n.get('title') or ''}{n.get('summary') or ''}")
@@ -1212,6 +1468,7 @@ def score_coverage_matrix(
                 "weight": item["weight"],
                 "criteria": item["criteria"],
                 "is_business": is_business,
+                "needs_bidder_facts": needs_facts,
                 "covered_by": covered_by,
             }
         )
@@ -1223,7 +1480,35 @@ def score_coverage_matrix(
 # ① generate_spec 覆盖重试（见 _SPEC_COVERAGE_RETRY_ADDENDUM）；② spec confirm 接口
 # 对未覆盖的技术类评分项 422 阻断（用户在正确阶段补章节，写作前拦截=费用止损）。
 # 证书/资质/业绩类评分项即使被误判为技术类也不阻断（正文给不了扫描件，阻断只会卡死流程）。
-_CERTIFICATE_LIKE_SCORING_RE = re.compile(r"证书|资质|业绩|扫描件|发票|合同|审计|财务|营业执照")
+# 2026-11-28 扩词表（生产复盘：d90043a0 的 7 项阻断全是企业资质/历史类——获奖/评价/研发/创新/
+# 凭证不在旧词表里，用户 19 分钟点 39 次确认全部 422 后流失）。这是第二道防线；
+# 第一道是 is_bidder_fact_scoring_item 的「得分依据是否既有事实」判据。
+# 扩词里「评价/研发/创新/履约」有歧义：「绩效评价/履约评价/研发团队规模/创新成果」是既有事实，
+# 但「环境影响评价/安全评价/研发项目管理方案/技术创新方案/履约保障措施」是技术标正文要写的内容——
+# 这些复合词出现在评分项里说明它是技术项，不能被豁免（否则重演 10-25 的 12 分裸奔）。
+# 所以：歧义词只在「既有事实复合词」形态下豁免（_CERTIFICATE_LIKE_CONTEXT_RE）；
+# 名称里带技术内容复合词的（_CERTIFICATE_LIKE_TECH_RE）一律不豁免、按技术项阻断。
+_CERTIFICATE_LIKE_SCORING_RE = re.compile(
+    r"证书|资质|业绩|扫描件|发票|合同|审计|财务|营业执照|获奖|奖项|凭证|纳税|信用|荣誉"
+)
+_CERTIFICATE_LIKE_CONTEXT_RE = re.compile(
+    r"(?:绩效|履约|信用|供应商|客户|业主|承包商|年度|考核)(?:评价|评估)|评价(?:等级|结果|记录|证明)|"
+    r"研发(?:团队|人员|投入|经费|规模|能力)|科研(?:经费|项目|投入)|"
+    r"创新(?:成果|奖|激励|机制|能力)|成果(?:转化|奖励)|"
+    r"履约(?:评价|评价证明|记录|情况|历史)"
+)
+_CERTIFICATE_LIKE_TECH_RE = re.compile(
+    r"环境影响(?:评价|评估)|安全评价|研发(?:项目|流程|管理|方案|计划)|技术创新|创新(?:方案|措施|设计|规划)|"
+    r"履约(?:保障|承诺|措施|方案|能力|计划)"
+)
+
+
+def _is_certificate_like_scoring_item(title: str, criteria: str) -> bool:
+    """门禁豁免判据（第二道防线）：无歧义词直接豁免；歧义词仅以既有事实复合词形态豁免。"""
+    text = "%s %s" % (title or "", criteria or "")
+    if _CERTIFICATE_LIKE_TECH_RE.search(text):
+        return False  # 名称是技术内容（环境影响评价方案/履约保障措施…），按技术项阻断
+    return bool(_CERTIFICATE_LIKE_SCORING_RE.search(text) or _CERTIFICATE_LIKE_CONTEXT_RE.search(text))
 
 
 def uncovered_scoring_items(
@@ -1254,14 +1539,22 @@ def uncovered_scoring_items(
 def gate_blocking_scoring_items(
     spec: list[dict[str, Any]] | None, analysis: dict[str, Any] | None
 ) -> list[dict[str, str]]:
-    """confirm 硬门禁的阻断清单＝未覆盖 且 非证书/资质类的技术评分项。"""
+    """confirm 硬门禁的阻断清单＝未覆盖、且得分可由技术标正文争取的技术评分项。
+
+    两类不阻断（2026-11-28 生产复盘）：证书/资质类（词表，第二道防线）；得分依据为投标人既有事实类
+    （is_bidder_fact_scoring_item，第一道防线——d90043a0 的 7 项阻断全是「获奖/研发团队规模/
+    绩效评价」这类，技术标正文写不出来，阻断只会卡死流程）。
+    """
     if not isinstance(spec, list) or not spec:
         return []
     uncovered = uncovered_scoring_items(spec, scoring_items_of(analysis))
     return [
         item
         for item in uncovered
-        if not _CERTIFICATE_LIKE_SCORING_RE.search("%s %s" % (item.get("title") or "", item.get("criteria") or ""))
+        if not item.get("needs_bidder_facts")
+        and not _is_certificate_like_scoring_item(
+            "%s" % (item.get("title") or ""), "%s" % (item.get("criteria") or "")
+        )
     ]
 
 
@@ -2923,8 +3216,14 @@ def write_material_index(
     chunks: list[dict[str, Any]],
     metas: dict[int, dict[str, Any]],
     toc_text: str = "",
+    coverage: tuple[int, int] | None = None,
 ) -> None:
-    """索引落盘；toc_text 非空（历史模板素材，O7）时在 index.md 顶部写「目录结构」小节。"""
+    """索引落盘；toc_text 非空（历史模板素材，O7）时在 index.md 顶部写「目录结构」小节。
+
+    coverage=(total_chars, covered_chars)（2026-11-28）：非空时在文件最前面写一行索引范围
+    （「本文档共 N 字，已索引前 M%」），让子代理与用户都知道边界——截断不再静默。
+    不传则布局与之前逐字节一致（旧调用方/既有测试）。
+    """
     base = material_dir(workspace_path, wizard_id, document_id)
     chunk_dir = base / "chunks"
     chunk_dir.mkdir(parents=True, exist_ok=True)
@@ -2934,6 +3233,8 @@ def write_material_index(
     index_md = render_index_markdown(chunks, metas)
     if toc_text.strip():
         index_md = f"{TOC_REFERENCE_HEADING}\n{toc_text.strip()}\n\n{index_md}"
+    if coverage is not None:
+        index_md = f"{material_coverage_header(int(coverage[0]), int(coverage[1]))}\n\n{index_md}"
     (base / "index.md").write_text(index_md, encoding="utf-8")
 
 
@@ -3441,6 +3742,11 @@ AUTO_FIX_TYPE_HINTS = {
     "forbidden_word": (
         "把口径卡禁用词改写为方案交付表述（如「唯一」按语境改「专属/独立承担」，"
         "「绝对」改「刚性/硬性」）；技术术语（唯一键/唯一标识/绝对时间等）不需要改"
+    ),
+    # 2026-11-28 生产复盘：口径指令原文「本章按照"本系统已实现"的口径」被写进标书 21 章 30 处
+    "ai_instruction_leak": (
+        "删除正文中复述编写指令的句子（「本章按照…的口径」「表述为「…」」「[口径-…]」等），"
+        "改写为直接陈述方案内容的陈述句；用口径卡的统一称谓指代投标人，非软件标不得用「本系统」"
     ),
 }
 
@@ -4056,6 +4362,8 @@ class BidWizardReviewAgent:
         planned_figures = {
             str(node.get("node_id") or ""): (node.get("charts") or []) for node in spec
         }
+        # 标的物是否软件/系统（ai_instruction_leak：非软件标里的「本系统」报 error；拿不准不报）
+        is_software_bid = subject_is_software_bid(analysis)
 
         def _all_checks(items: list[dict[str, Any]]) -> list[dict[str, str]]:
             checks = draft_checks(
@@ -4063,6 +4371,7 @@ class BidWizardReviewAgent:
                 style_card=requirements.get("style_card"),
                 outline_ids=outline_ids,
                 planned_figures=planned_figures,
+                is_software_bid=is_software_bid,
             )
             try:
                 checks.extend(

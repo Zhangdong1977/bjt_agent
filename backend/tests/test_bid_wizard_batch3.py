@@ -185,7 +185,11 @@ def test_build_requirements_text_renders_style_card_and_capability():
         }
     )
     assert "[口径卡]" in text and "「我司」" in text and "示例科技" in text and "现有支持" in text
-    assert "[口径-现有已实现] 数据中台" in text and "本系统已实现" in text and "技术白皮书#3" in text
+    # 33 号 §1.4（2026-11-28 生产复盘）：existing 句不再写死「本系统已实现」——主语取口径卡
+    # 统一称谓（此处「我司」），且明示不得用「本系统」指代投标人
+    assert "[口径-现有已实现] 数据中台" in text and "「我司已具备该项能力/已有相应成果」" in text
+    assert "技术白皮书#3" in text and "不得用「本系统」指代投标人" in text
+    assert "表述为「本系统已实现」" not in text
     assert "[口径-本项目建设] AI 审查" in text
     assert "[口径-待确认] 待定接口" in text and "（请补充）" in text
     assert "未拍板项" not in text  # 未确认（AI 建议草稿）不注入下游

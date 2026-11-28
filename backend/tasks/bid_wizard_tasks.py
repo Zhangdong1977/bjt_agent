@@ -21,7 +21,8 @@ from backend.agent.bid_wizard_agent import (
     analyze_tender,
     extract_toc_tree,
     is_history_template_category,
-    split_material_chunks,
+    material_truncated_error,
+    split_material_chunks_with_stats,
     write_material_index,
 )
 from backend.celery_app import celery_app
@@ -51,6 +52,59 @@ _INDEX_META_MIN_CHARS = 400
 
 def index_meta_llm_needed(markdown: str) -> bool:
     return len(markdown.strip()) >= _INDEX_META_MIN_CHARS
+
+# meta 调用每批的分块数。等于块数上限提到 3000 之前的单次调用量，单批 prompt 体积不超过改动前
+# （每块带前 600 字：200 块 ≈ 1.7 万 token）。
+INDEX_META_BATCH_CHUNKS = 200
+
+
+async def collect_index_metas(
+    chunks: list[dict[str, Any]],
+    llm: Any,
+    *,
+    batch_size: int = INDEX_META_BATCH_CHUNKS,
+    batch_timeout: int = 240,
+    logger_: Any = None,
+    tag: str = "",
+) -> tuple[dict[int, dict[str, Any]], str | None]:
+    """按批生成分块摘要/关键词（2026-11-28：块数上限 200→3000 后一次调用会把 prompt 撑到约 11 万 token、
+    240s 超时几乎必挂）。
+
+    返回 (metas, error)。一批失败不影响其它批，也不丢整份索引：失败的批没有摘要
+    （index.md 回退渲染原文），错误拼成一句话写进 index_error。CancelledError 原样抛出。
+    """
+    from backend.agent.bid_wizard_agent import INDEX_META_SYSTEM_PROMPT, INDEX_META_USER_TEMPLATE
+
+    metas: dict[int, dict[str, Any]] = {}
+    errors: list[str] = []
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start:start + batch_size]
+        chunk_list = "\n\n".join(
+            f"#<no> {chunk['no']} {chunk.get('heading') or ''}\n{chunk['text'][:600]}"
+            for chunk in batch
+        )
+        try:
+            raw = await asyncio.wait_for(
+                llm.generate_json(
+                    INDEX_META_SYSTEM_PROMPT,
+                    INDEX_META_USER_TEMPLATE.replace("__CHUNK_LIST__", chunk_list),
+                ),
+                timeout=batch_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 一批摘要失败只记一笔，继续下一批
+            errors.append(f"第 {start + 1}～{start + len(batch)} 块的摘要生成失败：{str(exc)[:200]}")
+            if logger_ is not None:
+                logger_.warning(
+                    "bid-wizard material index meta batch failed%s: batch=%d-%d error=%s",
+                    f" ({tag})" if tag else "", start + 1, start + len(batch), exc,
+                )
+            continue
+        for item in (raw if isinstance(raw, list) else []):
+            if isinstance(item, dict):
+                metas[int(item.get("no") or 0)] = item
+    return metas, ("；".join(errors) if errors else None)
 
 _CANCEL_PREFIX = "bid-wizard:cancel:"
 _cancel_local: set[str] = set()
@@ -211,33 +265,25 @@ async def _run_index(index_task_id: str) -> dict[str, Any]:
 
         try:
             await _mark_material(index_status="indexing")
-            chunks = split_material_chunks(markdown)
+            # 块数上限 2026-11-28 从 200 提到 3000（字数预算 30 万）。meta 调用必须随之分批：
+            # 全部块塞进一次调用时 prompt 随块数线性涨（150k 字短段落文档约 11 万 token），
+            # 240s 超时几乎必挂——大文档会从「静默截断」变成「索引失败」。每批 200 块，
+            # 与提上限之前的单次调用等量，单批 prompt 体积不超过改动前。
+            split = split_material_chunks_with_stats(markdown)
+            chunks = split.chunks
             if not chunks:
                 raise RuntimeError("素材分段结果为空")
+            if split.truncated:
+                logger.warning(
+                    "bid-wizard material index truncated: wizard=%s material=%s covered=%d/%d reason=%s",
+                    task.wizard_id, material.id, split.covered_chars, split.total_chars, split.limit_reason,
+                )
             metas: dict[int, dict[str, Any]] = {}
+            meta_error: str | None = None
             if index_meta_llm_needed(markdown):
-                llm = WizardLLM()
-                chunk_list = "\n\n".join(
-                    f"#<no> {chunk['no']} {chunk.get('heading') or ''}\n{chunk['text'][:600]}"
-                    for chunk in chunks
+                metas, meta_error = await collect_index_metas(
+                    chunks, WizardLLM(), tag=f"wizard={task.wizard_id} material={material.id}"
                 )
-                from backend.agent.bid_wizard_agent import (
-                    INDEX_META_SYSTEM_PROMPT,
-                    INDEX_META_USER_TEMPLATE,
-                )
-
-                metas_raw = await asyncio.wait_for(
-                    llm.generate_json(
-                        INDEX_META_SYSTEM_PROMPT,
-                        INDEX_META_USER_TEMPLATE.replace("__CHUNK_LIST__", chunk_list),
-                    ),
-                    timeout=240,
-                )
-                metas = {
-                    int(item.get("no") or 0): item
-                    for item in (metas_raw if isinstance(metas_raw, list) else [])
-                    if isinstance(item, dict)
-                }
             write_material_index(
                 get_settings().workspace_path,
                 task.wizard_id,
@@ -248,11 +294,18 @@ async def _run_index(index_task_id: str) -> dict[str, Any]:
                 toc_text=extract_toc_tree(markdown)
                 if is_history_template_category(material.category)
                 else "",
+                coverage=(split.total_chars, split.covered_chars),
             )
+            # 截断说明优先：它告诉用户「素材没索引全」；meta 摘要失败只影响检索质量，追加其后
+            index_error = None
+            if split.truncated:
+                index_error = material_truncated_error(split.covered_chars, split.total_chars, split.limit_reason)
+            if meta_error:
+                index_error = f"{index_error + '；' if index_error else ''}{meta_error}"
             await _mark_material(
                 index_status="indexed",
                 indexed_at=utc_now(),
-                index_error=None,
+                index_error=index_error,
                 chunk_count=len(chunks),
             )
             async with session_factory() as db:

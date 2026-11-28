@@ -185,6 +185,9 @@ export interface WizardScoreCoverage {
   weight?: string | null;
   criteria?: string | null;
   is_business?: boolean;
+  /** 得分依据是投标人既有事实（持证人数/行驶证/过往经验等）：技术标正文只能写「（请补充）」，
+   *  covered_by 恒空、不计入「未覆盖」——标「需商务附件支撑」（33 号 §5.2；旧任务无该字段）。 */
+  needs_bidder_facts?: boolean;
   covered_by: string[];
 }
 

@@ -46,6 +46,105 @@ def _ai_flavor_marker_hits(text: str) -> list[tuple[str, int]]:
     return [(marker, text.count(marker)) for marker in _AI_FLAVOR_MARKERS if marker in text]
 
 
+# 指令元话语泄漏（2026-11-28 生产复盘 32 号 §5.2）：口径模板把「本系统已实现」写死，套到施工图
+# 设计标上产出 21 章 30 处病句，其中两处把**编写指令原文**当引号短语写进了标书——
+#   「本章按照"本系统已实现"的口径，对…作出统筹设计安排」
+#   「我公司按"本系统已实现"的口径组织本章：…」
+# 评标专家一眼可辨是 AI 痕迹。error 级：auto_fix 据此定向改写（见 bid_wizard_agent.AUTO_FIX_TYPE_HINTS）。
+# 两类命中（都是高置信、宁漏勿误）：
+#   ① 指令元话语——正文在「复述写作指令」而不是在写方案（任何标的都不该出现）；
+#   ② 非软件标里的「本系统」——只有标的物本身是软件/系统时这个自称才成立，判定见
+#      subject_is_software_bid（拿不准不报）。
+_AI_INSTRUCTION_LEAK_PATTERNS = (
+    # 「…按照/按…的口径」——写作指令被抄进正文。判据要能和正常文本区分：造价/施工类标书里
+    #   「工程量按招标工程量清单的口径计算」「按综合单价口径统计」是完全正常的表述（计算口径），
+    #   不能报。指令元话语（表述口径）有两种高置信形态，二者取一：
+    #   ①「按/按照」+ 带引号的口径名 +「的口径」（引号短语是模板原文的标志）：
+    #      生产原文「本章按照"本系统已实现"的口径，对…」「我公司按"本系统已实现"的口径组织本章」
+    #      ——后者没有「本章」前缀，不设主语前缀才不漏；
+    #   ②「…的口径」后面紧跟**对「本章/本节」的叙述动作**（组织本章/展开本章/阐述本章…）：
+    #      「按现有已实现的口径组织本章」。动词表必须窄——「口径编制」（编制报价）「口径安排」
+    #      （安排工序）「口径说明」（说明计算方法）在正常文本里都常见，不能收。
+    re.compile(r"(?:按照|按)[^。\n]{0,16}[\"“「『][^。\n]{1,24}[\"”」』][^。\n]{0,4}的口径"),
+    re.compile(r"的口径[^。\n]{0,6}(?:组织|展开|阐述|陈述|撰写|叙述|论述)(?:本(?:章|节|方案|部分)|下文|如下)"),
+    # 「表述为「…」」——口径模板的措辞指令原文（正文不该告诉作者"表述为什么"）
+    re.compile(r"表述为[「『“][^。\n]{1,24}[」』”]"),
+    # 口径标签名：带方括号的 [口径-现有已实现] / [口径卡] / [生成要求]，以及**裸的**
+    # 「口径-现有已实现/本项目建设/待确认」（连字符标签是系统内部固定名，正常写作不会出现——
+    # 「本节依据口径-现有已实现的口径说明如下」这种不带引号、不带方括号的抄法靠这条抓）
+    re.compile(r"\[(?:口径[^\]\n]{0,8}|口径卡|生成要求|已补充素材)\]"),
+    re.compile(r"口径-(?:现有已实现|本项目建设|待确认)"),
+    # 能力三态的内部术语（existing/build/confirm 是系统内部状态名，不是投标用语）
+    re.compile(r"(?:口径|能力|条目)[^。\n]{0,6}(?:existing|build|confirm)\b"),
+)
+# 「本系统已实现」不进上面的模式表：它是旧口径模板原文，但软件标里「本系统已实现 X」是正常
+# 写法（标的物就是系统）——只在判定为非软件标时，由「本系统」规则统一报出（见 _ai_instruction_leak_hits）。
+
+
+def subject_is_software_bid(analysis: Any) -> bool | None:
+    """标的物是否软件/系统（决定「本系统」这个自称是否成立）。
+
+    没有专门的标的物类型字段，用保守启发，信号分强弱两档：
+    - 强信号（项目名 basic.project_name 或招标需求要点里出现即判软件标）：软件/平台/信息化/
+      研发/数字化/智能化/人工智能/算法/SaaS… —— 这些词几乎只出现在信息化项目里；
+    - 弱信号「系统」只看项目名：项目名是标的物本身（「XX管理系统建设」→ 软件标）。
+      需求要点里的「系统」**不算**——施工类标书照样满篇「雨水系统/消防系统/通风系统」，
+      生产事故向导 08ebf7ed（施工图设计标）就属这种，若据此判成软件标则「本系统」永远报不出来。
+    两处都有内容但无任何信号 → 非软件标（False）；拿不到可用文本 → None＝拿不准，不报。
+    """
+    if not isinstance(analysis, dict):
+        return None
+    basic = analysis.get("basic") if isinstance(analysis.get("basic"), dict) else {}
+    project_name = str(basic.get("project_name") or "").strip()
+    requirements = [
+        str(item or "").strip() for item in (analysis.get("tender_requirements") or []) if str(item or "").strip()
+    ]
+    if not project_name and not requirements:
+        return None
+    if _SOFTWARE_BID_STRONG_MARKERS_RE.search(project_name) or any(
+        _SOFTWARE_BID_STRONG_MARKERS_RE.search(item) for item in requirements
+    ):
+        return True
+    if _SYSTEM_WORD_RE.search(project_name):
+        return True
+    return False
+
+
+# 软件标强信号：几乎只出现在信息化项目里的词。词表用 2026-10-29~11-28 生产 49 个向导的真实
+# 招标文件名校准过（复盘 C-wizards.csv）——下面这些**非软件标**不得命中：
+#   电梯更新改造 / 外墙改造 / 食材采购 / 框架协议施工 / 裂缝处理工程 / 涂料挤塑板 / 决算审计 /
+#   物业综合服务 / 地基及桩基检测服务 / 医疗设备采购 / 「智慧作业批阅机采购」(硬件) /
+#   「沉降自动化监测服务」(设备+服务)；软件标 3 个必须命中：
+#   AI辅助投标系统建设 / IP网流量分析平台建设 / 主要工作软件采购。
+# 所以「智慧」「自动化」「运维」「开发」「监测」这类施工/设备/服务标也常见的词**不收**。
+_SOFTWARE_BID_STRONG_MARKERS_RE = re.compile(
+    r"软件|平台|信息化|研发|数字化|信息系统|管理系统|业务系统|应用系统|软件系统|"
+    r"数据(?:库|中台|治理)|人工智能|算法|云(?:计算|服务)|"
+    r"SaaS|PaaS|IaaS|ERP|CRM|GIS|小程序|中间件|APP|API|操作系统|数据库"
+)
+# 「系统」单看项目名（标的物本身是不是一套系统）；需求要点里的「系统」不算（施工标满篇
+# 「雨水系统/消防系统/通风系统」）
+_SYSTEM_WORD_RE = re.compile(r"系统")
+
+
+def _ai_instruction_leak_hits(content: str, is_software_bid: bool | None) -> list[str]:
+    """正文里的指令元话语 / 误用的「本系统」（去重，保持出现顺序）。
+
+    「本系统已实现」这个五字短语是旧口径模板的原文：软件标里「本系统已实现 X」是**正常写法**
+    （标的物就是系统），不报；只有判定为非软件标时才与「本系统」合并成一条报出，
+    避免同一章下发两条修订 finding。
+    """
+    hits: list[str] = []
+    for pattern in _AI_INSTRUCTION_LEAK_PATTERNS:
+        for match in pattern.finditer(content):
+            snippet = match.group(0).strip()
+            if snippet and snippet not in hits:
+                hits.append(snippet[:40])
+    if is_software_bid is False and "本系统" in content:
+        hits.append("本系统")
+    return hits
+
+
 # 禁用词技术用语豁免（2026-10-25 真实成稿复盘：唯一×17 里多数是「唯一键/唯一标识/
 # 归属唯一项目」等数据模型表述、「绝对时间节点」是工期对照术语——裸计数把技术用语
 # 也按措辞红线报警，噪音淹没真问题）。豁免仅减计不改判：剩余出现仍按红线计。
@@ -395,6 +494,53 @@ def _outline_ref_issues(sections: list[dict], outline_ids: set[str]) -> list[dic
     return issues
 
 
+# 「第N章」一级章引用（2026-11-28 生产复盘 32 号 §5.3：6c7c21e6 的索引章「应急预案3.0分对应第9章」
+# 「与第8章安全文明作业措施衔接」「…第10章：10.1列评估记录」——大纲只有 7 个一级章，第 8/9/10/11 章
+# 不存在，评标专家按图索骥全是死链；而上面的 _OUTLINE_REF_PATTERNS 全部要求带小数点的节号，
+# 「第N章」永远匹配不上，该向导 12 条 doc_checks 里没有一条 invalid_outline_ref）。
+# 按一级章编号集合校验；**按出现位置逐条报**（复盘口径数的是引用次数，一个索引章里 ≥8 处）。
+# 排除：章号后紧跟「节/条/款」的不是章引用（「第8条」是招标条款号）；「本章节」类固定搭配。
+_CHAPTER_REF_RE = re.compile(r"第\s*(\d{1,3})\s*章(?!\s*[节条款])")
+
+
+def _chapter_ref_issues(sections: list[dict], chapter_ids: set[int]) -> list[dict[str, str]]:
+    """「第N章」引用的 N 必须是一级章编号；不存在 → 每处一条 error（带行列位置）。
+
+    chapter_ids 为空（调用方没传大纲/大纲没有一级章）时不报——拿不准不报。
+    """
+    if not chapter_ids:
+        return []
+    issues: list[dict[str, str]] = []
+    for section in sections:
+        content = str(section.get("content") or "")
+        if not content.strip():
+            continue
+        node_id = str(section.get("node_id") or "")
+        for line_no, line in enumerate(content.split("\n"), start=1):
+            for match in _CHAPTER_REF_RE.finditer(line):
+                chapter = int(match.group(1))
+                if chapter in chapter_ids:
+                    continue
+                snippet = line.strip()
+                if len(snippet) > 50:
+                    start = max(0, match.start() - 18)
+                    snippet = "…" + line[start : match.end() + 18].strip() + "…"
+                issues.append({
+                    "severity": "error", "node_id": node_id, "type": "invalid_outline_ref",
+                    "detail": "正文引用「第%d章」，但大纲只有 %d 个一级章（%s）——该章不存在，"
+                              "评标专家按此查找会是死链；改为大纲中实际存在的章节或删除该引用［第 %d 行：%s］"
+                              % (chapter, len(chapter_ids), _chapter_range_text(chapter_ids), line_no, snippet[:60]),
+                })
+    return issues
+
+
+def _chapter_range_text(chapter_ids: set[int]) -> str:
+    ordered = sorted(chapter_ids)
+    if ordered == list(range(1, len(ordered) + 1)):
+        return "第 1-%d 章" % len(ordered)
+    return "第 %s 章" % "、".join(str(item) for item in ordered[:12])
+
+
 # 图表内占位（第 2 轮质量轮：2.2.3 架构图节点标签与部署表 7 处「请补充」审读点名未修）：
 # mermaid 图节点/表格单元格内的占位直接以"未完成方案"观感交付给评标专家，error 级驱动修订
 # ——能确定建议值的写建议值（如 GPU 显存/型号参考），确属待投标人补充的移出图表放正文占位。
@@ -729,6 +875,7 @@ def draft_checks(
     style_card: dict | None = None,
     outline_ids: set[str] | None = None,
     planned_figures: dict[str, list[dict[str, Any]]] | None = None,
+    is_software_bid: bool | None = None,
 ) -> list[dict[str, str]]:
     """wizard 撰写完成期全稿机检（逐章 md 已含各自标题行）。
 
@@ -737,6 +884,8 @@ def draft_checks(
 
     style_card（23 号 O4）：口径卡驱动的统一称谓/禁用词检查（不传=硬编码同义对，兼容存量）。
     planned_figures（2026-10-25）：{node_id: 大纲图表规划项列表}，启用规划图兑现核对。
+    is_software_bid（2026-11-28）：标的物是否软件/系统（见 subject_is_software_bid）。False 时
+    正文的「本系统」按 ai_instruction_leak 报 error；True/None（拿不准）时不报——宁可漏报不误报。
 
     覆盖：既有五项全稿检查（拼合后复用 assemble_checks，empty_section 与 ai_flavor 在封顶前
     跳过——前者父章导语/「标题行后紧跟小节标题」的拼接模式会假阳性，后者逐章定位更可操作）
@@ -746,11 +895,14 @@ def draft_checks(
        > 2.0 提示超稿——篇幅与费用防护）；
     ③ 章节正文缺失/为空（content 空或过短）；
     ④ AI 输出痕迹（思考/解释写法/对话语气，2026-10-24 用户反馈——高置信短语、warning 级）
+    ④c 指令元话语泄漏（ai_instruction_leak，2026-11-28——正文复述编写指令/口径模板原文，
+       或非软件标里的「本系统」；error 驱动 auto_fix 定向改写）
     + 全稿级检查（2026-10-24 质量轮 / 2026-10-25 复盘轮）——
     ⑤ 跨章口径组合（在线模型通道/数据出内网等主题的开放类与受限类表述分布在不同章，
        error——直触保密与验收承诺）；
     ⑥ 大纲引用有效性（outline_ids 传入时启用：显式「第X.Y节/详见X.Y」及「对应章节」表格列
-       中的编号须命中大纲 node_id 集合，未命中 error——评标核查入口不能指向不存在的章节）；
+       中的编号须命中大纲 node_id 集合，未命中 error——评标核查入口不能指向不存在的章节；
+       2026-11-28 起含「第N章」一级章引用：N 须是一级章编号，不存在则每处一条 error）；
     ⑦ 图表内占位（mermaid 节点标签/表格单元格内的「请补充」，error——图表占位交付观感
        为方案未完成）；
     ⑧ 无出处产能数据（「N 个工作日产出 N 页/表/字」式自证句式，warning 人工确认——
@@ -823,6 +975,18 @@ def draft_checks(
                 {"severity": "warning", "node_id": node_id, "type": "ai_flavor",
                  "detail": "「%s」出现 %d 次——思考/解释写法/对话式 AI 痕迹，建议删除或改为陈述句" % (marker, cnt)}
             )
+        # ④c 指令元话语泄漏（2026-11-28 生产复盘：口径指令原文「本章按照"本系统已实现"的口径」
+        # 被写进标书 21 章 30 处）——error 驱动 auto_fix 定向改写；与 ai_flavor 并列、逐章定位。
+        # 一章只报一条、命中片段合并进 detail：error 会占 30 条封顶、auto_fix 按章下发 finding，
+        # 一章多条会把别的章的真 error 挤出封顶（静默漏修），同一章也会被重复下发修订。
+        leak_hits = _ai_instruction_leak_hits(content, is_software_bid)
+        if leak_hits:
+            issues.append(
+                {"severity": "error", "node_id": node_id, "type": "ai_instruction_leak",
+                 "detail": "正文出现编写指令/口径模板原文 %s——应改写为面向评标专家的方案陈述%s"
+                           % ("、".join("「%s」" % hit for hit in leak_hits[:4])[:120],
+                              "（非软件标的不得用「本系统」指代投标人）" if "本系统" in leak_hits else "")}
+            )
         # ④b 自夸形容词（措辞铁律①机检面，2026-10-25）：warning 人工确认（素材/招标原文
         # 引用可能合法包含），按短语去重
         for marker, cnt in ((m, content.count(m)) for m in _SELF_PRAISE_MARKERS if m in content):
@@ -861,6 +1025,9 @@ def draft_checks(
         ids = {str(item) for item in outline_ids if str(item)}
         if ids:
             issues.extend(_outline_ref_issues(valid, ids))
+            # 「第N章」一级章引用（2026-11-28）：一级章编号 = node_id 不含小数点的那些
+            chapter_ids = {int(node_id) for node_id in ids if node_id.isdigit()}
+            issues.extend(_chapter_ref_issues(valid, chapter_ids))
     issues.extend(chart_placeholder_issues(valid))
     issues.extend(_unsourced_metrics_issues(valid))
     issues.extend(caption_duplication_issues(valid))
