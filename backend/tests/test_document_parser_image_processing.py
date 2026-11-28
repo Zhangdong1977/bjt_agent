@@ -1,19 +1,15 @@
 """Tests for document parser image processing functionality."""
-import sys
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
 
-
-# Mock the backend.models module before importing document_parser
-# This avoids database connection issues during test collection
-mock_models = MagicMock()
-sys.modules['backend.models'] = mock_models
-mock_models.async_session_factory = None
-mock_models.Document = MagicMock()
-
-mock_celery_app = MagicMock()
-sys.modules['backend.celery_app'] = mock_celery_app
+# 2026-11-28：这里曾在本模块顶层执行 `sys.modules['backend.models'] = MagicMock()`（celery_app 同），
+# 目的是「收集时不连库」。但那是进程级的永久替换：本模块被收集后，任何其他测试再
+# `from backend.models import X` 拿到的都是 MagicMock——test_review_consolidation 的 18 个、
+# test_image_preannotation_hardening 的 2 个用例因此只在全量运行时失败（单独跑全绿）。
+# 本模块的用例只调用 document_parser 里的纯函数，从不触达 session/celery；conftest 本来就
+# 导入了整个 app，真实模块可以正常导入，所以这层 mock 是多余的，直接删除。
+# 不要再用「顶层 sys.modules 替换」来规避收集期连库——要隔离就用 monkeypatch/patch 的作用域。
 
 
 @pytest.mark.asyncio
