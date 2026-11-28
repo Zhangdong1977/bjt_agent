@@ -17,6 +17,7 @@ from backend.schemas.blind_check import (
     BlindCheckTaskCreate,
     BlindCheckTaskResponse,
 )
+from backend.services.blind_check_cancel import USER, USER_CANCELLED_MESSAGE
 from backend.services.sse_service import sse_manager
 from backend.utils.time_utils import utc_now
 
@@ -198,7 +199,9 @@ async def cancel_task(task_id: str, db: DBSession, current_user: CurrentUser) ->
 
             celery_app.control.revoke(task.celery_task_id, terminate=True)
     task.status = "cancelled"
-    task.error_message = "用户取消了暗标检查"
+    # 用户主动点「取消检查」：原因 user，照常计费（此前所有取消都是这一句，无法区分）。
+    task.cancel_reason = USER
+    task.error_message = USER_CANCELLED_MESSAGE
     task.completed_at = now
     task.billing_status = "pending"
     if cancelled_before_dispatch:

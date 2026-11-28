@@ -8,6 +8,7 @@ import {
   createBlindCheckTask,
   createVstoToolSession,
   getBlindCheckResults,
+  getBlindCheckTask,
   heartbeatVstoToolSession,
   submitVstoToolProgress,
   submitVstoToolResult,
@@ -64,8 +65,9 @@ const submitting = ref(false);
 const cancelling = ref(false);
 const finished = ref(false);
 const errorMessage = ref("");
-const documentNotice = ref("");
-const progressMessage = ref("等待提交检查…");
+// 取消原因（后端 BlindCheckTask.cancel_reason / SSE status 事件的 cancel_reason）
+const cancelReason = ref("");
+const documentNotice = ref("");const progressMessage = ref("等待提交检查…");
 const progressStep = ref(0);
 const lastToolName = ref("");
 const findings = ref<BlindCheckFinding[]>([]);
@@ -96,6 +98,20 @@ const coverageIncompleteTools = computed(() => {
   const value = summary.value.coverage_incomplete_tools;
   return Array.isArray(value) ? value.map((item) => String(item)) : [];
 });
+// 因插件未响应而整体没查成的维度（后端 summary.blocked_by：[{tool,label}]）。
+// 这些维度缺席时后端不给总结论（overall=unknown），提示要比「尚未完成全文覆盖」更强。
+const blockedLabels = computed(() => {
+  const value = summary.value.blocked_by;
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => String(((item || {}) as { label?: unknown }).label || "").trim())
+    .filter(Boolean);
+});
+// 非用户原因中止的任务结算时不扣点（billing.settle_task_consumption(waived)）；只在明确知道原因时说。
+const waivedCancel = computed(() => {
+  const reason = String(cancelReason.value || "");
+  return reason === "session_closed" || reason === "snapshot_stale" || reason === "document_switched";
+});
 // 覆盖不完整的中文明细（后端 coverage_incomplete_details）；旧结果没有该字段时回退到工具名。
 const coverageIncompleteLabels = computed(() => {
   const details = summary.value.coverage_incomplete_details;
@@ -109,9 +125,14 @@ const coverageIncompleteLabels = computed(() => {
   }
   return coverageIncompleteTools.value;
 });
-const coverageText = computed(() => coverageIncompleteLabels.value.length
-  ? `以下检查尚未完成全文覆盖：${coverageIncompleteLabels.value.join("、")}`
-  : (summary.value.coverage_complete === true ? "确定性检查已完成声明范围覆盖" : "检查覆盖度信息待确认"));
+const coverageText = computed(() => {
+  if (blockedLabels.value.length) {
+    return `因插件未响应，以下维度未检查：${blockedLabels.value.join("、")}；本次结论不完整，请确认插件后重新检查`;
+  }
+  return coverageIncompleteLabels.value.length
+    ? `以下检查尚未完成全文覆盖：${coverageIncompleteLabels.value.join("、")}`
+    : (summary.value.coverage_complete === true ? "确定性检查已完成声明范围覆盖" : "检查覆盖度信息待确认");
+});
 // 用户界面只区分「严重」与「待确认」两类：所有疑似违规（历史数据含 major/minor）合并计为严重。
 const severeCount = computed(() => ["critical", "major", "minor"].reduce((total, key) => total + Number(summary.value[key] || 0), 0));
 
@@ -280,6 +301,7 @@ async function startCheck() {
   submitting.value = true;
   finished.value = false;
   errorMessage.value = "";
+  cancelReason.value = "";
   documentNotice.value = "";
   stopTaskStream();
   forwardedToolCalls.clear();
@@ -358,7 +380,11 @@ function handleTaskEvent(event: Record<string, unknown>) {
     const status = String(event.status || "");
     if (status === "running") { progressStep.value = Math.max(progressStep.value, 2); progressMessage.value = "智能体正在读取和分析文档…"; }
     if (status === "completed") { progressStep.value = 4; progressMessage.value = "检查完成"; finished.value = true; stopTaskStream(); void loadResults(); }
-    if (status === "failed" || status === "cancelled") { finished.value = true; stopTaskStream(); errorMessage.value = String(event.message || "检查未完成"); }
+    if (status === "failed" || status === "cancelled") {
+      finished.value = true; stopTaskStream();
+      errorMessage.value = String(event.message || "检查未完成");
+      if (status === "cancelled") cancelReason.value = String(event.cancel_reason || "");
+    }
   } else if (type === "vsto_tool_request") {
     const callId = String(event.call_id || "");
     if (!callId || String(event.tool_session_id || "") !== toolSessionId.value) {
@@ -483,6 +509,11 @@ async function loadResults() {
     const result = await getBlindCheckResults(taskId.value);
     findings.value = result.findings;
     if (result.summary) summary.value = result.summary;
+    // /results 不带 cancel_reason；刷新页面后也不会再有 SSE status 事件，所以从任务接口补读一次。
+    // 只是为了「非用户原因不扣点」这一句提示，读不到不影响结果展示。
+    void getBlindCheckTask(taskId.value)
+      .then((task) => { cancelReason.value = String(task.cancel_reason || ""); })
+      .catch(() => undefined);
     void billingStore.fetchWallet().catch(() => undefined);
   } catch (error) {
     errorMessage.value = errorText(error, "读取检查结果失败");
@@ -678,7 +709,8 @@ onUnmounted(() => {
         <div><span class="heading-index">03</span><h2>检查结果</h2><strong :class="`verdict-${String(summary.overall)}`">{{ overallText }}</strong></div>
         <div class="counts"><span>严重 {{ severeCount }}</span><span>待确认 {{ summary.unknown || 0 }}</span></div>
       </div>
-      <div v-if="summary.coverage_complete !== true" class="coverage-warning">{{ coverageText }}。覆盖不完整时，“未发现违规”不等于全文合规。</div>
+      <div v-if="summary.coverage_complete !== true" class="coverage-warning">{{ coverageText }}<template v-if="!blockedLabels.length">。覆盖不完整时，“未发现违规”不等于全文合规。</template></div>
+      <div v-if="waivedCancel" class="coverage-warning">本次检查因文档状态变化中止，非你主动取消，不扣点。</div>
       <div v-if="errorMessage" class="error">{{ errorMessage }}</div>
       <div class="findings-scroll">
         <div v-if="!findings.length && finished" class="empty">未返回结构化发现，请重新检查。</div>

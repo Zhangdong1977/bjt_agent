@@ -26,6 +26,7 @@ from backend.models import (
     async_session_factory,
 )
 from backend.schemas.billing import OrderPreviewResponse, PackageResponse
+from backend.services.blind_check_cancel import waived_cancel_reason
 from backend.services.operate_coupons import consume_coupon, release_coupon, reserve_coupon, validate_coupon
 from backend.services.sales import (
     MONEY_QUANT,
@@ -511,11 +512,56 @@ async def _mark_settlement_retry(task_kind: str, task_id: str, exc: Exception) -
         await db.commit()
 
 
-async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRecord | None:
+# 减免流水在 consumption_records.note 上的标记：对账、巡检按它筛出「零扣点但有成本」的行。
+WAIVED_NOTE = "系统原因中止，不计费"
+
+
+def _waived_allocation(wallet: UserWallet) -> dict[str, Decimal | int]:
+    """``allocate_consumption`` 的零扣点替身：同样的返回结构，但不碰钱包、额度与台账。"""
+    zero = Decimal("0")
+    before_recharge = point_value(wallet.recharge_balance_points)
+    before_gift = point_value(wallet.gift_balance_points)
+    return {
+        "gift_used": zero,
+        "recharge_used": zero,
+        "earned_loyalty": 0,
+        "before_recharge": before_recharge,
+        "before_gift": before_gift,
+        "after_recharge": before_recharge,
+        "after_gift": before_gift,
+        "folded_income": zero,
+        "weighted_unit_value": zero,
+    }
+
+
+async def settle_task_consumption(
+    task_kind: str, task_id: str, *, waived: bool | None = None
+) -> ConsumptionRecord | None:
     """Settle any terminal billable task exactly once from durable usage rows.
 
     Failed and cancelled tasks are intentionally billable: provider cost may
     have been incurred before the terminal business status was reached.
+
+    ``waived`` — the one explicit exception (2026-11-28, 批次一 1.1): a blind
+    check the *system* stopped (Word panel closed, document snapshot went stale,
+    active document switched) did not deliver a result the user chose to
+    abandon, so the user is not charged.  The consumption row is still written
+    with the real ``cost_cny``/``cost_points`` so cost accounting stays complete,
+    but ``sales_points`` is 0, the wallet is untouched and no
+    ``ConsumptionAllocation`` is created.
+
+    Three states, all subject to the same row check under the task row lock
+    (``status == "cancelled"`` and a non-user ``cancel_reason``)::
+
+        None (default)  waive automatically when the database row qualifies
+        True            caller proposes waiving; the row must still qualify
+        False           never waive this settlement (explicit opt-out)
+
+    The row check is authoritative: a caller cannot force a waiver onto a
+    failed/completed task, and with the default every settlement entry point
+    (``settle_task_billing``, ``reconcile_task_billing``) behaves identically
+    without each having to repeat the rule.  A stuck task the watchdog turns
+    into ``failed`` is not ``cancelled``, so it is always billed.
     """
 
     if task_kind not in {
@@ -529,6 +575,11 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
         "bid_wizard_write",
     }:
         raise ValueError(f"unsupported task kind: {task_kind}")
+    # 减免目前只对暗标检查成立（其它 kind 没有结构化的取消原因）。对别的 kind 显式
+    # 传 waived=True 属于调用错误：报错，不要静默忽略——那会让调用方以为减免生效了。
+    # 默认值 None 与 False 都不会触发减免，不需要拦。
+    if waived is True and task_kind != "blind_check":
+        raise ValueError(f"waived settlement is not supported for task kind: {task_kind}")
     model = TASK_MODEL_BY_KIND.get(task_kind, ReviewTask)
     try:
         async with async_session_factory() as db:
@@ -557,6 +608,12 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
                 return None
             if task.usage_finalized_at is None:
                 raise BillingNotReady("任务用量尚未完成持久化，暂不结算")
+
+            # 减免生效 = 调用方没有显式关闭（waived is not False）且 数据库里的行确实是
+            # 「非用户原因取消」。行判定是权威：调用方传 True 也不能让 failed/completed
+            # 的任务被减免；默认值 None 下两条结算入口自动一致，不需要各写一遍规则。
+            # 看门狗把悬挂任务扫成 failed 的行因为不是 cancelled，永远进不了减免。
+            waived = waived is not False and waived_cancel_reason(task) is not None
 
             task.billing_status = "processing"
             task.billing_attempts += 1
@@ -662,29 +719,35 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
                 task_status=task.status,
                 project_id=project_id,
                 project_name=project_name,
-                consumed_wen=int(sales_points.to_integral_value(rounding=ROUND_HALF_UP)),
+                consumed_wen=0 if waived else int(sales_points.to_integral_value(rounding=ROUND_HALF_UP)),
                 earned_points=0,
                 used_by=user.username if user else user_id,
                 cost_cny=cost_yuan,
                 balance_after_wen=wallet.balance_wen,
                 cost_points=cost_points,
                 sales_multiplier=multiplier,
-                sales_points=sales_points,
+                # 减免：用户侧零扣点；成本两列（cost_cny/cost_points）照常落真实值。
+                sales_points=Decimal("0") if waived else sales_points,
+                note=WAIVED_NOTE if waived else None,
                 # 拆分审计（迁移 051）：仅实际拆分时落值；NULL=旧口径（全额×单倍率）
                 ocr_cost_cny=ocr_cost_yuan if ocr_multiplier is not None else None,
                 ocr_multiplier=ocr_multiplier,
             )
             db.add(record)
             await db.flush()
-            allocation = await allocate_consumption(
-                db,
-                wallet,
-                consumption_id=record.id,
-                sales_points=sales_points,
-                cost_yuan=cost_yuan,
-                task_id=task_id,
-                task_kind=task_kind,
-            )
+            if waived:
+                # 不扣钱包、不建 consumption_allocations、不写消费台账；余额快照记现值。
+                allocation = _waived_allocation(wallet)
+            else:
+                allocation = await allocate_consumption(
+                    db,
+                    wallet,
+                    consumption_id=record.id,
+                    sales_points=sales_points,
+                    cost_yuan=cost_yuan,
+                    task_id=task_id,
+                    task_kind=task_kind,
+                )
             income = decimal_value(allocation["folded_income"])
             profit = (income - cost_yuan).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
             margin = (
@@ -707,37 +770,40 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
             # delta 与 after 同口径：均按 sync_legacy_balance 的 HALF_UP 快照差计算。
             # 之前 delta 独立对 sales_points 舍入，与 after-before 可能各差 1
             # （2026-09-11 复盘发现流水 delta 与余额变化不链式自洽）。
-            before_wen = int(
-                (
-                    decimal_value(allocation["before_recharge"])
-                    + decimal_value(allocation["before_gift"])
-                ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-            )
-            db.add(
-                WalletTransaction(
-                    user_id=user_id,
-                    transaction_type="ai_check",
-                    balance_delta_wen=wallet.balance_wen - before_wen,
-                    balance_after_wen=wallet.balance_wen,
-                    points_delta=record.earned_points,
-                    points_after=wallet.points,
-                    reference_type=f"{task_kind}_task",
-                    reference_id=task_id,
-                    description=f"{project_name} AI检查",
+            if not waived:
+                # 减免不记钱包流水：余额、积分都没动，没有可记的变化。
+                before_wen = int(
+                    (
+                        decimal_value(allocation["before_recharge"])
+                        + decimal_value(allocation["before_gift"])
+                    ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 )
-            )
+                db.add(
+                    WalletTransaction(
+                        user_id=user_id,
+                        transaction_type="ai_check",
+                        balance_delta_wen=wallet.balance_wen - before_wen,
+                        balance_after_wen=wallet.balance_wen,
+                        points_delta=record.earned_points,
+                        points_after=wallet.points,
+                        reference_type=f"{task_kind}_task",
+                        reference_id=task_id,
+                        description=f"{project_name} AI检查",
+                    )
+                )
             task.billing_status = "settled"
             task.billing_error = None
             task.billing_settled_at = utc_now()
             await db.commit()
             logger.info(
-                "[billing] settled %s task %s: status=%s cost=%s multiplier=%s sales_points=%s%s%s",
+                "[billing] settled %s task %s: status=%s cost=%s multiplier=%s sales_points=%s%s%s%s",
                 task_kind,
                 task_id,
                 task.status,
                 cost_yuan,
                 multiplier,
-                sales_points,
+                record.sales_points,
+                " [waived] no charge" if waived else "",
                 " [free-task] zero-multiplier" if multiplier == 0 else "",
                 f" [ocr-split] ocr_cost={ocr_cost_yuan} ocr_multiplier={ocr_multiplier}"
                 if ocr_multiplier is not None
