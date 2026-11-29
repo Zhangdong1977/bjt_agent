@@ -45,6 +45,7 @@ def run_review(s, pid: str, rules: list[str], label: str, ck: c.Checks):
     deadline = time.time() + REVIEW_TIMEOUT
     task = {}
     last = None
+    t0 = time.time()
     while time.time() < deadline:
         task = s.get(f"{c.BASE}/projects/{pid}/review/tasks/{tid}", timeout=60).json()
         snap = {k: task.get(k) for k in ("status", "error_message")}
@@ -54,13 +55,72 @@ def run_review(s, pid: str, rules: list[str], label: str, ck: c.Checks):
         if task.get("status") in c.TERMINAL_TASK:
             break
         time.sleep(15)
+    elapsed = round(time.time() - t0, 1)
     ck.add(f"[{label}] 任务 completed", task.get("status") == "completed", task.get("error_message"))
+    ck.note(f"{label}.elapsed_seconds", elapsed)
     if task.get("status") != "completed":
-        return {"task_id": tid, "task": task}
-    return {"task_id": tid, "task": task}
+        return {"task_id": tid, "task": task, "elapsed": elapsed}
+    return {"task_id": tid, "task": task, "elapsed": elapsed}
 
 
-def inspect(ck: c.Checks, s, pid: str, tid: str, label: str, expect_preannotation: bool):
+# 判定表覆盖的四个规则（backend/services/review_consolidation/severity_tables.py 的 SEVERITY_TABLES 键）
+SEVERITY_TABLE_RULES = ("A009", "B001", "C001", "E001")
+
+
+def inspect_switches_on(ck: c.Checks, label: str, report: dict, rows: list):
+    """2026-11-29 用户决策：P1 原子化/归组、P2 评分表、严重度判定表默认开启——这里验证开启后的形态.
+
+    判据来源：29 号 §八（预发布验收 1/3/5/6）与 33 号 §3.3（同一检查项内部严重度种类 ≤2、
+    签章缺失类不再 critical 与 minor 并存）。拿不到的数据只记 note，不判 FAIL。
+    """
+    checklist = report.get("action_checklist") or {}
+    mode = checklist.get("mode")
+    ck.note(f"{label}.checklist_stats", checklist.get("stats"))
+    ck.note(f"{label}.checklist_degraded", checklist.get("degraded"))
+    # P1 原子化：全部退回检查项粒度（mode=check_item 且无 atomic 行）才算没生效；部分回退是 mixed，可接受
+    atomic = sum(1 for x in rows if x.get("origin") == "atomic")
+    ck.add(f"[{label}] P1 原子化生效：清单 mode in (atomic, mixed)", mode in ("atomic", "mixed"),
+           f"mode={mode} atomic_rows={atomic}/{len(rows)} degraded={checklist.get('degraded')}")
+    # P1 归组：组只标记不删除，行数不应因归组减少；组数记 note（素材里没有跨大类重复时为 0 属正常）
+    grouped = [x for x in rows if x.get("group_id") and (x.get("group_size") or 0) > 1]
+    n_groups = len({x.get("group_id") for x in grouped})
+    ck.note(f"{label}.groups", {"groups": n_groups, "rows_in_groups": len(grouped)})
+    if grouped:
+        bad = [x.get("key") for x in grouped if not any(y.get("group_primary") for y in grouped if y.get("group_id") == x.get("group_id"))]
+        ck.add(f"[{label}] P1 归组：每组恰有主行且任何一行都未删除", not bad, bad[:5])
+    # P2 评分表：开着就必须有结构；台账找不到或对账失败时退回 3 行大类级（mode=category）属设计内降级
+    st = report.get("score_table") or {}
+    srows = st.get("rows") or []
+    ck.add(f"[{label}] P2 评分表：存在且 mode in (ledger, category)，有行", st.get("mode") in ("ledger", "category") and len(srows) > 0,
+           f"mode={st.get('mode')} ledger_status={st.get('ledger_status')} rows={len(srows)}")
+    if st.get("mode") == "ledger":
+        no_ref = [r.get("key") for r in srows if r.get("status") in ("estimated", "risk", "unquantified") and not r.get("evidence")]
+        ck.add(f"[{label}] P2 评分表：estimated/risk/unquantified 行 100% 有可核对引用", not no_ref, no_ref[:5])
+        ck.note(f"{label}.score_rows_status", dict(Counter(r.get("status") for r in srows)))
+    # 判定表：只覆盖 A009/B001/C001/E001。硬规则 = 表外行（table_unmatched）不许以 critical 出现
+    table_rows = [x for x in rows if x.get("severity_source") in ("table", "table_unmatched")]
+    in_scope = [x for x in rows if str(x.get("rule_code") or "")[:4] in SEVERITY_TABLE_RULES]
+    ck.add(f"[{label}] 判定表生效：四个规则覆盖范围内存在按表定级的行", bool(table_rows) or not in_scope,
+           f"table_rows={len(table_rows)} in_scope_rows={len(in_scope)} source={dict(Counter(x.get('severity_source') for x in in_scope))}")
+    unmatched_crit = [x.get("key") for x in rows if x.get("severity_source") == "table_unmatched" and x.get("severity") == "critical"]
+    ck.add(f"[{label}] 判定表硬规则：表外行（table_unmatched）0 条 critical", not unmatched_crit, unmatched_crit[:5])
+    # 同一检查项内部的严重度种类（needs_confirmation 是独立布尔字段，不计入种类）
+    by_item: dict = {}
+    for x in rows:
+        by_item.setdefault((x.get("rule_code"), x.get("check_item")), set()).add(x.get("severity"))
+    kinds = {k: sorted(v - {None}) for k, v in by_item.items()}
+    mixed_crit_minor = [f"{k[0]}/{k[1]}" for k, v in kinds.items() if "critical" in v and "minor" in v]
+    ck.add(f"[{label}] 同一检查项不再 critical 与 minor 并存（33 号 3.3 验收）", not mixed_crit_minor, mixed_crit_minor[:5])
+    over2 = {f"{k[0]}/{k[1]}": v for k, v in kinds.items() if len(v) > 2}
+    ck.note(f"{label}.items_with_over_2_severities", over2)
+    e001 = dict(Counter(x.get("severity") for x in rows if str(x.get("rule_code") or "")[:4] == "E001"))
+    e001_confirm = sum(1 for x in rows if str(x.get("rule_code") or "")[:4] == "E001" and x.get("needs_confirmation"))
+    ck.note(f"{label}.E001_severity_distribution", {"severity": e001, "needs_confirmation": e001_confirm})
+    ck.note(f"{label}.conflicts_with_rows", sum(1 for x in rows if x.get("conflicts_with")))
+    ck.note(f"{label}.image_evidence_gated_rows", sum(1 for x in rows if x.get("image_evidence")))
+
+
+def inspect(ck: c.Checks, s, pid: str, tid: str, label: str, expect_preannotation: bool, elapsed=None):
     # ---- 预识别 ----
     ann = c.db_rows("SELECT status, count(*) AS n FROM document_image_annotations WHERE document_id IN "
                     "(SELECT id FROM documents WHERE project_id = $1) GROUP BY status", (pid,))
@@ -103,8 +163,18 @@ def inspect(ck: c.Checks, s, pid: str, tid: str, label: str, expect_preannotatio
                                     "rows": len(rows), "stats": checklist.get("stats"),
                                     "critical_rows": len(crit_rows), "critical_detail": len(crit_detail)})
     if rows:
-        ck.add(f"[{label}] 清单 critical 呈现率 100%（清单 critical 行 >= 明细 critical 数）",
-               len(crit_rows) >= len(crit_detail), f"rows={len(crit_rows)} detail={len(crit_detail)}")
+        table_rows = [x for x in rows if x.get("severity_source") in ("table", "table_unmatched")]
+        if table_rows:
+            # 判定表开启后（2026-11-29 用户决策），模型误判的 critical 会被按表降级或标待确认——
+            # 清单 critical 行少于明细 critical 是预期效果，改为：行全覆盖 + 差额留痕
+            ck.add(f"[{label}] 判定表开启：清单行数 >= 不合规明细数（每条明细都有呈现）",
+                   len(rows) >= len(non_compliant), f"rows={len(rows)} non_compliant={len(non_compliant)}")
+            ck.note(f"{label}.critical_delta_by_table",
+                    {"detail_critical": len(crit_detail), "checklist_critical": len(crit_rows),
+                     "difference": len(crit_detail) - len(crit_rows)})
+        else:
+            ck.add(f"[{label}] 清单 critical 呈现率 100%（清单 critical 行 >= 明细 critical 数）",
+                   len(crit_rows) >= len(crit_detail), f"rows={len(crit_rows)} detail={len(crit_detail)}")
         # 页码在 location.pages[]；清单行数 >= 明细数时每条明细至少占一行
         ck.add(f"[{label}] 清单行数 >= 不合规明细数（一条问题一行）", len(rows) >= len(non_compliant),
                f"rows={len(rows)} non_compliant={len(non_compliant)}")
@@ -129,6 +199,11 @@ def inspect(ck: c.Checks, s, pid: str, tid: str, label: str, expect_preannotatio
     st = report.get("score_table") or {}
     ck.note(f"{label}.score_table", {"mode": st.get("mode"), "ledger_status": st.get("ledger_status"),
                                       "rows": len(st.get("rows") or []), "totals": st.get("totals")})
+    if rows:
+        inspect_switches_on(ck, label, report, rows)
+    if elapsed is not None:
+        ck.note(f"{label}.llm_calls_and_cost", {"elapsed_seconds": elapsed,
+                                                "usage_by_type": usage})
     # ---- PDF 导出 ----
     pdf = s.get(f"{c.BASE}/projects/{pid}/review/tasks/{tid}/export.pdf", timeout=300)
     ck.add(f"[{label}] PDF 导出 200 且为 PDF", pdf.status_code == 200 and pdf.content[:4] == b"%PDF", f"{pdf.status_code} {len(pdf.content)}B")
@@ -178,7 +253,7 @@ def main() -> int:
                 continue
             r = run_review(s, pid, rule_set, label, ck)
             if r and r["task"].get("status") == "completed":
-                inspect(ck, s, pid, r["task_id"], label, expect_pre)
+                inspect(ck, s, pid, r["task_id"], label, expect_pre, elapsed=r.get("elapsed"))
 
         # ---------- magic bytes：伪装的 .docx 被拒且留痕 ----------
         proj = s.post(f"{c.BASE}/projects", json={"name": "opt20261128-magic", "description": "33 号优化预发布验证（验证专用，可删）",

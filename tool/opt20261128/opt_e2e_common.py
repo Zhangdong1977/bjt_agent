@@ -111,6 +111,16 @@ def db_rows(sql: str, params: tuple = ()):
         url = get_settings().database_url.replace("postgresql+asyncpg://", "postgresql://")
         conn = await asyncpg.connect(url)
         try:
+            # asyncpg 对 jsonb 列默认返回已序列化的 JSON 字符串；统一在这里解析成对象，
+            # 断言代码才能直接 row["arguments"]["snapshot_id"]（2026-11-28 暗标场景第一次跑就栽在这）
+            import json
+
+            def _loads(v):
+                # asyncpg 的 type codec 解码器必须是同步函数（写成 async 会返回 coroutine）
+                return json.loads(v) if isinstance(v, (str, bytes)) else v
+
+            await conn.set_type_codec("jsonb", encoder=lambda v: json.dumps(v, ensure_ascii=False), decoder=_loads, schema="pg_catalog")
+            await conn.set_type_codec("json", encoder=lambda v: json.dumps(v, ensure_ascii=False), decoder=_loads, schema="pg_catalog")
             rows = await conn.fetch(sql, *params)
             return [dict(r) for r in rows]
         finally:
