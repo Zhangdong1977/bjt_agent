@@ -311,6 +311,9 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
     - 表命中：severity 用表的值，severity_source="table"；needs_confirmation 表示"看不清、要核对原件"；
     - 该检查项有表、措辞没对上任何 symptom：needs_confirmation=True，且不许以 critical 出现
       （降为 major），severity_source="table_unmatched"；
+    - 该检查项有表、措辞没对上、而且这一行只是在说明「…未发现不符合项」：不是修改事项——
+      按 minor 列出、不标待确认，severity_source="compliant_statement"（2026-11-29 预发布任务 B：
+      「已全部响应，未发现不符合项…无遗漏」被关键词"遗漏"判成 critical）；
     - 该规则没有表：不动，severity_source 按 "llm" / "inherited" 标注现状。
     等级被改写的行保留 severity_before_table。任何异常都由调用方兜住（只是不重写等级）。
 
@@ -325,7 +328,7 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
         table_for,
     )
 
-    stats = {"table": 0, "table_unmatched": 0, "changed": 0, "capped": 0, "confirm": 0, "llm": 0, "inherited": 0, "skipped": 0}
+    stats = {"table": 0, "table_unmatched": 0, "compliant_statement": 0, "changed": 0, "capped": 0, "confirm": 0, "llm": 0, "inherited": 0, "skipped": 0}
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -338,7 +341,13 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
             continue
         try:
             table = table_for(row.get("rule_code"), row.get("check_item"))
-            r = resolve_severity(row.get("rule_code"), row.get("check_item"), _row_text(row)) if table else None
+            r = (
+                resolve_severity(
+                    row.get("rule_code"), row.get("check_item"), _row_text(row),
+                    title=row.get("title"), problem=row.get("problem"), source_quote=row.get("source_quote"),
+                )
+                if table else None
+            )
         except Exception:  # noqa: BLE001 — 单行判定失败只跳过这一行
             logger.exception("[Consolidation] severity table lookup failed: %s", row.get("key"))
             continue
@@ -346,7 +355,7 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
             row["severity_source"] = "inherited" if row.get("severity_inherited") else "llm"
             stats[row["severity_source"]] += 1
             continue
-        stats[r["source"]] += 1
+        stats[r["source"]] = stats.get(r["source"], 0) + 1
         row["severity_source"] = r["source"]
         before = row.get("severity")
 
@@ -354,6 +363,11 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
         if r["level"] in (CRITICAL, MAJOR, MINOR):
             row["severity"] = r["level"]
             row["severity_inherited"] = False
+        if r["source"] == "compliant_statement":
+            # 合规说明行：只是信息，不是待办；把上一次（若有）留下的待确认标记也撤掉
+            row["compliant_note"] = True
+            row["needs_confirmation"] = False
+            row["confirm_reason"] = None
         # 2) 表外：措辞不在判定表里，无论这个检查项的上限是多少都不许以 critical 出现
         if r["source"] == "table_unmatched" and row.get("severity") == CRITICAL:
             row["severity"] = MAJOR

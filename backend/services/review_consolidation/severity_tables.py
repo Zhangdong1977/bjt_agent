@@ -12,6 +12,13 @@ critical 225 / major 119 / minor 13。严重度一直由各子代理的 LLM 自�
   升为 critical**（severity_source="table_unmatched"）；
 - 该规则没有表 → 维持现状（模型判定 + 继承检查项等级，severity_source="llm"/"inherited"）。
 
+两个补充（2026-11-29 预发布任务 B，上线前抓到）：
+
+- 关键词处在否定语境里不算命中（「逐条响应无遗漏」「未发现不符合项」里的"遗漏""不符合"），
+  见 _is_negated；
+- 「合规说明行」（标题以「…未发现不符合项」结尾、正文没有任何问题措辞）不是修改事项：按 minor
+  列出、不标待确认（severity_source="compliant_statement"），见 is_compliant_statement。
+
 等级口径（按后果定，与 26 号给 A011 定的口径一致）：
 
 - critical：按招标文件的表述会直接导致否决 / 废标 / 无效，或属于典型废标情形
@@ -225,6 +232,86 @@ def _table_item_name(rule: str, check_item: Any) -> Optional[str]:
 _RANK = {MINOR: 1, MAJOR: 2, CRITICAL: 3}
 
 
+# ---------------------------------------------------------------------------
+# 否定语境（2026-11-29 预发布任务 B）：关键词命中即算，会把「没有这个问题」的句子判成有问题——
+# 「…均已提供且逐条响应无遗漏」「…未发现不符合项」被判成 critical（"遗漏""不符合"命中）。
+# 关键词紧前面（不看隔着标点的更早文字）是否定词时，这次命中不算。
+# ---------------------------------------------------------------------------
+# 多字否定词：对任何关键词都算否定，包括「未提供 / 不符合」这类本身以否定词开头的
+# （「未发现不符合项」「没有未盖章的页面」）。
+_NEGATOR_EXPLICIT = (
+    r"未发现|不存在|未出现|未见|并非|并不能|无法认定|不得|没有|并无|均无|都没有|都无|全无|并不|均未|并未"
+)
+# 单字的「未 / 无 / 不」只对本身不是否定式的关键词算否定（「未失效」「无空白」「不构成废标」）：
+# 它们紧挨着「不符合 / 未响应」时是「并不符合」这种别的词，或者「无不…」这种双重否定（下面单独认）。
+_NEGATOR_ANY = _NEGATOR_EXPLICIT + r"|未|无|不"
+# 否定词与关键词之间允许的衬字：「无任何遗漏」「未发现存在缺失」「没有出现空白」「不构成废标」。
+# 只认这些词——中间隔了别的成分（「未盖章处缺失」「未逐条响应存在遗漏」「无日期的承诺函遗漏了」）
+# 否定词说的就不是这个关键词，仍按命中。
+_FILLER = (
+    r"任何|一处|一项|存在|出现|发现|发生|构成|导致|属于|触及|达到|造成|认定为|视为|所谓|明显|实质"
+    r"|有|的|了"
+)
+_EXPLICIT_NEGATION_RE = re.compile(r"(?:%s)(?:%s){0,3}$" % (_NEGATOR_EXPLICIT, _FILLER))
+_ANY_NEGATION_RE = re.compile(r"(?:%s)(?:%s){0,3}$" % (_NEGATOR_ANY, _FILLER))
+_NEGATION_PREFIX = ("未", "不", "无", "非")
+
+
+def _is_negated(blob: str, start: int, keyword: str) -> bool:
+    """``blob[start:]`` 处的这次 ``keyword`` 命中是否处在否定语境里（只看紧前面的文字）."""
+    ctx = blob[max(0, start - 12):start]
+    if not ctx:
+        return False
+    if keyword.startswith(_NEGATION_PREFIX):
+        if ctx.endswith("无") and keyword.startswith("不"):
+            return True                           # 「无不符合要求」= 没有不符合的
+        return bool(_EXPLICIT_NEGATION_RE.search(ctx))
+    return bool(_ANY_NEGATION_RE.search(ctx))
+
+
+# 合规说明行：标题以「…未发现不符合项」这类纯合规表述结尾。原子化会把检查项说明里的
+# 「已全部响应，未发现不符合项」也拆成一行（顶层问题行必须被覆盖），它不是修改事项——
+# 既不该按表定级，也不该标「待确认」让用户去核对一个没问题的点。
+# 三个条件都要满足（见 is_compliant_statement）：标题是纯合规表述；标题和问题描述里没有任何一张表认得的
+# 问题措辞（引用里对上不算——引用的常是招标文件的要求原文，如「未提供承诺函的作否决处理」）；
+# 问题和引用里没有转折 / 建议 / 待办类标志（「…均已满足，但第 3 页未盖章」仍按问题处理）。
+_COMPLIANT_TITLE = re.compile(
+    r"(?:未发现(?:任何)?(?:不符合项?|不符合情形|问题|异常|异常情形|违规|违规情形)"
+    r"|无不符合项?|没有不符合项?|不存在不符合项?)$"
+)
+_TITLE_TAIL_PUNCT = re.compile(r"[。．.!！；;，,\s]+$")
+_ISSUE_MARKERS = re.compile(
+    r"但|然而|不过|却未|却仍|却没有|却将|除[^，。；,;]{1,12}外"
+    r"|建议|需要|须|应当|应该|应予|需[补核完整改注说明确进]"
+    r"|无法|未能|尚未|仍|待[补确核完改提明]"
+)
+
+
+def has_issue_phrase(text_value: Any) -> bool:
+    """文本里有没有任何一张判定表认得的「问题措辞」（不在否定语境里）."""
+    blob = re.sub(r"[\*`_]+", "", str(text_value or ""))
+    return any(not _is_negated(blob, m.start(), m.group(0)) for m in _ALL_KEYWORDS_RE.finditer(blob))
+
+
+def is_compliant_statement(title: Any, problem: Any, source_quote: Any) -> bool:
+    """这一行是否只是「说明某处合规」，而不是一个需要修改的问题.
+
+    三个条件都要满足，缺一个就按普通行走判定表：
+    1. 标题以纯合规表述结尾（「…未发现不符合项」）；
+    2. 标题和问题描述里没有任何一张表认得的问题措辞——按**全部判定表的关键词并集**查，不只查本检查项的表
+       （「承诺函未按要求盖章」只在 A009 的表里，出现在 B001 的行里同样是问题，不能因为本表没有这个词就当合规；
+       纯话题名词不算，见 _TOPIC_NOUNS）；
+    3. 问题和引用里没有转折 / 建议 / 待办类标志（「…均已满足，但第 3 页未盖章」仍按问题处理）。
+    引用里对上判定表不算（第 2 条不看引用）：引用的常是招标文件的要求原文，如「未提供承诺函的作否决处理」。
+    """
+    t = _TITLE_TAIL_PUNCT.sub("", str(title or ""))
+    if not _COMPLIANT_TITLE.search(t):
+        return False
+    if has_issue_phrase(f"{t}\n{problem or ''}"):
+        return False
+    return not _ISSUE_MARKERS.search(f"{problem or ''}\n{source_quote or ''}")
+
+
 @dataclass(frozen=True)
 class SeverityTable:
     """一个检查项编译好的判定表."""
@@ -256,6 +343,16 @@ _COMPILED: dict[str, dict[str, SeverityTable]] = {
     for rule, items in SEVERITY_TABLES.items()
 }
 
+# 全部判定表的关键词并集（长的在前）：只用来认合规说明行，见 has_issue_phrase。
+# 剔除纯话题名词——合规说明里本来就会说到它们（A009 的标题必带「否决条款」，E001 的合规说明会说
+# 「加盖公章及财务章」）；它们在自己那张表里照常参与匹配，只是不拿来否决「合规说明」。
+_TOPIC_NOUNS = {"否决", "废标", "合同章", "财务章", "业务章", "部门章"}
+_ALL_KEYWORDS_RE = re.compile("|".join(sorted(
+    {kw for items in _COMPILED.values() for t in items.values() for s, _ in t.symptoms for kw in s.match}
+    - _TOPIC_NOUNS,
+    key=len, reverse=True,
+)))
+
 
 def table_for(rule_code: Any, check_item: Any) -> Optional[SeverityTable]:
     """该规则 + 检查项的判定表；规则没有表、或表里没有这个检查项 → None（维持现状）."""
@@ -270,28 +367,52 @@ def match_symptom(table: SeverityTable, text_value: Any) -> Symptom:
     """文本按顺序匹配判定表的第一条 symptom.
 
     匹配文本 = 清单行的标题 + 问题 + 引用（调用方拼好传入），去掉 markdown 强调标记。
+    处在否定语境里的命中不算（见 _is_negated）：一条 symptom 的全部命中都被否定，就当它没命中。
     表里最后一个 symptom 是兜底行（没有 match），所以总有返回。
     """
     blob = re.sub(r"[\*`_]+", "", str(text_value or ""))
     for s, pattern in table.symptoms:
-        if pattern is None or pattern.search(blob):
+        if pattern is None:
             return s
+        for m in pattern.finditer(blob):
+            if not _is_negated(blob, m.start(), m.group(0)):
+                return s
     return table.symptoms[-1][0]                  # 理论上到不了：兜底行总在最后
 
 
-def resolve_severity(rule_code: Any, check_item: Any, text_value: Any) -> dict:
+def resolve_severity(
+    rule_code: Any,
+    check_item: Any,
+    text_value: Any,
+    *,
+    title: Any = None,
+    problem: Any = None,
+    source_quote: Any = None,
+) -> dict:
     """按判定表给一条清单行定级；没有表返回 {source: None}（维持现状）.
 
+    text_value 是判定用的全文（标题 + 问题 + 引用）；title / problem / source_quote 单独传，
+    用来认「合规说明行」——不传就不认（一律按 text_value 匹配）。
+
     source：
-    - "table"           对上了表里某条有措辞的 symptom：level 是表定的等级或是 "keep"（不动），
-                        confirm 表示要人工核对；
-    - "table_unmatched" 该检查项有表、措辞一条都没对上（落到兜底行）→ 待确认，且不许以 critical 出现。
-    max_severity 是该检查项的严重度上限，两种来源都适用。
+    - "table"               对上了表里某条有措辞的 symptom（不在否定语境里）：level 是表定的等级或是 "keep"（不动），
+                             confirm 表示要人工核对；
+    - "compliant_statement"  合规说明行（见 is_compliant_statement）：按 minor 列出、不标待确认；
+    - "table_unmatched"      该检查项有表、措辞一条都没对上 → 待确认，且不许以 critical 出现。
+    max_severity 是该检查项的严重度上限，几种来源都适用。
     """
     table = table_for(rule_code, check_item)
     if table is None:
         return {"matched": None, "level": None, "source": None}
     s = match_symptom(table, text_value)
+    if is_compliant_statement(title, problem, source_quote):
+        return {
+            "matched": s,
+            "level": MINOR,
+            "confirm": False,
+            "source": "compliant_statement",
+            "max_severity": MAJOR,
+        }
     return {
         "matched": s,
         "level": s.level,

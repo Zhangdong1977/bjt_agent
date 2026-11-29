@@ -25,6 +25,9 @@ from backend.services.review_consolidation.severity_tables import (
     MINOR,
     SEVERITY_TABLES,
     _COMPILED,
+    _TOPIC_NOUNS,
+    has_issue_phrase,
+    match_symptom,
     resolve_severity,
     severity_kinds,
     table_for,
@@ -189,8 +192,8 @@ def test_disabled_switch_only_annotates_source():
     row = _row("E001", E001["公章"], "投标函落款处未加盖公章", severity="minor")
     stats = apply_severity_table([row], enabled=False)
     assert row["severity"] == "minor" and row["severity_source"] == "llm"
-    assert stats == {"table": 0, "table_unmatched": 0, "changed": 0, "capped": 0, "confirm": 0,
-                     "llm": 1, "inherited": 0, "skipped": 0}
+    assert stats == {"table": 0, "table_unmatched": 0, "compliant_statement": 0, "changed": 0, "capped": 0,
+                     "confirm": 0, "llm": 1, "inherited": 0, "skipped": 0}
 
 
 def test_only_new_skips_rows_already_judged():
@@ -423,3 +426,304 @@ def test_check_item_name_tolerates_rewritten_title():
     assert table_for("E001", "投标人公章检查") is table_for("E001", "投标人公章检查（完整）")
     assert table_for("E001", "") is None
     assert table_for("E001", "章") is None                             # 太短不冒认
+
+
+# ---------------------------------------------------------------------------
+# 否定语境（2026-11-29 预发布任务 B）：「没有这个问题」不能判成有问题
+# ---------------------------------------------------------------------------
+
+# (规则, 检查项, 句子里被否定的关键词, 期望：critical=仍按表命中 / unmatched=表外待确认)
+_NEGATED_CASES = [
+    ("A009", "集中", "遗漏", "承诺函/承诺书均已提供且逐条响应无遗漏"),
+    ("A009", "集中", "遗漏", "逐条响应，未发现任何遗漏"),
+    ("A009", "集中", "遗漏", "对照否决条款逐项核对，不存在遗漏"),
+    ("A009", "集中", "遗漏", "未出现遗漏"),
+    ("A009", "集中", "遗漏", "响应完整，并未遗漏任何一项"),
+    ("A009", "集中", "遗漏", "均无遗漏"),
+    ("A009", "集中", "缺失", "经核对该页无缺失"),
+    ("A009", "集中", "缺失", "没有缺失"),
+    ("A009", "集中", "空白", "各栏均已填写，无空白"),
+    ("A009", "分散", "不符合", "未发现不符合项"),
+    ("A009", "分散", "不符", "无不符"),
+    ("A009", "分散", "不一致", "两处名称一致，未发现不一致"),
+    ("A009", "分散", "伪造", "材料真实，并非伪造"),
+    ("B001", "有效期", "失效", "证照均在有效期内，未失效"),
+    ("B001", "有效期", "过期", "经核对，证书未过期"),
+    ("B001", "图片", "缺失", "未发现存在缺失"),
+    ("C001", "响应", "废标", "该情形不构成废标"),
+    ("E001", "签字", "打印", "签字均为手写，并非打印体"),
+    ("E001", "签字", "未签字", "并无未签字的情形"),
+    ("E001", "公章", "未加盖", "没有未加盖公章的页面"),
+    ("E001", "公章", "合同章", "所盖印章为投标人公章，并非合同章"),
+]
+
+
+@pytest.mark.parametrize("rule_key, item_key, keyword, text", _NEGATED_CASES)
+def test_keyword_in_negated_context_does_not_match(rule_key, item_key, keyword, text):
+    rule = {"A009": A009, "B001": B001, "C001": C001, "E001": E001}[rule_key]
+    table = table_for(rule_key, rule[item_key])
+    matched = match_symptom(table, text)
+    assert keyword not in matched.match, (rule_key, item_key, keyword, text, matched)
+    # 整句只有这一个被否定的关键词 → 落到兜底行（表外待确认，等级不动）
+    assert not matched.match, (rule_key, item_key, text, matched)
+    row = _row(rule_key, rule[item_key], "", severity="minor")      # 标题是中性的：不触发「合规说明行」
+    row.update(title="核查情况说明", problem=text)
+    stats = apply_severity_table([row])
+    assert row["severity"] == "minor" and row["needs_confirmation"] is True
+    assert row["severity_source"] == "table_unmatched" and stats["table"] == 0
+
+
+# 否定词后面隔了别的成分，说的就不是这个关键词——仍是真问题
+_NOT_NEGATION_CASES = [
+    ("A009", "集中", "未逐条响应，存在遗漏"),
+    ("A009", "集中", "无日期的承诺函遗漏了签字页"),
+    ("A009", "分散", "提供了证明材料但内容与要求不符"),
+    ("B001", "有效期", "证书已失效"),
+    ("B001", "图片", "没有营业执照，亦未提供其他主体资格证明"),
+    ("C001", "响应", "未按要求填写，该重点项为废标项"),
+    ("E001", "签字", "未盖章处缺失签字"),
+    ("E001", "签字", "表格中不应有的空白栏"),
+    ("E001", "签字", "签字处空白"),
+    ("E001", "公章", "未发现公章，仅有合同章"),
+    ("E001", "公章", "提供的是合同章"),
+    ("E001", "公章", "除首页外均未加盖公章"),
+    ("E001", "公章", "未发现提供合同章"),
+]
+
+
+@pytest.mark.parametrize("rule_key, item_key, text", _NOT_NEGATION_CASES)
+def test_negator_separated_from_keyword_is_still_a_hit(rule_key, item_key, text):
+    rule = {"A009": A009, "B001": B001, "C001": C001, "E001": E001}[rule_key]
+    row, stats = _judge(rule_key, rule[item_key], text, severity="minor")
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table", (rule_key, item_key, text)
+    assert stats["table"] == 1
+
+
+_NEG_MULTI = ["未发现", "不存在", "未出现", "未见", "并非", "并不能", "无法认定", "不得", "没有", "并无", "均无",
+              "并不", "均未", "并未"]
+_FILLERS = ["", "任何", "存在", "出现", "的", "任何的", "存在任何"]
+
+
+def _literal_keywords():
+    for rule, items in SEVERITY_TABLES.items():
+        for item, (symptoms, _) in items.items():
+            for s in symptoms:
+                for kw in s.match:
+                    if re.escape(kw) == kw:
+                        yield rule, item, kw
+
+
+def _table_keywords(rule, item):
+    return [kw for s, _ in _COMPILED[rule][item].symptoms for kw in s.match]
+
+
+def test_negator_before_any_keyword_is_never_a_hit():
+    """多字否定词（可带衬字）紧挨着任何一个关键词：这个关键词都不算命中.
+
+    否定词末字与关键词首字拼出了另一个关键词的（「均未」+「响应表述模糊」里的「未响应」）不算：
+    那是拼出来的另一句话（「均未响应」本身就是没响应）。
+    """
+    checked = skipped = 0
+    for rule, item, kw in _literal_keywords():
+        for neg in _NEG_MULTI:
+            for fill in _FILLERS:
+                text = f"经核查，{neg}{fill}{kw}。"
+                if any(k != kw and k in text and k not in kw for k in _table_keywords(rule, item)):
+                    skipped += 1
+                    continue
+                matched = match_symptom(table_for(rule, item), text)
+                assert kw not in matched.match, (rule, item, neg, fill, kw, matched)
+                assert not has_issue_phrase(text), (rule, item, neg, fill, kw)
+                checked += 1
+    assert checked > 1500 and skipped < 500, (checked, skipped)
+
+
+def test_negator_with_other_words_in_between_stays_a_hit():
+    """否定词和关键词之间隔了别的成分（不是衬字）：仍是命中."""
+    checked = 0
+    for rule, item, kw in _literal_keywords():
+        for neg in _NEG_MULTI:
+            for mid in ("营业执照", "第3页", "盖章处"):
+                text = f"经核查，{neg}{mid}{kw}。"
+                matched = match_symptom(table_for(rule, item), text)
+                assert kw in matched.match, (rule, item, neg, mid, kw, matched)
+                if kw not in _TOPIC_NOUNS:                             # 话题名词不拿来认问题措辞
+                    assert has_issue_phrase(text), (rule, item, neg, mid, kw)
+                checked += 1
+    assert checked > 1500
+
+
+def test_single_char_negator_only_applies_to_affirmative_keywords():
+    """单字「未 / 无 / 不」：对「遗漏 / 失效 / 空白」是否定；对「未提供 / 不符合」不是（那是别的词或双重否定）."""
+    for neg in ("未", "无", "不"):
+        assert "遗漏" not in match_symptom(table_for("A009", A009["集中"]), f"响应{neg}遗漏").match
+        assert "失效" not in match_symptom(table_for("B001", B001["有效期"]), f"证书{neg}失效").match
+        assert "空白" not in match_symptom(table_for("E001", E001["签字"]), f"表格{neg}空白").match
+    # 本身以否定词开头的关键词：单字否定词紧挨着不算（「承诺函未提供」就是没提供）
+    assert "未提供" in match_symptom(table_for("A009", A009["集中"]), "承诺函未提供").match
+    assert "不符合" in match_symptom(table_for("B001", B001["图文"]), "内容不符合要求").match
+    assert not match_symptom(table_for("B001", B001["图文"]), "无不符合要求").match       # 双重否定 = 没有不符合的
+
+
+# ---------------------------------------------------------------------------
+# 合规说明行：不是修改事项——按 minor 列出，不标待确认
+# ---------------------------------------------------------------------------
+
+_COMPLIANT_TITLE = "集中否决条款承诺函已全部响应，未发现不符合项"
+_COMPLIANT_PROBLEM = ("集中列出的否决条款对应的承诺函/承诺书/申报表均已提供且逐条响应无遗漏，"
+                      "响应表述明确为“满足”，落款单位名称、盖章、签字、日期齐全，电子发票佐证清晰可辨。")
+_COMPLIANT_QUOTE = "未发现不符合项。集中列出的否决条款对应的承诺函/承诺书/申报表均已提供，逐条响应无遗漏"
+
+
+def _crow(title=_COMPLIANT_TITLE, problem=_COMPLIANT_PROBLEM, quote=_COMPLIANT_QUOTE, **kw):
+    kw.setdefault("severity", "major")
+    confirm_reason = kw.pop("confirm_reason", None)
+    row = _row("A009", A009["集中"], "", **kw)
+    row.update(title=title, problem=problem, source_quote=quote)
+    if confirm_reason is not None:
+        row["confirm_reason"] = confirm_reason
+    return row
+
+
+def test_compliant_statement_row_is_minor_and_not_pending():
+    """预发布任务 B 的真实行：以前被「遗漏」判成 critical；兜底处理又会标「待确认」."""
+    row = _crow(severity="critical", pending=True, confirm_reason="旧理由")
+    stats = apply_severity_table([row])
+    assert row["severity"] == MINOR and row["severity_source"] == "compliant_statement"
+    assert row["compliant_note"] is True and row["severity_before_table"] == CRITICAL
+    assert row["needs_confirmation"] is False and row["confirm_reason"] is None
+    assert stats["compliant_statement"] == 1 and stats["table"] == 0 and stats["table_unmatched"] == 0
+    assert stats["confirm"] == 0 and stats["changed"] == 1
+    # 标题末尾带句号、各检查项的合规标题都认
+    for title in ("…未发现不符合项。", "资质证书均在有效期内，未发现任何异常。",
+                  "签字盖章情况无不符合项", "营业执照信息不存在不符合项。"):
+        row = _crow(title=title)
+        apply_severity_table([row])
+        assert row["severity_source"] == "compliant_statement", title
+
+
+def test_compliant_title_with_real_issue_in_problem_stays_an_issue():
+    # 问题描述里对上了判定表的措辞：按表
+    row = _crow(problem="此前版本的投标文件缺失承诺函，现已补齐")
+    apply_severity_table([row])
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table" and not row.get("compliant_note")
+    # 问题描述里有转折 / 建议 / 待办，但措辞不在表里：表外待确认（不能当成合规说明放过去）
+    for problem in ("各项材料齐全。但第 3 页承诺函落款处需补盖公章",
+                    "各项材料齐全，仍建议补充电子签章以规避评审风险",
+                    "除第 3 页外其余均已盖章"):
+        row = _crow(problem=problem)
+        apply_severity_table([row])
+        assert row["severity_source"] == "table_unmatched" and row["needs_confirmation"] is True, problem
+        assert not row.get("compliant_note")
+
+
+def test_compliant_title_does_not_hide_issue_phrases_from_other_tables():
+    """问题是别的表的措辞（本检查项的表里没有）：同样不是合规说明——按本表走，表外待确认、原等级保留."""
+    for rule, item, problem in [
+        ("B001", B001["图文"], "第 7 页承诺函未按要求盖章"),          # 只在 A009 的表里
+        ("E001", E001["公章"], "第 7 页承诺函未按要求盖章"),
+        ("B001", B001["图文"], "投标函落款处未加盖公章"),              # 只在 E001 的表里
+        ("B001", B001["图文"], "不满足招标文件要求，该重点项为废标项"),   # 「不满足」只在 B001 有效期的表里
+        ("A009", A009["集中"], "营业执照已过期"),                      # 只在 B001 图片型的表里
+    ]:
+        row = _crow(problem=problem, quote="", severity="critical", key=f"{rule}-x")
+        row.update(rule_code=rule, check_item=item)
+        apply_severity_table([row])
+        assert row["severity_source"] == "table_unmatched", (rule, problem, row)
+        assert row["needs_confirmation"] is True and row["severity"] == MAJOR and not row.get("compliant_note")
+    # 这些措辞在本表里的：按表定级
+    row = _crow(problem="第 7 页承诺函未按要求盖章")
+    apply_severity_table([row])
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table"
+
+
+def test_topic_nouns_do_not_block_a_compliant_statement():
+    """话题名词（否决条款 / 废标项 / 加盖公章及财务章）在合规说明里本来就会出现：不算问题措辞."""
+    for body in ("集中列出的否决条款对应的承诺函均已提供，逐条响应无遗漏",
+                 "各项废标条款均已响应",
+                 "落款处加盖了投标人公章及财务章，印章清晰"):
+        assert not has_issue_phrase(body), body
+    # 但它们在自己的表里照常参与匹配
+    assert resolve_severity("E001", E001["公章"], "加盖的是合同章")["level"] == CRITICAL
+    assert resolve_severity("C001", C001["响应"], "该情形构成废标")["level"] == CRITICAL
+
+
+def test_compliant_title_ignores_requirement_text_in_quote():
+    """引用里常是招标文件的要求原文（「未提供…的作否决处理」）：标题和问题描述都合规就算合规说明."""
+    row = _crow(quote="招标文件第 12 页：未提供承诺函的作否决投标处理")
+    apply_severity_table([row])
+    assert row["severity_source"] == "compliant_statement" and row["severity"] == MINOR
+
+
+def test_compliant_statement_needs_the_compliant_title_and_title_field():
+    # 标题不是纯合规表述：哪怕全文只有被否定的关键词，也是表外待确认，不算合规说明
+    row = _crow(title="承诺函均已提供且逐条响应无遗漏")
+    apply_severity_table([row])
+    assert row["severity_source"] == "table_unmatched" and row["needs_confirmation"] is True
+    assert not row.get("compliant_note")
+    # 没有标题字段（旧调用方 / 兜底生成的行）：一律不认
+    row = _crow()
+    row["title"] = ""
+    apply_severity_table([row])
+    assert row["severity_source"] == "table_unmatched"
+    # 规则没有判定表：合规标题也不动它
+    row = _row("D003", "证件有效期", "", severity="minor")
+    row["title"] = "证件有效期检查结论（无过期情形）"
+    apply_severity_table([row])
+    assert row["severity"] == "minor" and row["severity_source"] == "llm" and not row.get("compliant_note")
+
+
+_ISSUE_BODIES = [
+    "各项材料齐全。但第 3 页承诺函落款处需补盖公章",
+    "各项材料齐全，仍建议补充电子签章以规避评审风险",
+    "除第 3 页外其余均已盖章",
+    "此前版本缺失承诺函，现已补齐",
+    "第 7 页承诺函未按要求盖章",
+    "响应表述模糊，待确认",
+    # 只在别的检查项的表里有的措辞：本表认不出，也不能当成合规说明
+    "投标函落款处未加盖公章",
+    "营业执照已过期，不符合资格要求",
+    "不满足招标文件要求，该重点项为废标项",
+]
+_OK_BODIES = [
+    "承诺函均已提供且逐条响应无遗漏，落款单位名称、盖章、签字、日期齐全",
+    "各项证照均在有效期内，未过期，与投标人名称一致，未发现不一致",
+    "签字均为手写，并非打印体；所盖印章为投标人公章，并非合同章",
+    "证照清晰可辨，无模糊、无遮挡，材料完整",
+]
+_COMPLIANT_TITLES = [
+    "集中否决条款承诺函已全部响应，未发现不符合项",
+    "资格项证明材料齐全，未发现任何问题。",
+    "签字盖章情况无不符合项",
+    "营业执照信息不存在不符合项。",
+]
+
+
+def test_random_compliant_rows_follow_the_three_conditions():
+    """随机拼「合规标题 × 问题描述 × 引用」：满足三个条件才是合规说明，且绝不以 critical 出现."""
+    rng = random.Random(20261129)
+    compliant = pending = 0
+    for i in range(1500):
+        rule, item = rng.choice([("A009", A009["集中"]), ("B001", B001["图文"]), ("E001", E001["公章"])])
+        title = rng.choice(_COMPLIANT_TITLES + ["承诺函响应情况核查", "签字盖章检查说明"])
+        problem = rng.choice(_ISSUE_BODIES + _OK_BODIES)
+        quote = rng.choice(["", _COMPLIANT_QUOTE, "招标文件：未提供承诺函的作否决投标处理"])
+        row = _row(rule, item, "", severity=rng.choice(["critical", "major", "minor"]), key=f"c{i}")
+        row.update(title=title, problem=problem, source_quote=quote)
+        apply_severity_table([row])
+        if row["severity_source"] == "compliant_statement":
+            compliant += 1
+            assert title in _COMPLIANT_TITLES and problem in _OK_BODIES, (title, problem, quote)
+            assert row["severity"] == MINOR and row["needs_confirmation"] is False and row["compliant_note"] is True
+        else:
+            assert not row.get("compliant_note")
+            if row["severity"] == CRITICAL:
+                # 只能是按表定的级（表外的不许 critical）；引用为空时，问题描述里必须确有对上的措辞
+                assert row["severity_source"] == "table", (title, problem, quote, row)
+                if not quote:
+                    assert problem in _ISSUE_BODIES, (title, problem, row)
+            if row["severity_source"] == "table_unmatched":
+                pending += 1
+                assert row["needs_confirmation"] is True
+                assert title not in _COMPLIANT_TITLES or problem in _ISSUE_BODIES, (title, problem, quote)
+    assert compliant > 100 and pending > 100
