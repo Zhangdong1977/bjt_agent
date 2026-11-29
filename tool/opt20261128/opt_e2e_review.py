@@ -236,10 +236,24 @@ def main() -> int:
             proj.raise_for_status()
             pid = proj.json()["id"]
             ck.note(f"{label}.project_id", pid)
+            upload_failed = False
             for fname, doc_type in docs:
                 t0 = time.time()
                 up = c.upload(s, pid, M / fname, doc_type)
-                ck.add(f"[{label}] 上传 {fname} 201", up.status_code == 201, f"{up.status_code} {up.text[:160]} in {time.time()-t0:.1f}s")
+                ck.add(f"[{label}] 上传 {fname} 201", up.status_code == 201, f"{up.status_code} {up.text[:160]} in {time.time()-t0:.3f}s")
+                if up.status_code != 201:
+                    # 上传失败就不要再等解析（PARSE_TIMEOUT 是 40 分钟）；先把能取的证取了，
+                    # 并立刻打进日志（Checks.note 只在 finish() 才落盘，进程被杀就没了）
+                    upload_failed = True
+                    g = s.get(f"{c.BASE}/projects/{pid}", timeout=30)
+                    l = s.get(f"{c.BASE}/projects/{pid}/documents", timeout=30)
+                    probe = {"pid": pid, "upload_status": up.status_code, "upload_body": up.text[:200],
+                             "get_project": g.status_code, "get_project_body": g.text[:200],
+                             "list_documents": l.status_code, "elapsed_s": round(time.time() - t0, 3)}
+                    ck.note(f"{label}.upload_fail_probe", probe)
+                    c.log("UPLOAD-FAIL-PROBE " + json.dumps(probe, ensure_ascii=False)[:900])
+            if upload_failed:
+                continue
             ddocs = c.wait_documents(s, pid, PARSE_TIMEOUT, want=len(docs))
             ck.note(f"{label}.documents", [{k: d.get(k) for k in ("doc_type", "status", "page_count", "word_count")} for d in ddocs])
             ck.add(f"[{label}] 全部文档 parsed", bool(ddocs) and all(d.get("status") == "parsed" for d in ddocs),

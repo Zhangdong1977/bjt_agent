@@ -35,7 +35,6 @@
     /home/sales-deploy/runtime/miniconda3/bin/python /home/sales-deploy/incoming/opt20261128/opt_e2e_paywall.py
 结果落盘 /home/sales-deploy/incoming/opt20261128/reports/paywall.json；退出码 0 = 全部通过。
 """
-import asyncio
 import os
 import sys
 import time
@@ -74,7 +73,9 @@ def set_wallet(uid: str, recharge: float, gift: float = 0.0) -> None:
             sync_legacy_balance(wallet)
             await session.commit()
 
-    asyncio.run(main())
+    # 不能用 asyncio.run(main())：ensure_user_and_token 已经跑过一次事件循环，全局 engine 的池里
+    # 留着绑定旧循环的连接，再来一次 asyncio.run 会报「Event loop is closed」（2026-11-29 首跑即中）
+    c.run_isolated(main)
 
 
 def daily_limit() -> int:

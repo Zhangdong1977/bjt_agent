@@ -62,6 +62,24 @@ class Checks:
         return 0 if not self.failed else 2
 
 
+def run_isolated(coro_fn):
+    """跑一个用到全局 async engine 的协程函数，结束前把连接池清空。
+
+    全局 engine 的池连接绑定在创建它的那个事件循环上；asyncio.run() 每次新建并在结束时关闭循环，
+    池里残留的连接到下一次 asyncio.run() 就会报「Event loop is closed」（2026-11-29 付费墙场景
+    首跑即中：ensure_user_and_token 一次 run、set_wallet 又一次 run）。
+    """
+    from backend.models.base import engine
+
+    async def wrapper():
+        try:
+            return await coro_fn()
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(wrapper())
+
+
 def ensure_user_and_token(username: str):
     from sqlalchemy import select
 
@@ -90,7 +108,7 @@ def ensure_user_and_token(username: str):
             await session.commit()
             return str(user.id)
 
-    uid = asyncio.run(main())
+    uid = run_isolated(main)
     return uid, create_access_token(data={"sub": uid, "interior_user": False, "concurrency": 2})
 
 
