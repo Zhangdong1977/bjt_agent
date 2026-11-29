@@ -205,7 +205,8 @@ function findPrimaryKey(groupId: string): string | null {
             <th class="c-sev">等级</th>
             <th class="c-loc">位置</th>
             <th>问题</th>
-            <th>修改建议</th>
+            <!-- 固定列宽布局只认第一行的宽度：c-fix 原来只写在 td 上，表头也要带 -->
+            <th class="c-fix">修改建议</th>
             <th class="c-src">来源</th>
           </tr>
         </thead>
@@ -428,6 +429,11 @@ function findPrimaryKey(groupId: string): string | null {
 
 .cl-table {
   width: 100%;
+  /* 2026-11-29 预发布冒烟：自动布局下，一条不换行的长「位置」会把表撑出容器（实测 1457px > 1088px），
+     「问题」列被压到 77px、一行三四个字，「来源」列被挤出视口——省略号要等列宽定下来才会生效。
+     固定列宽布局让下面声明的宽度真正生效；窄屏时由外层 .cl-table-wrap 横向滚动，而不是把列压扁。 */
+  table-layout: fixed;
+  min-width: 880px;
   border-collapse: collapse;
   font-size: 13px;
 }
@@ -504,7 +510,7 @@ function findPrimaryKey(groupId: string): string | null {
 }
 
 .c-src {
-  width: 180px;
+  width: 200px;
 }
 
 .cl-sev-badge {
@@ -615,7 +621,10 @@ function findPrimaryKey(groupId: string): string | null {
 
 .cl-source {
   line-height: 1.5;
-  white-space: nowrap;
+  /* 原为 nowrap：固定列宽下规则名过长会溢出「来源」列（它是最后一列，溢出会重新撑出横向滚动） */
+  white-space: normal;
+  word-break: break-word;
+  text-align: left;
 }
 
 .cl-source-sub {
