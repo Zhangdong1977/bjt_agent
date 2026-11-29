@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
@@ -161,10 +162,21 @@ async def authorize_billable_task_start(
             },
         )
 
-    # Keep the account closed until the previous task is fully settled, not
-    # merely until its business status becomes terminal.  Otherwise a billing
-    # outage would let a user run tasks one-by-one against a stale positive
-    # wallet and accumulate unbounded debt despite the active-task limit.
+    await _reject_active_task_limit(db, user_id=user_id, max_active_tasks=max_active_tasks)
+    return await get_sales_config(db)
+
+
+async def _reject_active_task_limit(
+    db: AsyncSession, *, user_id: str, max_active_tasks: int | None
+) -> None:
+    """Account-level concurrency gate, shared by the paid and the free-trial authorizations.
+
+    Keep the account closed until the previous task is fully settled, not
+    merely until its business status becomes terminal.  Otherwise a billing
+    outage would let a user run tasks one-by-one against a stale positive
+    wallet and accumulate unbounded debt despite the active-task limit.
+    """
+
     unsettled_count = await count_unsettled_tasks(db, user_id=user_id)
     limit = max(
         1,
@@ -184,7 +196,106 @@ async def authorize_billable_task_start(
                 "max_active_tasks": limit,
             },
         )
-    return await get_sales_config(db)
+
+
+async def authorize_wizard_qa_start(
+    db: AsyncSession, *, user_id: str, action: str
+) -> tuple[Any, bool]:
+    """AI 编标同步微任务（bid_wizard_qa）的发起授权，返回 ``(sales_config, 是否免费试用)``。
+
+    2026-11-29 用户决策：可用余额 ≤ 0 的用户，「解读 / 问卷 / 追问」
+    （services.bid_wizard_free_trial.FREE_TRIAL_ACTIONS）免费试用，生成大纲及之后仍须点数。
+
+    * 付费 action（含没归过类的）：与改前一致，走 authorize_billable_task_start；只把零余额的
+      402 文案换成付费墙说明（detail.code 仍是 INSUFFICIENT_BALANCE，结构不变）。
+    * 免费 action 且余额 > 0：同样走 authorize_billable_task_start，照常计费扣点。
+    * 免费 action 且余额 ≤ 0：改查「今日（北京时间自然日）已用的免费次数」
+      （settings.bid_wizard_free_trial_daily_limit），未超限放行并返回 True。调用方必须把 True
+      落到任务行的 free_trial 列——结算只认那一列，不读钱包现值。上限配成 0 = 关闭免费试用。
+
+    两条路都过并发闸门：免费任务同样计入「未结算任务数」，超限照常 409。
+    免费判定在钱包行锁内完成：同账号的并发请求串行化，每日次数不会因竞速多放。
+    """
+
+    from backend.services.bid_wizard_free_trial import (
+        FREE_TRIAL_ACTIONS,
+        FREE_TRIAL_LIMIT_CODE,
+        FREE_TRIAL_LIMIT_MESSAGE,
+        WIZARD_QA_OPERATION_NAME,
+        paywall_message_for,
+    )
+
+    if action not in FREE_TRIAL_ACTIONS:
+        try:
+            sales_config = await authorize_billable_task_start(
+                db, user_id=user_id, operation_name=WIZARD_QA_OPERATION_NAME
+            )
+        except HTTPException as exc:
+            detail = exc.detail
+            if (
+                exc.status_code == status.HTTP_402_PAYMENT_REQUIRED
+                and isinstance(detail, dict)
+                and detail.get("code") == "INSUFFICIENT_BALANCE"
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail={**detail, "message": paywall_message_for(action)},
+                ) from exc
+            raise
+        return sales_config, False
+
+    wallet = await ensure_wallet(db, user_id, for_update=True)
+    await expire_user_lots(db, wallet)
+    available = decimal_value(wallet.recharge_balance_points) + decimal_value(
+        wallet.gift_balance_points
+    )
+    limit = int(get_settings().bid_wizard_free_trial_daily_limit)
+    if available > 0 or limit <= 0:
+        # 有余额：照常计费。上限配成 0：免费试用关闭——两种情况都回到改前的授权路径
+        sales_config = await authorize_billable_task_start(
+            db, user_id=user_id, operation_name=WIZARD_QA_OPERATION_NAME
+        )
+        return sales_config, False
+
+    used = await count_today_free_trial_tasks(db, user_id=user_id)
+    if used >= limit:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "code": FREE_TRIAL_LIMIT_CODE,
+                "message": FREE_TRIAL_LIMIT_MESSAGE,
+                "balance_wen": wallet.balance_wen,
+                "available_points": float(available),
+                "free_trial_used": used,
+                "free_trial_limit": limit,
+            },
+        )
+    await _reject_active_task_limit(db, user_id=user_id, max_active_tasks=None)
+    return await get_sales_config(db), True
+
+
+async def count_today_free_trial_tasks(
+    db: AsyncSession, *, user_id: str, now: datetime | None = None
+) -> int:
+    """今日（北京时间自然日）已发起的免费试用微任务数。
+
+    运行中、失败、已结算的都算——失败的也真实花了模型成本。``now`` 只为测试可注入。
+    """
+
+    from backend.models import BidWizardQaTask
+    from backend.services.bid_wizard_free_trial import beijing_day_start
+
+    day_start = beijing_day_start(now or utc_now())
+    count = (
+        await db.execute(
+            select(func.count(BidWizardQaTask.id)).where(
+                BidWizardQaTask.user_id == user_id,
+                BidWizardQaTask.free_trial.is_(True),
+                func.coalesce(BidWizardQaTask.started_at, BidWizardQaTask.created_at) >= day_start,
+            )
+        )
+    ).scalar_one()
+    return int(count or 0)
 
 
 def add_task_dispatch(db: AsyncSession, *, task_kind: str, task_id: str) -> TaskDispatchOutbox:

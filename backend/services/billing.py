@@ -5,6 +5,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -26,6 +27,7 @@ from backend.models import (
     async_session_factory,
 )
 from backend.schemas.billing import OrderPreviewResponse, PackageResponse
+from backend.services.bid_wizard_free_trial import FREE_TRIAL_NOTE, is_free_trial_task
 from backend.services.blind_check_cancel import waived_cancel_reason
 from backend.services.operate_coupons import consume_coupon, release_coupon, reserve_coupon, validate_coupon
 from backend.services.sales import (
@@ -515,6 +517,26 @@ async def _mark_settlement_retry(task_kind: str, task_id: str, exc: Exception) -
 # 减免流水在 consumption_records.note 上的标记：对账、巡检按它筛出「零扣点但有成本」的行。
 WAIVED_NOTE = "系统原因中止，不计费"
 
+# 允许减免的任务类型：暗标检查（非用户原因取消，迁移 052）、AI 编标问答（未充值用户免费试用，
+# 迁移 053）。对别的类型显式传 waived=True 是调用错误——settle_task_consumption 直接报错。
+_WAIVER_CAPABLE_KINDS = frozenset({"blind_check", "bid_wizard_qa"})
+
+
+def _waiver_note(task_kind: str, task: Any) -> str | None:
+    """任务行若符合减免条件，返回要写进 consumption_records.note 的标记，否则 None。
+
+    只看行上**发起时落定**的标记，不看钱包现值（钱包在任务发起到结算之间会变）：
+      * blind_check：status == "cancelled" 且 cancel_reason 是非用户原因（迁移 052）。
+        completed / failed 不减免——看门狗把悬挂任务扫成 failed 时必须照常计费。
+      * bid_wizard_qa：free_trial 列为真（迁移 053）。任何终态都减免——免费的解读 / 问卷
+        跑失败了，也不能向发起时就没有余额的用户扣点。
+    """
+    if task_kind == "blind_check":
+        return WAIVED_NOTE if waived_cancel_reason(task) is not None else None
+    if task_kind == "bid_wizard_qa" and is_free_trial_task(task):
+        return FREE_TRIAL_NOTE
+    return None
+
 
 def _waived_allocation(wallet: UserWallet) -> dict[str, Decimal | int]:
     """``allocate_consumption`` 的零扣点替身：同样的返回结构，但不碰钱包、额度与台账。"""
@@ -542,26 +564,34 @@ async def settle_task_consumption(
     Failed and cancelled tasks are intentionally billable: provider cost may
     have been incurred before the terminal business status was reached.
 
-    ``waived`` — the one explicit exception (2026-11-28, 批次一 1.1): a blind
-    check the *system* stopped (Word panel closed, document snapshot went stale,
-    active document switched) did not deliver a result the user chose to
-    abandon, so the user is not charged.  The consumption row is still written
-    with the real ``cost_cny``/``cost_points`` so cost accounting stays complete,
-    but ``sales_points`` is 0, the wallet is untouched and no
-    ``ConsumptionAllocation`` is created.
+    ``waived`` — the explicit exceptions, two kinds, both decided by the
+    database row and never by the wallet's current balance:
+
+    * ``blind_check`` (2026-11-28, 批次一 1.1): a check the *system* stopped
+      (Word panel closed, document snapshot went stale, active document
+      switched) did not deliver a result the user chose to abandon.
+    * ``bid_wizard_qa`` (2026-11-29 用户决策): a micro task granted as a
+      **free trial** at start because the user had no balance (解读 / 问卷 /
+      追问).  The row carries ``free_trial = True`` (migration 053).
+
+    In both cases the consumption row is still written with the real
+    ``cost_cny``/``cost_points`` so cost accounting stays complete, but
+    ``sales_points`` is 0, the wallet is untouched and no
+    ``ConsumptionAllocation`` is created.  The row's ``note`` tells the two
+    apart (``WAIVED_NOTE`` / ``FREE_TRIAL_NOTE``).
 
     Three states, all subject to the same row check under the task row lock
-    (``status == "cancelled"`` and a non-user ``cancel_reason``)::
+    (``_waiver_note``)::
 
         None (default)  waive automatically when the database row qualifies
         True            caller proposes waiving; the row must still qualify
         False           never waive this settlement (explicit opt-out)
 
     The row check is authoritative: a caller cannot force a waiver onto a
-    failed/completed task, and with the default every settlement entry point
-    (``settle_task_billing``, ``reconcile_task_billing``) behaves identically
-    without each having to repeat the rule.  A stuck task the watchdog turns
-    into ``failed`` is not ``cancelled``, so it is always billed.
+    row that does not qualify (a user-cancelled check, a paid wizard task, a
+    task the watchdog turned into ``failed``), and with the default every
+    settlement entry point (``settle_task_billing``, ``reconcile_task_billing``)
+    behaves identically without each having to repeat the rule.
     """
 
     if task_kind not in {
@@ -575,10 +605,10 @@ async def settle_task_consumption(
         "bid_wizard_write",
     }:
         raise ValueError(f"unsupported task kind: {task_kind}")
-    # 减免目前只对暗标检查成立（其它 kind 没有结构化的取消原因）。对别的 kind 显式
+    # 减免只对 _WAIVER_CAPABLE_KINDS 成立（其它 kind 的行上没有可判定的标记）。对别的 kind 显式
     # 传 waived=True 属于调用错误：报错，不要静默忽略——那会让调用方以为减免生效了。
     # 默认值 None 与 False 都不会触发减免，不需要拦。
-    if waived is True and task_kind != "blind_check":
+    if waived is True and task_kind not in _WAIVER_CAPABLE_KINDS:
         raise ValueError(f"waived settlement is not supported for task kind: {task_kind}")
     model = TASK_MODEL_BY_KIND.get(task_kind, ReviewTask)
     try:
@@ -609,11 +639,13 @@ async def settle_task_consumption(
             if task.usage_finalized_at is None:
                 raise BillingNotReady("任务用量尚未完成持久化，暂不结算")
 
-            # 减免生效 = 调用方没有显式关闭（waived is not False）且 数据库里的行确实是
-            # 「非用户原因取消」。行判定是权威：调用方传 True 也不能让 failed/completed
-            # 的任务被减免；默认值 None 下两条结算入口自动一致，不需要各写一遍规则。
-            # 看门狗把悬挂任务扫成 failed 的行因为不是 cancelled，永远进不了减免。
-            waived = waived is not False and waived_cancel_reason(task) is not None
+            # 减免生效 = 调用方没有显式关闭（waived is not False）且 数据库里的行确实符合减免条件
+            # （_waiver_note：暗标=非用户原因取消；AI 编标问答=发起时落的 free_trial 标记）。
+            # 行判定是权威：调用方传 True 也不能让不符合的行被减免；默认值 None 下两条结算入口
+            # （settle_task_billing / reconcile_task_billing）自动一致，不需要各写一遍规则。
+            # 看门狗把悬挂的暗标任务扫成 failed 的行因为不是 cancelled，永远进不了减免。
+            waiver_note = _waiver_note(task_kind, task)
+            waived = waived is not False and waiver_note is not None
 
             task.billing_status = "processing"
             task.billing_attempts += 1
@@ -728,7 +760,9 @@ async def settle_task_consumption(
                 sales_multiplier=multiplier,
                 # 减免：用户侧零扣点；成本两列（cost_cny/cost_points）照常落真实值。
                 sales_points=Decimal("0") if waived else sales_points,
-                note=WAIVED_NOTE if waived else None,
+                # 减免原因落在 note 上，对账 / 巡检据此区分「系统原因中止」与「免费试用」；
+                # 只有减免真的生效才写（调用方显式 waived=False 时行符合条件也照常计费，不能留标记）
+                note=waiver_note if waived else None,
                 # 拆分审计（迁移 051）：仅实际拆分时落值；NULL=旧口径（全额×单倍率）
                 ocr_cost_cny=ocr_cost_yuan if ocr_multiplier is not None else None,
                 ocr_multiplier=ocr_multiplier,
@@ -796,7 +830,7 @@ async def settle_task_consumption(
             task.billing_settled_at = utc_now()
             await db.commit()
             logger.info(
-                "[billing] settled %s task %s: status=%s cost=%s multiplier=%s sales_points=%s%s%s%s",
+                "[billing] settled %s task %s: status=%s cost=%s multiplier=%s sales_points=%s%s%s%s%s",
                 task_kind,
                 task_id,
                 task.status,
@@ -804,6 +838,7 @@ async def settle_task_consumption(
                 multiplier,
                 record.sales_points,
                 " [waived] no charge" if waived else "",
+                " [free-trial]" if waived and waiver_note == FREE_TRIAL_NOTE else "",
                 " [free-task] zero-multiplier" if multiplier == 0 else "",
                 f" [ocr-split] ocr_cost={ocr_cost_yuan} ocr_multiplier={ocr_multiplier}"
                 if ocr_multiplier is not None

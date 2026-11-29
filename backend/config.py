@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     # 自动追问轮数上限：是否追问、问几轮由 AI 判断（返回空=结束），程序只封顶
     # （2026-09-11 反馈⑱）。manual「再次检查」不占此配额。env: BID_WIZARD_FOLLOWUP_MAX_ROUNDS
     bid_wizard_followup_max_rounds: int = 5
+    # 未充值用户免费试用（2026-11-29 用户决策，services/bid_wizard_free_trial.py）：可用余额 ≤ 0 的
+    # 用户每个自然日（北京时间）可免费跑的「解读 / 问卷 / 追问」同步微任务次数；有余额的用户不受
+    # 此限、照常计费。生成大纲及之后仍须点数。设为 0 = 关闭免费试用（零余额用户回到一律 402）。
+    # env: BID_WIZARD_FREE_TRIAL_DAILY_LIMIT
+    bid_wizard_free_trial_daily_limit: int = 5
 
     # outbox 自愈清扫器（本地联调拓扑专用，默认关闭）：共享预发布 PG 时，预发布旧版
     # beat 每 10s 扫共享 outbox 表，遇到它不认识的 kind（如 bid_wizard_*）会 KeyError

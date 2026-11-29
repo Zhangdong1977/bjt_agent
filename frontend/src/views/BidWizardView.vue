@@ -83,18 +83,20 @@ import {
 import { documentsApi, projectsApi } from "@/api/client";
 import type { Document } from "@/types";
 import { useVstoBridge } from "@/composables/useVstoBridge";
+import { useAuthStore } from "@/stores/auth";
 import { useBillingStore } from "@/stores/billing";
 import { prepareChartAssets, splitMermaidFences, svgToDataUrl } from "@/utils/chartAssets";
 import { renderMarkdown } from "@/utils/markdown";
 import { isLegacyOfficeFilename, partitionLegacyFiles } from "@/utils/uploadValidation";
 import StatusDot from "@/components/StatusDot.vue";
 import RechargeEntry from "@/components/billing/RechargeEntry.vue";
-import { notifyInsufficientBalance } from "@/components/billing/recharge";
+import { notifyInsufficientBalance, openRecharge } from "@/components/billing/recharge";
 import logoUrl from "@/assets/images/ui/common-logo-black.png";
 import iconWallet from "@/assets/images/ui/metric-icon-wallet.png";
 import iconPoints from "@/assets/images/ui/metric-icon-points.png";
 
 const bridge = useVstoBridge();
+const authStore = useAuthStore();
 const billingStore = useBillingStore();
 
 function formatMetric(value: number) {
@@ -105,6 +107,45 @@ function formatMetric(value: number) {
 function refreshWallet() {
   void billingStore.fetchWallet().catch(() => undefined);
 }
+
+/** 未充值用户进入向导时的一次性说明（2026-11-29 用户决策：付费墙后移到「生成大纲」）。
+ *  同一账号只提示一次，记在 localStorage；余额 > 0 的用户不提示。 */
+const FREE_TRIAL_NOTICE_KEY = "bjt.bidWizard.freeTrialNotice.v1";
+
+async function notifyFreeTrialOnce() {
+  try {
+    await billingStore.fetchWallet();
+  } catch {
+    return; // 钱包读不到就不提示，不影响向导
+  }
+  if (view.value !== "wizard" || (billingStore.wallet?.total_balance_points ?? 0) > 0) return;
+  const userId = authStore.user?.id || "";
+  const key = userId ? `${FREE_TRIAL_NOTICE_KEY}:${userId}` : FREE_TRIAL_NOTICE_KEY;
+  let seen = false;
+  try {
+    seen = localStorage.getItem(key) === "1";
+  } catch {
+    /* 隐私模式等场景忽略 */
+  }
+  if (seen) return;
+  try {
+    localStorage.setItem(key, "1");
+  } catch {
+    /* ignore */
+  }
+  Modal.info({
+    title: "免费试用说明",
+    content:
+      "解读招标文件与需求问卷可免费试用；生成编写大纲起需要消耗点数。" +
+      "免费试用每个自然日有次数上限，用完后充值即可继续。",
+    okText: "我知道了",
+  });
+}
+
+/** 钱包已读且可用点数 ≤ 0：大纲阶段在按钮旁常驻一行「需要点数 + 去充值」。 */
+const zeroBalance = computed(
+  () => billingStore.wallet !== null && billingStore.wallet.total_balance_points <= 0,
+);
 
 // ---- 文档连接三态（与暗标检查页 hero 卡同语义）：ready / busy（连接中）/ disconnected ----
 // useVstoBridge 只在收到 bjt.vsto.context 时置 contextReady，没有"连接中"与"超时"概念；
@@ -243,6 +284,8 @@ async function enterWizard(wizardId: string) {
   startMaterialPoll();
   if (wizard.value.stage === "writing") await resumeWriting();
   void scrollQaThreadToBottom();
+  // 零余额用户：进来说明一次「解读与问卷免费、生成大纲要点数」（同账号只提示一次）
+  void notifyFreeTrialOnce();
 }
 
 function onCreateProject() {
@@ -4083,6 +4126,12 @@ onUnmounted(() => {
               </div>
             </div>
             <button type="button" class="primary" :disabled="Boolean(busy)" @click="onGenerateSpec">生成编写大纲</button>
+            <!-- 2026-11-29 付费墙后移：零余额用户的付费墙就在这个按钮上（解读与问卷已免费试用），
+                 点下去后端回 402 并弹「去充值」；这里先常驻一行说明，不让用户点了才知道 -->
+            <p v-if="zeroBalance" class="hint" style="margin:8px 0 0">
+              当前可用点数为 0：生成编写大纲需要消耗点数（解读与问卷为免费试用）。
+              <button type="button" class="link-btn" @click="openRecharge">去充值</button>
+            </p>
             <div v-if="busy === 'spec'" class="status-row">
               <StatusDot tone="running">正在检索素材并编排章节结构…</StatusDot>
               <span class="hint" style="margin:0">处理期间请保持页面打开</span>

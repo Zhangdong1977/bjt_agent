@@ -293,12 +293,15 @@ async def _run_qa_task(
     """Synchronous micro task: authorize → row → UsageContext → LLM → finalize（结束即结算）."""
     from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.task_lifecycle import (
-        authorize_billable_task_start,
+        authorize_wizard_qa_start,
         finalize_task_usage,
     )
 
-    sales_config = await authorize_billable_task_start(
-        db, user_id=current_user.id, operation_name="标书生成问答"
+    # 2026-11-29 用户决策：可用余额 ≤ 0 的用户，「解读 / 问卷 / 追问」免费试用，生成大纲起才需要点数。
+    # 是否免费在这里（发起时）一次落定并写进任务行的 free_trial 列；结算只认这一列，不读钱包现值。
+    # 归类与文案见 services/bid_wizard_free_trial.py；没归过类的 action 一律付费。
+    sales_config, free_trial = await authorize_wizard_qa_start(
+        db, user_id=current_user.id, action=action
     )
     # 任务行去重（§5.4 失败重试幂等）：同向导同类 QA 任务进行中时拒绝重复发起，
     # 防双击/网络重试造成并行双计费。
@@ -322,6 +325,7 @@ async def _run_qa_task(
         status="running",
         billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_qa"),
         ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
+        free_trial=free_trial,
         billing_status="pending",
         started_at=utc_now(),
     )
