@@ -31,8 +31,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-# 开关在 config：review_severity_table_enabled（REVIEW_SEVERITY_TABLE_ENABLED），默认 False——
-# 本表的 critical/major 划分尚无业务方确认。读取点：pipeline._severity_table_step。
+# 开关在 config：review_severity_table_enabled（REVIEW_SEVERITY_TABLE_ENABLED），默认 True——
+# 2026-11-29 用户看过口径说明后决定开启（此前默认 False，等业务口径确认）。读取点：pipeline._severity_table_step。
 
 CRITICAL, MAJOR, MINOR = "critical", "major", "minor"
 KEEP = "keep"                 # 严重度不动（保持模型 / 检查项给的等级）

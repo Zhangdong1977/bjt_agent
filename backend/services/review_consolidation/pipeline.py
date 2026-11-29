@@ -385,7 +385,7 @@ def _severity_table_step(rows: list, *, only_new: bool = False) -> dict:
     try:
         from backend.config import get_settings
 
-        enabled = bool(getattr(get_settings(), "review_severity_table_enabled", False))
+        enabled = bool(getattr(get_settings(), "review_severity_table_enabled", True))
         return apply_severity_table(rows, enabled=enabled, only_new=only_new)
     except Exception:  # noqa: BLE001 — 判定表失败只是不重写等级
         logger.exception("[Consolidation] severity table failed")

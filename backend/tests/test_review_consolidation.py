@@ -1489,7 +1489,7 @@ def _set_options(monkeypatch, **overrides):
 
 # 端到端用例默认验证「汇总层全开」的形态：_run 未被 _set_options 覆盖时把开关钉成全开，
 # 不依赖 config 的默认值（生产默认值由 test_production_switch_defaults 单独守住：
-# P0 默认生效，P1 原子化/归组与 P2 评分表默认关闭）。
+# 2026-11-29 起 P0 + P1 原子化/归组 + P2 评分表 + 判定表全部默认开启）。
 _ALL_ON = ConsolidationOptions()
 _real_options_from_settings = pipeline_mod.options_from_settings
 
@@ -1516,7 +1516,7 @@ def _run(session_factory, client, events=None):
 
 
 def _enable_severity_table(monkeypatch):
-    """判定表的开关不在 ConsolidationOptions 里（独立配置项，生产默认关闭），需要时显式打开."""
+    """判定表的开关不在 ConsolidationOptions 里（独立配置项），这里显式钉成开启，不依赖 config 默认值."""
     from functools import cache
 
     import backend.config as config_mod
@@ -1637,10 +1637,11 @@ def test_all_switches_off(monkeypatch):
 
 
 def test_production_switch_defaults(monkeypatch):
-    """生产默认值是产品决定（doc 33 §3.1：P0 + 页码解析 + 代码定级先发），不是实现细节。
+    """生产默认值是产品决定，不是实现细节（2026-11-29 用户决策：P1/P2 与判定表全部开启）。
 
-    走真实的 get_settings()，不经过 _set_options。谁要改默认值，必须同时改这里——
-    P1/P2 开启前需在预发布用真实模型验收；严重度判定表开启前需业务方确认口径。
+    走真实的 get_settings()，不经过 _set_options。谁要改默认值，必须同时改这里。
+    此前（doc 33 §3.1）P1/P2 与判定表默认关闭、等预发布真实模型数据与业务口径确认；
+    用户看过决策说明后决定上线即开。
     """
     monkeypatch.delenv("REVIEW_CONSOLIDATION_ENABLED", raising=False)
     monkeypatch.delenv("REVIEW_GROUPING_ENABLED", raising=False)
@@ -1655,11 +1656,11 @@ def test_production_switch_defaults(monkeypatch):
     monkeypatch.setattr(config_mod, "get_settings", cache(config_mod.Settings))
 
     options = _real_options_from_settings()
-    assert options.consolidation_enabled is False, "P1 原子化：预发布验收前默认关闭"
-    assert options.grouping_enabled is False, "P1 归组：预发布验收前默认关闭"
-    assert options.score_table_enabled is False, "P2 评分表：预发布验收前默认关闭"
+    assert options.consolidation_enabled is True, "P1 原子化：用户决策默认开启"
+    assert options.grouping_enabled is True, "P1 归组：用户决策默认开启"
+    assert options.score_table_enabled is True, "P2 评分表：用户决策默认开启"
     settings = config_mod.get_settings()
-    assert settings.review_severity_table_enabled is False, "3.3 判定表：业务口径未确认，默认关闭"
+    assert settings.review_severity_table_enabled is True, "3.3 判定表：用户确认口径后默认开启"
     assert settings.review_image_evidence_gate_enabled is True, "3.2 图片取证门禁：零 LLM、确定性，默认开启"
 
 
