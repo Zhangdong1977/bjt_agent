@@ -202,6 +202,41 @@ def test_scanned_pdf_keys_empty_when_no_detection():
     assert scanned_pdf_keys(None) == {}
 
 
+def test_scanned_pdf_keys_accepts_dataclass():
+    assert scanned_pdf_keys(detect_scanned_pdf([(F, T)] * 3)) == {
+        "no_text_layer_pages": 3,
+        "is_scanned": True,
+    }
+    assert scanned_pdf_keys(detect_scanned_pdf([(T, F)] * 3)) == {
+        "no_text_layer_pages": 0,
+        "is_scanned": False,
+    }
+
+
+def test_scanned_pdf_keys_dict_form_matches_dataclass():
+    """to_dict() 形态与 dataclass 形态给出同样的两个键（随机形状：逐页标志随机生成）。"""
+    import random
+
+    rng = random.Random(20261129)
+    for _ in range(200):
+        n = rng.randint(0, 40)
+        flags = [(rng.random() < 0.4, rng.random() < 0.8) for _ in range(n)]
+        detection = detect_scanned_pdf(flags)
+        assert scanned_pdf_keys(detection.to_dict()) == scanned_pdf_keys(detection)
+        assert scanned_pdf_keys(detection)["no_text_layer_pages"] == sum(1 for t, _i in flags if not t)
+
+
+def test_scanned_pdf_keys_consumes_converter_output(monkeypatch, tmp_path):
+    """衔接用例（2026-11-29 预发布事故）：解析任务把 ConversionResult.scan_detection 原样交给
+    scanned_pdf_keys。转换器交出的是 dict——这段契约此前没有任何用例覆盖，所有 PDF 解析在保存阶段失败。"""
+    scanned, _doc = _convert_with_fake_fitz(monkeypatch, tmp_path, [_FakePage("   \n", 1) for _ in range(8)])
+    assert isinstance(scanned.scan_detection, dict)
+    assert scanned_pdf_keys(scanned.scan_detection) == {"no_text_layer_pages": 8, "is_scanned": True}
+
+    text, _doc = _convert_with_fake_fitz(monkeypatch, tmp_path, [_FakePage("第一章 总则\n第一条 …", 0) for _ in range(8)])
+    assert scanned_pdf_keys(text.scan_detection) == {"no_text_layer_pages": 0, "is_scanned": False}
+
+
 def test_detection_to_dict_is_json_scalars_only():
     data = detect_scanned_pdf([(F, T)] * 3).to_dict()
     assert data == {

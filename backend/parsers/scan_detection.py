@@ -105,14 +105,24 @@ def detect_scanned_pdf(
     )
 
 
-def scanned_pdf_keys(detection: ScanDetection | None) -> dict:
+def scanned_pdf_keys(detection: ScanDetection | dict | None) -> dict:
     """写进 ``coverage_summary`` 的两个键；非扫描件时 ``is_scanned`` 为 False、键仍在。
 
     键恒在（而不是只在扫描件时才写）是为了让"老文档没有这个键"与"新文档判定为非扫描件"
     在 SQL 里可区分。
+
+    ``detection`` 既接受 :class:`ScanDetection`，也接受它的 ``to_dict()`` 形态：解析任务拿到的是
+    ``ConversionResult.scan_detection``，转换器返回前已经 ``to_dict()`` 过。2026-11-29 预发布首跑时
+    这里只认 dataclass，所有 PDF 都在保存阶段 ``AttributeError`` 解析失败——两边的单测各自都过，
+    漏的是「转换器输出 → 本函数」这一段契约（见 test_scanned_pdf_detection.py 的衔接用例）。
     """
     if detection is None:
         return {}
+    if isinstance(detection, dict):
+        return {
+            "no_text_layer_pages": detection.get("no_text_pages"),
+            "is_scanned": bool(detection.get("is_scanned")),
+        }
     return {
         "no_text_layer_pages": detection.no_text_pages,
         "is_scanned": detection.is_scanned,
