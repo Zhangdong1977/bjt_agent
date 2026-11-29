@@ -110,6 +110,9 @@ class PackSource:
     suggestion: str = ""
     # 说明超长被截断（模型只看到截断后的文本）
     truncated: bool = False
+    # 【页码】不是分报告里的逐条页码，而是子代理给整个检查项的 location_page 拼出来的一行：
+    # 它只说明「这个检查项在第 N 页」，说明不了拆出来的某一件事在哪一页（见 drop_parent_page）
+    page_from_parent: bool = False
 
     @property
     def check_no(self) -> int:
@@ -121,6 +124,7 @@ class AtomizeResult:
     rows: list[dict] = field(default_factory=list)     # 清单行（未分配行键、未排序）
     degraded: list[str] = field(default_factory=list)
     dropped: int = 0                                    # 因引用对不上被丢弃的模型行
+    parent_page_dropped: int = 0                         # 因只有整个检查项的页码而页码未知的行（drop_parent_page）
 
 
 def load_report_sections(report_path: Any) -> list[CheckItemSection]:
@@ -203,6 +207,7 @@ def build_pack_source(pack: CheckItemPack, max_chars: int = MAX_INPUT_CHARS) -> 
         bid_content=truncate(bid_content, BID_CONTENT_MAX),
         page_text=page_text,
         suggestion=suggestion,
+        page_from_parent=not pack.sections and bool(page_text.strip()),
     )
     # 单个包就超过输入上限：截说明，保证一次调用放得下
     budget = max_chars - len(source.requirement) - len(source.bid_content) - 600
@@ -564,7 +569,31 @@ def resolve_pack_rows(
             f"其余 {len(rows) - MAX_ROWS_PER_CHECK_ITEM} 条见分大类明细"
         )
         rows = rows[:MAX_ROWS_PER_CHECK_ITEM]
+    drop_parent_page(source, rows)
     return rows, notes
+
+
+_PAGE_ONLY_RE = re.compile(r"(?:第\s*)?\d+(?:\s*页)?")      # 只有页码的位置文本：「1」「第 1 页」
+
+
+def drop_parent_page(source: PackSource, rows: list[dict]) -> int:
+    """子代理只给了整个检查项一个页码、而这个检查项拆成了多行：各行的页码按未知处理.
+
+    【页码】里只有「第 N 页」一行时，模型会给拆出来的每一行都填 N——2026-11-29 预发布任务 A：
+    A001 检查项 1 的 location_page=1，拆出的 13 行从「s1 评分索引表」到「s343 其他文件和资料」
+    全部显示在第 1 页。页码说明不了某一行时宁可留空；章节名（location.doc）照旧保留。
+    返回因此页码未知的行数（不适用时为 0）。
+    """
+    if not source.page_from_parent or len(rows) < 2:
+        return 0
+    for row in rows:
+        loc = row.get("location")
+        if not isinstance(loc, dict):
+            continue
+        loc["pages"] = []
+        if _PAGE_ONLY_RE.fullmatch(str(loc.get("location_text") or "").strip()):
+            loc["location_text"] = ""
+    return len(rows)
 
 
 def apply_rule_cap(resolved: list[tuple[PackSource, list[dict]]]) -> tuple[list[tuple[PackSource, list[dict]]], list[str]]:
@@ -722,6 +751,8 @@ async def atomize_all(
         notes.update(cap_notes)
         result.degraded.extend(f"{rule_label}：{note}" for note in sorted(notes))
         for s, rows in resolved:
+            # resolve_pack_rows 里已经清过；这里再过一遍是为了把 apply_rule_cap 降级后的行也算上，并计数
+            result.parent_page_dropped += drop_parent_page(s, rows)
             result.rows.extend(_materialize(s, rows))
     for s in blank:
         result.rows.extend(_materialize(s, check_item_rows_for(s)))

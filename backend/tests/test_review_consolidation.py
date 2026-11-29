@@ -615,6 +615,65 @@ def test_resolve_pack_enforces_forty_row_cap():
     assert "超过上限" in notes[0] and "其余 5 条" in notes[1]
 
 
+PARENT_PAGE_EXPL = (
+    "1. 评分索引表落款签署栏空白。\n"
+    "2. 技术偏离表落款签署栏空白。\n"
+    "3. 售后服务承诺函落款签署栏空白。"
+)
+
+
+def _parent_page_items():
+    """模型按【页码】「第 1 页」给三行都填了 1（位置文本有三种写法）。"""
+    specs = [
+        ("评分索引表落款签署栏空白", "s1 评分索引表", "1"),
+        ("技术偏离表落款签署栏空白", "s118 技术偏离表", "第 1 页"),
+        ("售后服务承诺函落款签署栏空白", "s332 售后服务承诺函", "1（落款处）"),
+    ]
+    return [
+        _model_item(1, covers=[f"L{i}"], source_quote=q, title=q, problem=q,
+                    location={"doc": doc, "pages": [1], "location_text": text})
+        for i, (q, doc, text) in enumerate(specs, 1)
+    ]
+
+
+def test_parent_location_page_is_not_copied_onto_split_rows():
+    """子代理给的是整个检查项的一个页码：检查项拆成多行后各行的页码按未知处理（2026-11-29 预发布任务 A：
+    A001 检查项 1 的 location_page=1，拆出的 13 行从 s1 到 s343 全部显示在第 1 页）."""
+    pack = _pack("A001 检查投标文件填写完整性", "投标文件填写完整性", PARENT_PAGE_EXPL, page=1)
+    (src,) = _sources(pack)
+    assert src.page_from_parent is True and src.page_text == "第 1 页"
+    rows, notes = resolve_pack_rows(src, validate_atomize_output({"items": _parent_page_items()}, [src]))
+    assert _origins(rows) == ["atomic"] * 3 and not notes
+    assert [r["location"]["pages"] for r in rows] == [[], [], []]
+    # 位置文本只写了页码的清掉；带了别的信息（「1（落款处）」）的留着；章节名照旧
+    assert [r["location"]["location_text"] for r in rows] == ["", "", "1（落款处）"]
+    assert [r["location"]["doc"] for r in rows] == ["s1 评分索引表", "s118 技术偏离表", "s332 售后服务承诺函"]
+    # 调用失败走规则切分：页码只有一行、问题有三行，数量对不上本来就不对齐——同样没有页码
+    rows, notes = resolve_pack_rows(src, None)
+    assert _origins(rows) == ["rule_split"] * 3 and not any(r["location"]["pages"] for r in rows)
+    (single,) = _sources(_pack(A004, "投标函盖章", "投标函未加盖法人章。", page=1))
+    (row,) = resolve_pack_rows(single, None)[0]
+    assert row["location"]["pages"] == [1]
+
+
+def test_parent_page_rule_only_applies_when_page_comes_from_the_finding():
+    """分报告里有逐条页码的检查项不受影响（哪怕明细同时带了 location_page）：页码行与问题行按标号对齐."""
+    (src,) = _sources(_pack(A009, "集中列出否决条款的响应检查", LABELED_EXPL, page=1), md=LABELED_MD)
+    assert src.page_from_parent is False and "不符合项1：57" in src.page_text
+    items = [
+        _model_item(1, location={"doc": "第5部分 承诺书", "pages": [57], "location_text": "- 不符合项1：57"}),
+        _model_item(1, covers=["L3"], source_quote="承诺函III未响应第5条否决条款", title="承诺函III未响应第5条",
+                    problem="承诺函III未响应第5条否决条款",
+                    location={"doc": "第5部分 承诺函", "pages": [61], "location_text": "- 不符合项2：61"}),
+        _model_item(1, covers=["L4"], source_quote="授权委托书无法确认是否为原件", title="授权委托书原件待核对",
+                    problem="授权委托书无法确认是否为原件",
+                    location={"doc": "授权委托书", "pages": [], "location_text": "- 不符合项3：未知"}),
+    ]
+    rows, notes = resolve_pack_rows(src, validate_atomize_output({"items": items}, [src]))
+    assert _origins(rows) == ["atomic"] * 3 and not notes
+    assert [r["location"]["pages"] for r in rows] == [[57], [61], []]
+
+
 def test_apply_rule_cap_demotes_from_last_check_item():
     def _synthetic(n, origin):
         return [dict(_model_item(1, title=f"t{i}", problem=f"p{i}"), origin=origin, covers=[])
