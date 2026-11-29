@@ -9,18 +9,23 @@ decremented a *different* key — it effectively never limited anything and
 leaked counters.
 
 What this module does instead: every LLM call *reserves* an estimate of its
-tokens in a per-minute Redis bucket before it is sent. When the bucket is short
-the caller waits until capacity frees up, instead of the request failing with
-429 deep inside the provider.
+tokens in a 60-second sliding window kept in Redis before it is sent. When the
+window is full the caller waits until capacity frees up, instead of the request
+failing with 429 deep inside the provider.
 
 Design:
 
-- **Sliding window, 60 s** — usage is the sum of the *current* minute key and
-  the *previous* minute key (``llm_tpm:{yyyymmddHHMM}``, TTL 120 s). A plain
-  fixed window would let 2x the budget through across a minute boundary (full
-  bucket at 00:59 plus a fresh one at 01:00); summing two keys bounds *any* 60 s
-  span. Right after a boundary this is conservative (it still counts up to 59 s
-  of history), which is the safe direction to be wrong in.
+- **Sliding window, 60 s** — one Redis ZSET (``llm_tpm:window``) holds one entry
+  per reservation, scored by the time it was made; the window usage is the sum
+  of the entries no older than 60 s. Entries age out exactly 60 s after they
+  were made, so capacity reappears continuously.
+  (2026-11-29 fix: the first version summed a *current-minute* key and a
+  *previous-minute* key against the same budget. That is a two-minute window
+  with a one-minute budget — half the intended throughput — and because the
+  previous-minute term is constant within a minute, every caller that hit the
+  limit stalled until the next minute boundary. On pre-release a *single*
+  review task was throttled in nearly every minute: both sub-agents ran for
+  10–30 s and then waited ~45 s for ``:00``.)
 - **No release.** Reservations are not returned when a call finishes — the
   provider bills the prompt tokens that were *sent*, so charging them to the
   minute is the correct accounting. ``release()`` is kept as a no-op in case any
@@ -44,6 +49,7 @@ import logging
 import os
 import random
 import time
+import uuid
 
 from backend.config import get_settings
 
@@ -54,9 +60,20 @@ logger = logging.getLogger(__name__)
 # (the same pattern the previous limiter used for ``_max_concurrent``).
 # ---------------------------------------------------------------------------
 # Tokens per minute this system may spend on LLM calls, shared by every worker.
-# TokenHub grants 1M TPM; 600k leaves ~40% headroom for other traffic (retries,
-# bursts, non-review tasks) so the bucket throttles *before* the provider 429s.
-_tpm_budget = max(1, int(os.getenv("LLM_TPM_BUDGET", "600000")))
+# TokenHub grants 1M TPM for the whole account (review plus the task types that
+# do not go through this limiter, retries, and — measured 2026-11-29 — any
+# pre-release traffic: the two keys share the account quota).
+#
+# 800k, not the 600k suggested in doc 33: the limiter charges an *estimate* that
+# runs ~0.87x of the billed tokens (pre-release, task f932acb2: estimate 94k vs
+# 100–105k billed), so 800k estimated ≈ 920k billed. Production (no limiter)
+# peaked at 955k billed tokens in a minute on 2026-11-29 with three concurrent
+# reviews and no 429; a single task peaks around 500k. With 800k a single task
+# is never throttled, normal peaks are untouched, and only demand that would
+# reach the provider ceiling waits. At 600k those same peaks lose ~30% of their
+# throughput, which fails doc 33's own acceptance criteria (throughput and
+# single-task latency unchanged). Override with LLM_TPM_BUDGET.
+_tpm_budget = max(1, int(os.getenv("LLM_TPM_BUDGET", "800000")))
 
 # Charged when the caller gives no estimate (~a 12k-char Chinese prompt plus
 # output). Deliberately on the high side: over-charging only makes the limiter
@@ -73,36 +90,43 @@ _chars_per_token = 1.6
 _poll_seconds = (0.25, 0.6)
 _min_wait_cap_seconds = 1.0
 
-# Both the current and the previous minute key are read, so TTL must exceed 60 s
-# with margin.
+# Sliding-window length, and the single Redis key that holds it (a ZSET).
+_window_seconds = max(1.0, float(os.getenv("LLM_TPM_WINDOW_SECONDS", "60")))
+_window_key = os.getenv("LLM_TPM_WINDOW_KEY", "llm_tpm:window")
+
+# The key must outlive the oldest entry that can still count (the window), with
+# margin; it is refreshed on every reservation and simply expires when idle.
 _key_ttl_seconds = 120
 
 _warned_redis_down = False
 
-# KEYS[1]=current minute key, KEYS[2]=previous minute key
-# ARGV[1]=tokens, ARGV[2]=budget, ARGV[3]=ttl
-# Returns 1 if reserved, 0 if the sliding window is full (nothing written).
+# KEYS[1]=the window ZSET
+# ARGV[1]=tokens, ARGV[2]=budget, ARGV[3]=now_ms, ARGV[4]=window_ms, ARGV[5]=ttl, ARGV[6]=member
+# Each entry is "<now_ms>:<unique>:<tokens>" scored at now_ms.
+# Returns 1 if reserved, 0 if the last ARGV[4] ms already hold too much (nothing written).
 # A single request larger than the whole budget is always let through (it could
-# never be sent otherwise) and is still charged, so the rest of that minute
+# never be sent otherwise) and is still charged, so the rest of its window
 # waits — the provider would reject those anyway.
 _reserve_lua = """
-local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
-local prev = tonumber(redis.call('GET', KEYS[2]) or '0')
+local now_ms = math.floor(tonumber(ARGV[3]))
+local window_ms = tonumber(ARGV[4])
 local need = tonumber(ARGV[1])
 local budget = tonumber(ARGV[2])
-if need <= budget and cur + prev + need > budget then
+-- 丢掉已经滑出窗口的预留：窗口是 (now - window, now]，严格早于 now - window 的才释放。
+-- 不含端点是保守方向——按毫秒取整后，"差 1ms 才满 60s" 的预留不会被提前释放（任意 60s 内的放行量才守得住上限）。
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', '(' .. tostring(math.floor(now_ms - window_ms)))
+local total = 0
+local members = redis.call('ZRANGE', KEYS[1], '0', '-1')
+for _, m in ipairs(members) do
+  total = total + tonumber(string.match(m, '^[^:]+:[^:]+:(%d+)$'))
+end
+if need <= budget and total + need > budget then
   return 0
 end
-redis.call('INCRBY', KEYS[1], need)
-redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('ZADD', KEYS[1], now_ms, ARGV[6])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
 return 1
 """
-
-
-def _minute_key(now: float, offset: int = 0) -> str:
-    """Redis key of the minute ``offset`` minutes away from ``now`` (``-1`` = previous)."""
-    minute_index = int(now // 60) + offset
-    return f"llm_tpm:{time.strftime('%Y%m%d%H%M', time.gmtime(minute_index * 60))}"
 
 
 def estimate_tokens_from_messages(messages, tools=None) -> int:
@@ -179,17 +203,18 @@ class _TokenBucket:
         return self._redis
 
     def try_reserve(self, tokens: int, now: float | None = None) -> bool:
-        """Atomically reserve ``tokens`` if the sliding window has room.
+        """Atomically reserve ``tokens`` if the last ``_window_seconds`` have room.
 
-        Runs as a Lua script so check-then-increment is atomic across workers.
+        Runs as a Lua script so prune-check-add is atomic across workers.
         Returns ``False`` (and writes nothing) when the window is full. Raises on
         Redis failure; the async wrapper decides how to degrade.
         """
         now = time.time() if now is None else now
+        now_ms = int(now * 1000)
+        member = f"{now_ms}:{uuid.uuid4().hex[:12]}:{int(tokens)}"
         return bool(self._get_redis().eval(
-            _reserve_lua, 2,
-            _minute_key(now, 0), _minute_key(now, -1),
-            int(tokens), _tpm_budget, _key_ttl_seconds,
+            _reserve_lua, 1, _window_key,
+            int(tokens), _tpm_budget, now_ms, int(_window_seconds * 1000), _key_ttl_seconds, member,
         ))
 
     def release(self) -> None:

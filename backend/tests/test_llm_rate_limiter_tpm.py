@@ -1,8 +1,13 @@
 """TPM 令牌桶单测（doc 33 号 4.2.1）。纯单测：假 Redis + 假时钟，不连真实 Redis/PG。
 
-假 Redis 用字典实现，``eval`` 按脚本原文分派到等价的 Python 实现，语义与生产
+假 Redis 用字典实现（含 ZSET），``eval`` 按脚本原文分派到等价的 Python 实现，语义与生产
 Lua 一致（脚本见 llm_rate_limiter._reserve_lua；假实现对脚本原文做相等比对，
-生产脚本一改、假实现立刻失败，防止两者悄悄分叉）。
+生产脚本一改、假实现立刻失败，防止两者悄悄分叉）。测试桩直接继承生产的 ``_TokenBucket``，
+只把 ``_get_redis`` 换成假 Redis——``try_reserve`` 走的是生产代码。
+
+2026-11-29 补：除了「安全」（任意 60s 窗口放行量 ≤ 预算），还必须有「活性」——低于预算的
+稳定消费者不能被限流。第一版实现把上一分钟与本分钟的用量之和跟预算比（两分钟共用一分钟
+预算），安全性质全过，却在预发布把单个审查任务每分钟卡住 45 秒。
 """
 
 from __future__ import annotations
@@ -16,7 +21,6 @@ import pytest
 import backend.services.llm_rate_limiter as limiter_mod
 from backend.services.llm_rate_limiter import (
     LLMRateLimitError,
-    _minute_key,
     acquire_llm_rate_limit,
     estimate_tokens_from_messages,
 )
@@ -57,6 +61,7 @@ class FakeRedis:
         self.expires: dict[str, float] = {}
         self.fail_next = False
         self.eval_calls = 0
+        self.zsets: dict[str, dict[str, float]] = {}     # key -> {member: score}
 
     def _alive(self, key: str) -> bool:
         return key in self.store and self.expires.get(key, float("inf")) > self.clock.time()
@@ -93,43 +98,85 @@ class FakeRedis:
     def expire(self, key: str, ttl: int) -> None:
         self.expires[key] = self.clock.time() + ttl
 
+    # ---- ZSET（滑动窗口用的那一个 key）----
+    def _z(self, key: str) -> dict[str, float]:
+        """活着的 ZSET（过期即视为空，不新建）；key 不存在时返回空 dict（调用方不要写入）。"""
+        if not self._alive(key):
+            self.zsets.pop(key, None)
+        return self.zsets.get(key, {})
+
+    @staticmethod
+    def _in_score(score: float, lo: str, hi: str) -> bool:
+        def bound(s: str) -> tuple[float, bool]:
+            if s == "-inf":
+                return float("-inf"), False
+            if s == "+inf":
+                return float("inf"), False
+            if s.startswith("("):                      # Redis 的「开区间」前缀
+                return float(s[1:]), True
+            return float(s), False
+
+        (lo_v, lo_x), (hi_v, hi_x) = bound(lo), bound(hi)
+        return (score > lo_v if lo_x else score >= lo_v) and (score < hi_v if hi_x else score <= hi_v)
+
+    def zadd(self, key: str, score: float, *members: str) -> int:
+        if not self._alive(key):
+            self.store[key] = "ZSET"
+            self.expires[key] = float("inf")
+            self.zsets[key] = {}
+        for m in members:
+            self.zsets[key][m] = float(score)
+        return len(members)
+
+    def zremrangebyscore(self, key: str, lo: str, hi: str) -> int:
+        z = self._z(key)
+        drop = [m for m, s in z.items() if self._in_score(s, lo, hi)]
+        for m in drop:
+            z.pop(m, None)
+        return len(drop)
+
+    def zrange(self, key: str, start: int, stop: int) -> list[str]:
+        items = sorted(self._z(key).items(), key=lambda kv: (kv[1], kv[0]))
+        sliced = items[start:] if stop == -1 else items[start:stop + 1]
+        return [member for member, _score in sliced]
+
     def eval(self, script: str, numkeys: int, *args):
         self.eval_calls += 1
         if "redis.call('GET', KEYS[1]) == ARGV[1]" in script:
             (key, token) = args[:2]
             return self.delete(key) if self.get(key) == token else 0
         if script.strip() == limiter_mod._reserve_lua.strip():
-            cur_key, prev_key, need, budget, ttl = args
-            need, budget, ttl = int(need), int(budget), int(ttl)
-            cur = int(self.get(cur_key) or 0)
-            prev = int(self.get(prev_key) or 0)
-            if need <= budget and cur + prev + need > budget:
+            key, need, budget, now_ms, window_ms, ttl, member = args
+            need, budget, now_ms, window_ms, ttl = (int(x) for x in (need, budget, now_ms, window_ms, ttl))
+            self.zremrangebyscore(key, "-inf", f"({now_ms - window_ms}")     # 开区间：严格早于 now-60s 的才释放
+            total = sum(int(m.rsplit(":", 1)[1]) for m in self.zrange(key, 0, -1))
+            if need <= budget and total + need > budget:
                 return 0
-            self.incrby(cur_key, need)
-            self.expire(cur_key, ttl)
+            self.zadd(key, now_ms, member)
+            self.expire(key, ttl)
             return 1
         raise AssertionError(f"unexpected lua script: {script[:60]}")
 
 
-class _BucketStub:
-    """绕过 ``_get_redis``：直接持有假 Redis 的桶（``raise_exc`` 模拟 Redis 故障）。"""
+def _window_tokens(redis: FakeRedis) -> int:
+    """窗口 ZSET 里全部条目的 token 之和（测试断言用）。"""
+    return sum(int(m.rsplit(":", 1)[1]) for m in redis.zrange(limiter_mod._window_key, 0, -1))
+
+
+class _BucketStub(limiter_mod._TokenBucket):
+    """生产的 ``_TokenBucket``，只把 ``_get_redis`` 换成假 Redis（``raise_exc`` 模拟 Redis 故障）。
+
+    ``try_reserve`` 不在这里重写——它就是生产代码。
+    """
 
     def __init__(self, redis: FakeRedis | None, *, raise_exc: Exception | None = None):
         self._redis = redis
         self._raise = raise_exc
 
-    def try_reserve(self, tokens: int, now: float | None = None) -> bool:
+    def _get_redis(self):
         if self._raise is not None:
             raise self._raise
-        now = time.time() if now is None else now
-        return bool(self._redis.eval(
-            limiter_mod._reserve_lua, 2,
-            _minute_key(now, 0), _minute_key(now, -1),
-            int(tokens), limiter_mod._tpm_budget, limiter_mod._key_ttl_seconds,
-        ))
-
-    def release(self) -> None:
-        return None
+        return self._redis
 
 
 @pytest.fixture
@@ -234,8 +281,8 @@ class TestReserve:
         waiter = asyncio.ensure_future(_acquire(1_000, timeout=200.0))
         await _settle()
         assert not waiter.done()
-        # 满额的那一分钟滑出窗口（当前+上一分钟求和不再包含它）→ 放行
-        clock.now += 121
+        # 满额的那笔预留满 60s 滑出窗口 → 放行（不用等到分钟交界：窗口按时间戳算，不按自然分钟）
+        clock.now += 61
         await asyncio.wait_for(waiter, timeout=5)
         assert waiter.result() == 1_000
 
@@ -249,13 +296,13 @@ class TestReserve:
         assert "timed out" in str(excinfo.value)
         assert len(clock.sleeps) >= 2, "应轮询等待而非一次睡满"
         # 没有写入任何 token（窗口满时不扣减）
-        assert int(redis.get(_minute_key(clock.time(), 0))) == 10_000
+        assert _window_tokens(redis) == 10_000
 
     async def test_default_estimate_charged_when_omitted(self, env):
         clock, redis = env
         async with acquire_llm_rate_limit():
             pass
-        assert int(redis.get(_minute_key(clock.time(), 0))) == limiter_mod._tpm_default_estimate
+        assert _window_tokens(redis) == limiter_mod._tpm_default_estimate
 
     def test_default_timeout_is_half_llm_call_timeout(self, monkeypatch):
         settings = limiter_mod.get_settings()
@@ -290,16 +337,16 @@ class TestReserve:
         async with acquire_llm_rate_limit(estimated_tokens=50_000):  # > 预算 10k
             pass
         assert clock.sleeps == []
-        assert int(redis.get(_minute_key(clock.time(), 0))) == 50_000
+        assert _window_tokens(redis) == 50_000
         assert any("exceeds the whole TPM budget" in r.getMessage() for r in caplog.records)
 
     async def test_release_is_a_noop(self, env):
         clock, redis = env
         async with acquire_llm_rate_limit(estimated_tokens=1_000):
             pass
-        before = int(redis.get(_minute_key(clock.time(), 0)))
+        before = _window_tokens(redis)
         limiter_mod.get_llm_rate_limiter().release()
-        assert int(redis.get(_minute_key(clock.time(), 0))) == before
+        assert _window_tokens(redis) == before
 
     async def test_concurrent_50_acquire_admitted_total_within_budget(self, env):
         """50 个并发 acquire，估算合计 25k > 预算 10k：同一分钟放行的 token 总和 ≤ 预算。"""
@@ -317,6 +364,59 @@ class TestReserve:
         assert sum(admitted) <= limiter_mod._tpm_budget
         assert sum(admitted) == 10_000  # 恰好 20 个放行（整数倍），其余超时
         assert admitted.count(0) == 30
+
+
+# ---------------------------------------------------------------------------
+# 活性：低于预算的稳定消费者不能被限流（2026-11-29 预发布回归的回归用例）
+# ---------------------------------------------------------------------------
+class TestLiveness:
+    async def test_steady_consumer_below_budget_is_never_throttled(self, env):
+        """每 3s 预留 400（= 8k/分钟，预算 10k）：连跑 10 分钟，每次都立即放行。
+
+        第一版实现（上一分钟 + 本分钟之和 ≤ 预算）在第 2 分钟就撞线，且只能等到分钟交界。"""
+        clock, redis = env
+        for _ in range(200):                      # 200 × 3s = 600s
+            clock.now += 3.0
+            async with acquire_llm_rate_limit(estimated_tokens=400):
+                pass
+        assert clock.sleeps == [], "低于预算的稳定消费者不应有任何等待"
+        # 窗口是 (now-60s, now]：恰好满 60s 的那笔还在，所以是 T-60…T 共 21 笔（8,400 + 400 仍 ≤ 预算 10k）
+        assert _window_tokens(redis) == 21 * 400
+
+    def test_capacity_is_freed_right_after_a_reservation_ages_out(self, env):
+        """上一分钟用满预算，不会让下一分钟整分钟干等：每笔预留一超过 60s 就释放。
+
+        恰好满 60s 的那一毫秒仍占着窗口（开区间，保守方向；见性质测试），之后立即释放。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        t0 = clock.now
+        for i in range(10):                       # 第 0,6,…,54 秒各预留 1k，共 10k = 预算
+            assert limiter.try_reserve(1_000, now=t0 + 6 * i)
+        assert limiter.try_reserve(1_000, now=t0 + 59.9) is False     # 10 笔都还在窗口里
+        assert limiter.try_reserve(1_000, now=t0 + 60.0) is False     # 第 0 秒那笔恰好满 60s，仍占着
+        assert limiter.try_reserve(1_000, now=t0 + 60.1) is True      # 一超过 60s 就释放 → 放行（不用等整分）
+        assert limiter.try_reserve(1_000, now=t0 + 65.9) is False     # 又满了（6…54 秒的 9 笔 + 刚才那笔）
+        assert limiter.try_reserve(1_000, now=t0 + 66.0) is False     # 第 6 秒那笔恰好满 60s
+        assert limiter.try_reserve(1_000, now=t0 + 66.1) is True      # 第 6 秒那笔滑出 → 放行
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_random_load_below_budget_is_never_blocked(self, seed):
+        """随机间隔、随机大小、总量约 6k/分钟 < 预算 10k：400 次预留无一被挡。"""
+        budget = 10_000
+        rng = random.Random(seed)
+        clock = FakeClock()
+        redis = FakeRedis(clock)
+        bucket = _BucketStub(redis)
+        original_budget = limiter_mod._tpm_budget
+        limiter_mod._tpm_budget = budget
+        try:
+            for _ in range(400):
+                clock.now += rng.uniform(0.2, 0.6)       # 平均 ~0.4s 一次 → 每分钟约 150 次
+                assert bucket.try_reserve(rng.randint(20, 60), now=clock.now), (
+                    f"seed={seed} t={clock.now:.1f}: 低于预算的负载被挡"
+                )
+        finally:
+            limiter_mod._tpm_budget = original_budget
 
 
 # ---------------------------------------------------------------------------
