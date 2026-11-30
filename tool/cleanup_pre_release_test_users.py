@@ -84,7 +84,9 @@ async def main():
                 if table in ("projects", "experience_feedback"):
                     continue
                 STATEMENTS.append((table, "DELETE FROM %s x WHERE x.%s IN %s" % (table, column, USERS_SUB)))
-        STATEMENTS.append(("projects", "DELETE FROM projects p WHERE " + TEST_FILTER.replace("u.", "p.")))
+        # projects 没有 username 列：按 user_id 关联到测试用户（此前写成 p.username，必报 UndefinedColumn 并以 STUCK 收场——
+        # 无害但吓人：users 删除时外键会级联带走 projects）。放在 users 之前，同一趟里先删项目再删用户。
+        STATEMENTS.append(("projects", "DELETE FROM projects p WHERE p.user_id IN " + USERS_SUB))
         STATEMENTS.append(("users", "DELETE FROM users u WHERE " + TEST_FILTER))
 
         remaining = list(STATEMENTS)
