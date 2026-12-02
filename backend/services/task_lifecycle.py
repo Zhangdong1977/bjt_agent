@@ -263,6 +263,11 @@ async def authorize_wizard_qa_start(
       （settings.bid_wizard_free_trial_daily_limit），未超限放行并返回 True。调用方必须把 True
       落到任务行的 free_trial 列——结算只认那一列，不读钱包现值。上限配成 0 = 关闭免费试用。
 
+    私有云模式（billing_mode=private_cloud）不读本函数里的钱包与免费次数：私有云没有
+    本地钱包余额，余额预检在 authorize_billable_task_start 的私有云分支里（按配额池
+    拦截，或自有算力无限额模式直接放行），付费墙不适用——所有 action 都走那条路并
+    返回 False，结算照常走私有云口径。
+
     两条路都过并发闸门：免费任务同样计入「未结算任务数」，超限照常 409。
     免费判定在钱包行锁内完成：同账号的并发请求串行化，每日次数不会因竞速多放。
     """
@@ -274,6 +279,16 @@ async def authorize_wizard_qa_start(
         WIZARD_QA_OPERATION_NAME,
         paywall_message_for,
     )
+    from backend.services.quota_client import is_private_cloud
+
+    if is_private_cloud():
+        # 私有云没有本地钱包余额：零余额会被下面的分支误判成「免费试用」并套上每日上限，
+        # 而真正的额度预检在 authorize_billable_task_start 的私有云分支里（配额池拦截 /
+        # 自有算力无限额模式放行）。一律按非免费任务授权，结算不读 free_trial 列。
+        sales_config = await authorize_billable_task_start(
+            db, user_id=user_id, operation_name=WIZARD_QA_OPERATION_NAME
+        )
+        return sales_config, False
 
     if action not in FREE_TRIAL_ACTIONS:
         try:

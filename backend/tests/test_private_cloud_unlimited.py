@@ -185,6 +185,9 @@ async def test_settle_task_consumption_succeeds_even_if_usage_report_fails_when_
         r.one.return_value = val
         return r
 
+    # 依次对应 settle_task_consumption 的查询：任务行 → 已有消费记录 → 项目 → 用户 →
+    # cost_cny 合计 → 其中 OCR 流水成本小计（sales 迁移 051 拆分计价，私有云分支只算不扣）→
+    # token 三项合计（私有云分支上报用量用）。
     db = MagicMock()
     db.execute = AsyncMock(
         side_effect=[
@@ -193,6 +196,7 @@ async def test_settle_task_consumption_succeeds_even_if_usage_report_fails_when_
             _scalar(project),
             _scalar(user),
             _scalar(Decimal("0.12")),
+            _scalar(Decimal("0.03")),
             _one((100, 200, 300)),
         ]
     )
@@ -206,7 +210,7 @@ async def test_settle_task_consumption_succeeds_even_if_usage_report_fails_when_
     monkeypatch.setattr(
         billing_service,
         "get_sales_config",
-        AsyncMock(return_value=SimpleNamespace(sales_multiplier=Decimal("4"))),
+        AsyncMock(return_value=SimpleNamespace(sales_multiplier=Decimal("4"), ocr_multiplier=None)),
     )
 
     result = await billing_service.settle_task_consumption("review", task.id)
@@ -214,4 +218,58 @@ async def test_settle_task_consumption_succeeds_even_if_usage_report_fails_when_
     assert task.billing_status == "settled"
     assert task.billing_error is None
     db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wizard_qa_start_bypasses_free_trial_paywall_when_unlimited(monkeypatch):
+    """sales 的「零余额免费试用 + 每日上限」读的是本地钱包；私有云没有本地钱包余额，
+    不旁路的话无限额用户每天只能发起 5 次解读/问卷/追问。"""
+    from backend.services import bid_wizard_free_trial
+
+    s = _make_settings(billing_mode="private_cloud", private_cloud_quota_enabled=False)
+    monkeypatch.setattr(quota_client, "get_settings", lambda: s)
+    fake_config = SimpleNamespace(sales_multiplier=4)
+    ensure_wallet = AsyncMock()
+    count_free = AsyncMock(return_value=999)  # 今日免费次数早已用完
+    count_unsettled = AsyncMock(return_value=99)  # 并发闸门也早已超限
+    monkeypatch.setattr(task_lifecycle, "get_sales_config", AsyncMock(return_value=fake_config))
+    monkeypatch.setattr(task_lifecycle, "ensure_wallet", ensure_wallet)
+    monkeypatch.setattr(task_lifecycle, "count_today_free_trial_tasks", count_free)
+    monkeypatch.setattr(task_lifecycle, "count_unsettled_tasks", count_unsettled)
+
+    for action in sorted(bid_wizard_free_trial.FREE_TRIAL_ACTIONS | bid_wizard_free_trial.PAID_ACTIONS):
+        sales_config, free_trial = await task_lifecycle.authorize_wizard_qa_start(
+            None, user_id="u-1", action=action
+        )
+        assert sales_config is fake_config, action
+        assert free_trial is False, action
+
+    ensure_wallet.assert_not_awaited()
+    count_free.assert_not_awaited()
+    count_unsettled.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wizard_qa_start_still_checks_quota_when_private_cloud_quota_enabled(monkeypatch):
+    """按配额池计费的私有云（如西安经发）：同样不走免费试用，额度预检仍在。"""
+    from backend.services import bid_wizard_free_trial
+
+    s = _make_settings(billing_mode="private_cloud", private_cloud_quota_enabled=True)
+    monkeypatch.setattr(quota_client, "get_settings", lambda: s)
+    monkeypatch.setattr(task_lifecycle, "get_settings", lambda: s)
+    check_ai = AsyncMock()
+    monkeypatch.setattr(quota_client, "check_ai_quota", check_ai)
+    ensure_wallet = AsyncMock()
+    monkeypatch.setattr(task_lifecycle, "ensure_wallet", ensure_wallet)
+    monkeypatch.setattr(task_lifecycle, "count_unsettled_tasks", AsyncMock(return_value=0))
+    fake_config = SimpleNamespace(sales_multiplier=4)
+    monkeypatch.setattr(task_lifecycle, "get_sales_config", AsyncMock(return_value=fake_config))
+
+    sales_config, free_trial = await task_lifecycle.authorize_wizard_qa_start(
+        None, user_id="u-1", action="tender_analysis"
+    )
+
+    assert (sales_config, free_trial) == (fake_config, False)
+    check_ai.assert_awaited_once()
+    ensure_wallet.assert_not_awaited()
 
