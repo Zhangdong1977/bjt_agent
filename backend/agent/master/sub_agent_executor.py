@@ -52,6 +52,7 @@ class SubAgentExecutor:
         event_callback: Optional[Callable] = None,
         session_id: Optional[str] = None,
         cancel_event: Optional[asyncio.Event] = None,
+        task_has_e001: bool = True,
     ):
         self.todo_item = todo_item
         self.tender_docs = tender_docs
@@ -61,6 +62,7 @@ class SubAgentExecutor:
         self.event_callback = event_callback
         self.session_id = session_id
         self.cancel_event = cancel_event
+        self.task_has_e001 = task_has_e001
         self._agent: Optional[BidReviewAgent] = None
 
     def _send_event(self, event_type: str, data: dict):
@@ -135,6 +137,7 @@ class SubAgentExecutor:
             cancel_event=self.cancel_event,
             heartbeat_timeout=get_settings().sub_agent_heartbeat_timeout,
             heartbeat_session_factory=self.session_factory,
+            task_has_e001=self.task_has_e001,
         )
         # Set task_id for heartbeat tracking (ReviewTask.id, not TodoItem.id)
         agent._task_id = self.session_id

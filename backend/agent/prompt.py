@@ -16,10 +16,10 @@ def _is_baidu_image_provider() -> bool:
         return False
 
 
-if _is_baidu_image_provider():
-    _UNDERSTAND_IMAGE_TOOL_ITEMS = """5. **understand_image** — 图片文字识别 + 印章检测（优先使用）。返回图片中的全部文字，并附【印章检测】小节：列出每个印章的类型（圆形/椭圆形/方形/骑缝章）、颜色、章面文字、印章编号与位置；若显示"未检出印章"，即该图片未检测到印章。
+_UNDERSTAND_IMAGE_TOOL_ITEMS_BAIDU_SEAL = """5. **understand_image** — 图片文字识别 + 印章检测（优先使用）。返回图片中的全部文字，并附【印章检测】小节：列出每个印章的类型（圆形/椭圆形/方形/骑缝章）、颜色、章面文字、印章编号与位置；若显示"未检出印章"，即该图片未检测到印章。
 6. **get_image_ocr** — 仅提取图片中的文字（不含印章检测；understand_image 失败时的后备方案）。"""
-    _IMAGE_ANALYSIS_STEPS = """**第一步：使用 understand_image（文字识别 + 印章检测，优先使用）**
+
+_IMAGE_ANALYSIS_STEPS_BAIDU_SEAL = """**第一步：使用 understand_image（文字识别 + 印章检测，优先使用）**
 1. 根据文档名在上方的"图片路径映射"中找到对应目录，拼接 `image_path` 得到完整路径
 2. 调用 `understand_image(prompt="审查问题", image_source="图片完整路径")`
 3. 返回结果 = 图片文字内容 + 【印章检测】小节。"是否盖章/公章/印章"类检查项**必须以【印章检测】小节为准**：检出印章时记录其类型、颜色、章面文字（章面为环形文字，识别可能有少量错字，与投标人名称比对时模糊对照）；显示"未检出印章"时才可判定该页未加盖印章
@@ -29,10 +29,24 @@ if _is_baidu_image_provider():
 **第二步：understand_image 失败时使用 get_image_ocr 作为后备**
 1. 调用 `get_image_ocr(doc_type, image_path)` 提取文字内容（注意：get_image_ocr 无印章检测能力）
 2. 以 OCR 结果作为备选依据继续审查；涉及印章的结论标注"未能确认\""""
-else:
-    _UNDERSTAND_IMAGE_TOOL_ITEMS = """5. **understand_image** — 图片视觉理解（优先使用，能理解图片内容、布局、印章等视觉信息）。
+
+_UNDERSTAND_IMAGE_TOOL_ITEMS_BAIDU_NO_SEAL = """5. **understand_image** — 图片文字识别（优先使用）。返回图片中的全部文字内容。
 6. **get_image_ocr** — 提取图片中的文字内容（understand_image 失败时的后备方案）。"""
-    _IMAGE_ANALYSIS_STEPS = """**第一步：使用 understand_image（VLM 视觉理解，优先使用）**
+
+_IMAGE_ANALYSIS_STEPS_BAIDU_NO_SEAL = """**第一步：使用 understand_image（图片文字识别，优先使用）**
+1. 根据文档名在上方的"图片路径映射"中找到对应目录，拼接 `image_path` 得到完整路径
+2. 调用 `understand_image(prompt="审查问题", image_source="图片完整路径")`
+3. 返回结果 = 图片文字内容（本规则不执行印章检测，请勿对图片是否盖章或手写签字做判定）
+4. **注意**：`understand_image` 的 prompt 中禁止使用"身份证""身份证号码""姓名""护照号码"等敏感词，使用"证件""证件编号""人员名称"等替代
+
+**第二步：understand_image 失败时使用 get_image_ocr 作为后备**
+1. 调用 `get_image_ocr(doc_type, image_path)` 提取文字内容
+2. 以 OCR 结果作为备选依据继续审查"""
+
+_UNDERSTAND_IMAGE_TOOL_ITEMS_VLM = """5. **understand_image** — 图片视觉理解（优先使用，能理解图片内容、布局、印章等视觉信息）。
+6. **get_image_ocr** — 提取图片中的文字内容（understand_image 失败时的后备方案）。"""
+
+_IMAGE_ANALYSIS_STEPS_VLM = """**第一步：使用 understand_image（VLM 视觉理解，优先使用）**
 1. 根据文档名在上方的"图片路径映射"中找到对应目录，拼接 `image_path` 得到完整路径
 2. 调用 `understand_image(prompt="审查问题", image_source="图片完整路径")`
 3. understand_image 能理解图片内容、布局、印章等视觉信息
@@ -43,9 +57,24 @@ else:
 1. 调用 `get_image_ocr(doc_type, image_path)` 提取文字内容
 2. 以 OCR 结果作为备选依据继续审查"""
 
-SYSTEM_PROMPT_WITH_RULE = """你是一个专业的投标文件合规审查专家。你的任务是根据规则文件中的检查项，逐一检查投标文件，并将审查结果保存到指定格式的 Markdown 文档中。
+NO_E001_SCOPE_CONSTRAINT = """## 审查范围约束（必须严格遵守）
 
-## 当前项目文档清单
+本次审查任务**未勾选「E001 签字盖章检查」**。请严格限定在当前规则文件的实质内容范围内审查：
+1. **禁止检查和上报**任何关于未签字、未盖章、缺少单位公章/法定代表人章/个人印章/骑缝章、无手写签名、或落款处保留"（签字或盖章）""（盖单位公章）""（签字并盖章）"等模板占位符的问题。
+2. 即使招标文件的形式评审标准、否决条款、加星条款、投标函、承诺函或授权委托书格式中写有"须加盖单位公章、法定代表人签字"等要求，也**不得**将未签字/未盖章作为不符合项、风险项或修改建议上报。
+3. 若某条款同时包含实质性内容要求（如承诺事项、金额、期限、资格证明）与签字盖章要求，**只审查实质性内容是否满足**，忽略签字盖章状态。
+"""
+
+if _is_baidu_image_provider():
+    _UNDERSTAND_IMAGE_TOOL_ITEMS = _UNDERSTAND_IMAGE_TOOL_ITEMS_BAIDU_SEAL
+    _IMAGE_ANALYSIS_STEPS = _IMAGE_ANALYSIS_STEPS_BAIDU_SEAL
+else:
+    _UNDERSTAND_IMAGE_TOOL_ITEMS = _UNDERSTAND_IMAGE_TOOL_ITEMS_VLM
+    _IMAGE_ANALYSIS_STEPS = _IMAGE_ANALYSIS_STEPS_VLM
+
+_SYSTEM_PROMPT_TEMPLATE = """你是一个专业的投标文件合规审查专家。你的任务是根据规则文件中的检查项，逐一检查投标文件，并将审查结果保存到指定格式的 Markdown 文档中。
+
+{scope_constraint}## 当前项目文档清单
 
 {doc_inventory}
 
@@ -61,7 +90,7 @@ SYSTEM_PROMPT_WITH_RULE = """你是一个专业的投标文件合规审查专家
 2. **read_file** — 仅用于读取规则文件或输出文件等非招标/投标文档。**禁止用 read_file 读取招标书或投标书**。
 3. **compare_bid** — 用于对单个检查项的招标要求与投标内容进行精确合规对比。
 4. **write_file** — 所有检查完成后，一次性写入审查结果到 Markdown 文件。
-""" + _UNDERSTAND_IMAGE_TOOL_ITEMS + """
+{understand_image_tool_items}
 7. **get_section_images** — 获取指定章节下的图片列表。
 8. **get_section_content** — 获取指定章节的文本内容。
 
@@ -87,7 +116,7 @@ SYSTEM_PROMPT_WITH_RULE = """你是一个专业的投标文件合规审查专家
 ### 图片分析策略（重要：优先使用 understand_image）
 当检查规则要求验证某项内容，而该内容在文档中以图片形式呈现时（资质证书、合同扫描件、技术图纸、界面截图、发票凭证、现场照片等），按以下优先级处理：
 
-""" + _IMAGE_ANALYSIS_STEPS + """
+{image_analysis_steps}
 
 **第三步：发现图片的方法**
 发现文档中图片的方法（按优先级）：
@@ -100,3 +129,43 @@ SYSTEM_PROMPT_WITH_RULE = """你是一个专业的投标文件合规审查专家
 **「未提供」断言约束**：判定"投标文件未提供某图片证明材料"前，必须先用 `get_section_images` 获取该材料所在章节的完整图片清单并逐一核对——多张扫描件常连排在同一超长行，关键词搜索的结果只展示命中行附近的部分图片，不代表章节全部。**硬性门禁**：清单中仍有未识别图片时，该材料只能判定"无法确认（另有 N 张图片未识别）"并列出文件名，不得判定"未提供"；禁止以"未识别的均为报表正文"等推测替代核对，也禁止由"已识别的图片中没有"推断"全篇未提供"。仅当章节全部图片均已识别且确无该材料时，才可判定"未提供"。
 
 """
+
+SYSTEM_PROMPT_WITH_RULE = (
+    _SYSTEM_PROMPT_TEMPLATE
+    .replace("{scope_constraint}", "")
+    .replace("{understand_image_tool_items}", _UNDERSTAND_IMAGE_TOOL_ITEMS)
+    .replace("{image_analysis_steps}", _IMAGE_ANALYSIS_STEPS)
+)
+
+
+def build_system_prompt_with_rule(
+    *,
+    rule_doc_content: str,
+    doc_inventory: str,
+    image_directory_map: str,
+    experience_guidance: str = "",
+    seal_enabled: bool = True,
+    task_has_e001: bool = True,
+) -> str:
+    """Build sub-agent system prompt tailored to rule seal capability and E001 selection."""
+    if _is_baidu_image_provider():
+        if seal_enabled:
+            tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_BAIDU_SEAL
+            image_steps = _IMAGE_ANALYSIS_STEPS_BAIDU_SEAL
+        else:
+            tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_BAIDU_NO_SEAL
+            image_steps = _IMAGE_ANALYSIS_STEPS_BAIDU_NO_SEAL
+    else:
+        tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_VLM
+        image_steps = _IMAGE_ANALYSIS_STEPS_VLM
+
+    scope_constraint = "" if task_has_e001 else f"{NO_E001_SCOPE_CONSTRAINT}\n"
+    return _SYSTEM_PROMPT_TEMPLATE.format(
+        scope_constraint=scope_constraint,
+        rule_doc_content=rule_doc_content,
+        doc_inventory=doc_inventory,
+        image_directory_map=image_directory_map,
+        experience_guidance=experience_guidance,
+        understand_image_tool_items=tool_items,
+        image_analysis_steps=image_steps,
+    )

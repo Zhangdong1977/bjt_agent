@@ -278,6 +278,11 @@ class MasterAgent:
                 await task_todo_service.update_todo_status(todo.id, "running")
 
                 # 执行子代理 — 直接传递父级 cancel_event 使所有子代理共享取消信号
+                from backend.services.usage_context import seal_required_for_rule_doc
+                task_has_e001 = any(
+                    seal_required_for_rule_doc(getattr(t, "rule_doc_path", None))
+                    for t in (self._todo_items or [])
+                )
                 executor = SubAgentExecutor(
                     todo_item=todo,
                     tender_docs=self.tender_docs,
@@ -287,6 +292,7 @@ class MasterAgent:
                     event_callback=self._create_sub_agent_callback(todo.id),
                     session_id=self._session_id,
                     cancel_event=cancel_event,
+                    task_has_e001=task_has_e001,
                 )
                 logger.info(f"[_run_single_sub_agent] Calling executor.execute() for todo {todo.id}")
                 # 步数上限统一从 settings 读取，确保运行上限 / 脑容量分母 / DB 回写三者一致
