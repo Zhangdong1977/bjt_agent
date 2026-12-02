@@ -1453,6 +1453,7 @@ E2E_TODOS = [
             "explanation": "业绩满分13分，可确认得分8分，损失5分。", "bid_content": "业绩汇总表",
         }]},
     ),
+    _todo("E001 签字盖章检查.md", [], tid="todo-e001"),
 ]
 E2E_FINDINGS = [
     _finding(A009, "集中列出否决条款的响应检查", "critical", LABELED_EXPL, fid="f1"),
@@ -1613,6 +1614,7 @@ def test_generate_overall_report_end_to_end_v2(monkeypatch, tmp_path):
     assert checklist["stats"] == {
         "total": 3, "critical": 2, "major": 1, "minor": 0,
         "rejection_related": 3, "needs_confirmation": 1, "grouped_duplicates": 1,
+        "e001_filtered": 0,
     }
     # 评分表：台账逐项对账，合计由代码算
     score = report["score_table"]
@@ -2102,7 +2104,7 @@ def test_e2e_no_rejection_rows_is_low_even_with_critical(monkeypatch):
 def test_e2e_level_recomputed_after_rejection_backfill(monkeypatch):
     """规则直接涉废标之外的大类被总体报告判为涉废标：回填后等级重算，理由改由代码给出."""
     _set_options(monkeypatch, consolidation_enabled=False)
-    todos = [_todo(A004, _items("投标函盖章"))]
+    todos = [_todo(A004, _items("投标函盖章")), _todo("E001 签字盖章检查.md", [], tid="todo-e001")]
     findings = [_finding(A004, "投标函盖章", "critical", "投标函未加盖法人章。", fid="f1")]
 
     def _factory():
@@ -2305,7 +2307,7 @@ def _a004_results(bid_pages):
     顺序 = generate_overall_report 里的查询顺序：task, project, todos, findings, tender_docs,
     bid page_count, user。bid page_count 在 user 之前。
     """
-    todos = [_todo(A004, _items("投标函盖章", "报价"))]
+    todos = [_todo(A004, _items("投标函盖章", "报价")), _todo("E001 签字盖章检查.md", [], tid="todo-e001")]
     findings = [
         _finding(A004, "投标函盖章", "critical", "投标函未加盖法人章。", page=1058, fid="f1"),
         _finding(A004, "报价", "major", "大小写不一致。", page=12, fid="f2"),
@@ -2352,7 +2354,7 @@ def test_e2e_atomized_rows_respect_page_limit(monkeypatch):
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
         fh.write(md)
         path = fh.name
-    todos = [_todo(A004, _items("投标函盖章"), result={"report_path": path})]
+    todos = [_todo(A004, _items("投标函盖章"), result={"report_path": path}), _todo("E001 签字盖章检查.md", [], tid="todo-e001")]
     findings = [_finding(A004, "投标函盖章", "critical", "库里的说明", fid="f1")]
     results = [
         _Res(one=SimpleNamespace(id="t1", project_id="p1")),

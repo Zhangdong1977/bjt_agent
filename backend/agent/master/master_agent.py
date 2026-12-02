@@ -280,7 +280,9 @@ class MasterAgent:
                 # 执行子代理 — 直接传递父级 cancel_event 使所有子代理共享取消信号
                 from backend.services.usage_context import seal_required_for_rule_doc
                 task_has_e001 = any(
-                    seal_required_for_rule_doc(getattr(t, "rule_doc_path", None))
+                    seal_required_for_rule_doc(
+                        getattr(t, "rule_doc_path", None) or getattr(t, "rule_doc_name", None)
+                    )
                     for t in (self._todo_items or [])
                 )
                 executor = SubAgentExecutor(

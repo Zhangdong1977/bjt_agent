@@ -90,6 +90,7 @@ class ConsolidationContext:
 
     # 中间产物
     rows: list = field(default_factory=list)          # 已分配行键的清单行
+    rows_initialized: bool = False                    # stage1 是否已产出并完成 E001 过滤（区分"全滤空"与"未产出"）
     degraded: list = field(default_factory=list)
     llm: Optional[ConsolidationLlm] = None
     budget: Optional[CallBudget] = None
@@ -196,13 +197,15 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
     score_on = ctx.options.score_table_enabled
     atomize_on = ctx.options.consolidation_enabled
     if not score_on and not atomize_on:
-        ctx.rows = p0_rows(ctx)
+        ctx.rows = _apply_e001_filter(ctx, p0_rows(ctx))
+        ctx.rows_initialized = True
         return
     try:
         ctx.llm, ctx.budget = _make_llm(ctx), CallBudget(ctx.options.budget_seconds)
     except Exception:  # noqa: BLE001 — 连 LLM 客户端都建不出来：全部走兜底
         logger.exception("[Consolidation] create LLM client failed")
-        ctx.rows = p0_rows(ctx)
+        ctx.rows = _apply_e001_filter(ctx, p0_rows(ctx))
+        ctx.rows_initialized = True
         ctx.degraded.append("汇总层 LLM 客户端创建失败，清单按检查项粒度给出")
         return
 
@@ -214,6 +217,8 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
     await _run_parts(parts, ctx)
     if not ctx.rows:
         ctx.rows = p0_rows(ctx)
+    ctx.rows = _apply_e001_filter(ctx, ctx.rows)
+    ctx.rows_initialized = True
 
 
 # ---------------------------------------------------------------------------
@@ -307,14 +312,37 @@ def _row_text(row: dict) -> str:
     return "\n".join(str(row.get(k) or "") for k in ("title", "problem", "source_quote"))
 
 
-_SEAL_TOPIC_RE = re.compile(
-    r"签字|盖章|公章|印章|签章|签署|手写签名|法人章|骑缝章|未加盖|未签字|未盖章"
+# 语境剥离：先剔除文档/章节名、括号内栏目名、日期/页类名词，避免实质缺陷落在这些名称上被误判为签章问题
+_SEAL_CONTEXT_STRIP_RE = re.compile(
+    r"《?公章对投标专用章授权书(?:（格式）|\(格式\))?》?|"
+    r"[（(][^）)]{0,12}(?:盖章|公章|印章|签字|签章|签署)[^）)]{0,12}[）)]|"
+    r"(?:签署|签订)(?:日期|时间|页)|盖章页"
 )
+# 签章缺失/待核验谓语（要求明确谓语，不因裸名词"公章/盖章/签署"触发）
+_SEAL_PREDICATE_RE = re.compile(
+    r"未加盖|未盖章|未签字|未签章|未按要求(?:签署|盖章|签字|签章)|"
+    r"无(?:手写)?签(?:名|字)|缺少?(?:单位)?(?:公章|印章|法人章|骑缝章|签字|签章)|"
+    r"签(?:字|章|署)栏(?:空白|未填|缺失)|盖章栏(?:空白|未填|缺失)|"
+    r"签章缺失|签字(?:与|和|、)?(?:公章|盖章)(?:均)?缺失|"
+    r"未见.{0,8}(?:公章|印章|签章|签字|手写签名)|"
+    r"(?:加盖|盖章|签字|签章|印章).{0,8}(?:无法确认|待确认|未检出)|"
+    r"仅(?:有|保留).{0,12}(?:模板文字|占位符).{0,16}(?:签字|盖章|公章|签章)"
+)
+# 剥离纯签章栏位描述，避免"签字栏未填"误触发实质缺陷词"未填"
+_SEAL_FIELD_BLANK_RE = re.compile(
+    r"(?:签(?:字|章|署)栏|盖章栏)(?:空白|未填写|未填|缺失)"
+)
+# 实质缺陷保护词：宁漏勿误杀（不以裸文档名无条件放行，聚焦真实实质缺陷信号）
 _SUBSTANTIVE_ISSUE_RE = re.compile(
-    r"报价|金额|总价|单价|最高限价|超限价|工期|交货期|有效期|质保期|保证金|"
-    r"业绩|合同|发票|社保|营业执照|资质|证书|资格|项目负责人|人员配备|"
-    r"偏离|偏差|未响应|遗漏.{0,8}项|未提供.{0,12}(?:承诺函|证明|材料|清单|方案|报表|执照|证书|合同|身份证)|"
-    r"不一致|错误|笔误|错别字|名称.{0,6}不符|编号.{0,6}不符|授权期限|过期|失效|伪造|弄虚作假|机器码"
+    r"最高限价|超限价|偏离|偏差|未响应|遗漏.{0,8}项|"
+    r"未提供.{0,12}(?:承诺函|证明|材料|清单|方案|报表|执照|证书|合同|身份证|复印件|扫描件)|"
+    r"不(?:完全)?一致|错误|笔误|错别字|名称.{0,6}不符|编号.{0,6}不符|"
+    r"授权期限|过期|失效|伪造|弄虚作假|机器码|"
+    r"未填写|未录入|未勾选|漏填|全部空白|整页空白|整份未填写|整体空白|整表.{0,6}(?:空白|XXX)|"
+    r"模板占位|占位符|XXX|被删除|未保留|误填|误标|"
+    r"落款日期|递交截止时间|零对价|固定文字被改动|汇总|无法比对|"
+    r"缺(?:少|失).{0,6}(?:封面|姓名|名称|金额|报价|工期|日期|内容|条款|附件)|"
+    r"(?:姓名|名称|单位名称|金额|报价|总价|单价|工期|交货期|有效期|质保期|保证金).{0,6}(?:空白|缺失|未填|不符|有误|超|低|高)"
 )
 
 
@@ -344,18 +372,17 @@ def task_has_e001(todos: list | None, findings: list | None) -> bool:
 
 
 def is_pure_seal_signature_row(row: dict) -> bool:
-    """判断一条清单行是否纯属签字/盖章/落款占位符问题（不含其他实质问题）."""
+    """判断一条清单行是否纯属签字/盖章问题（宁漏勿误杀，仅看 title + problem）."""
     if not isinstance(row, dict):
         return False
     if (row.get("rule_code") or "").upper() == "E001":
         return False
-    text = " ".join(
-        str(row.get(k) or "")
-        for k in ("title", "problem", "suggestion")
-    )
-    if not _SEAL_TOPIC_RE.search(text):
+    raw_text = " ".join(str(row.get(k) or "") for k in ("title", "problem"))
+    cleaned = _SEAL_CONTEXT_STRIP_RE.sub("", raw_text)
+    if not _SEAL_PREDICATE_RE.search(cleaned):
         return False
-    if _SUBSTANTIVE_ISSUE_RE.search(text):
+    substantive_text = _SEAL_FIELD_BLANK_RE.sub("", cleaned)
+    if _SUBSTANTIVE_ISSUE_RE.search(substantive_text):
         return False
     return True
 
@@ -370,6 +397,33 @@ def filter_non_e001_seal_rows(rows: list) -> tuple[list, int]:
         else:
             kept.append(row)
     return kept, removed
+
+
+def _apply_e001_filter(ctx: ConsolidationContext, rows: list) -> list:
+    """在未勾选 E001 时执行汇总层纯签章过滤、重排行键并记录可观测日志."""
+    if not rows or task_has_e001(ctx.todos, ctx.findings):
+        return rows
+    kept = []
+    removed_rows = []
+    for row in rows:
+        if is_pure_seal_signature_row(row):
+            removed_rows.append(row)
+        else:
+            kept.append(row)
+    if removed_rows:
+        ctx.stats["e001_filtered"] = ctx.stats.get("e001_filtered", 0) + len(removed_rows)
+        assign_keys(kept)
+        summary = [
+            f"{r.get('key')}/{r.get('rule_code')}:{str(r.get('title') or '')[:40]}"
+            for r in removed_rows
+        ]
+        logger.info(
+            "[Consolidation] E001 scope guard filtered %d rows for task=%s: %s",
+            len(removed_rows),
+            ctx.task_id,
+            summary,
+        )
+    return kept
 
 
 def apply_severity_table(
@@ -510,10 +564,6 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
         return
     try:
         has_e001 = task_has_e001(ctx.todos, ctx.findings)
-        if not has_e001:
-            ctx.rows, filtered = filter_non_e001_seal_rows(ctx.rows)
-            if filtered:
-                ctx.stats["e001_filtered"] = ctx.stats.get("e001_filtered", 0) + filtered
         # 顺序要紧：先按判定表定级，再做矛盾调和——反过来会把调和刚降下来的 critical 升回去
         ctx.stats["severity_table"] = _severity_table_step(
             ctx.rows, ignore_seal_terms=not has_e001,
@@ -591,12 +641,12 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
 
     返回 action_checklist；同时就地更新 report（schema_version=2）。
     """
-    rows = ctx.rows or p0_rows(ctx)
     has_e001 = task_has_e001(ctx.todos, ctx.findings)
-    if not has_e001:
-        rows, filtered = filter_non_e001_seal_rows(rows)
-        if filtered:
-            ctx.stats["e001_filtered"] = ctx.stats.get("e001_filtered", 0) + filtered
+    if ctx.rows_initialized:
+        rows = ctx.rows
+    else:
+        rows = ctx.rows or p0_rows(ctx)
+        rows = _apply_e001_filter(ctx, rows)
 
     # 严重度判定表（doc 33 的 3.3）：原子化 / 规则切分的行已在 reconcile_step 里按表定过级；
     # 这里只补兜底生成的行（stage1 失败时 ctx.rows 为空，P0 行是上面这一句才生成的）
@@ -628,6 +678,7 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
     checklist = finalize_checklist(
         rows, degraded=list(dict.fromkeys(ctx.degraded)), page_limit=ctx.page_limit,
     )
+    checklist["stats"]["e001_filtered"] = ctx.stats.get("e001_filtered", 0)
     report["action_checklist"] = checklist
     report["schema_version"] = 2
     return checklist
@@ -646,6 +697,7 @@ def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
     return (
         f"task={ctx.task_id} mode={checklist.get('mode')} items={stats.get('total')} "
         f"rule_modes={checklist.get('rule_modes')} dropped={ctx.stats.get('dropped', 0)} "
+        f"e001_filtered={ctx.stats.get('e001_filtered', 0)} "
         f"parent_page_unknown={ctx.stats.get('parent_page_dropped', 0)} "
         f"groups={ctx.stats.get('groups', 0)} ledger={ctx.ledger_status} score={score} "
         f"degraded={len(checklist.get('degraded') or [])} llm={llm_stats} "
