@@ -61,11 +61,17 @@ class Settings(BaseSettings):
     # ============ 企业私有云模式（private cloud） ============
     # billing_mode:
     #   "wallet"        —— 公有云钱包点数计费（默认，行为不变）
-    #   "private_cloud" —— 私有云次数配额计费：预检/结算改为调私有云后台
+    #   "private_cloud" —— 私有云模式：登录/SSO 走私有云后台
     #                      （operate_api_base_url 指向私有云后台管理系统），
     #                      充值/优惠券/短信注册重置全部禁用。
     # env: BILLING_MODE
     billing_mode: str = "wallet"
+    # 私有云模式下是否启用算力/次数配额限制（AI/解析/OCR 次数池预检与扣次）。
+    # True（默认）：按私有云后台配额池拦截与结算（如托管算力私有云客户）；
+    # False：客户使用自有算力、不做算力与次数限制（如设计院），跳过预检与计费并发闸门，
+    # 仅最佳努力向私有云后台上报用量供本地统计看板展示，前端隐藏剩余次数胶囊。
+    # env: PRIVATE_CLOUD_QUOTA_ENABLED
+    private_cloud_quota_enabled: bool = True
     # 私有云配额状态预检缓存秒数（预检在每个任务提交时调用，短缓存挡住高频打点）
     private_cloud_quota_cache_seconds: float = 30.0
     # OCR 消耗上报批量缓冲秒数（fire-and-forget，失败仅告警不阻塞主流程）

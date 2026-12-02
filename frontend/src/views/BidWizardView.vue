@@ -2410,7 +2410,7 @@ onUnmounted(() => {
     <div class="brand-line" />
     <header class="panel-header">
       <img :src="logoUrl" alt="标书审查智能体" class="panel-logo">
-      <div class="account-strip" :aria-label="billingStore.privateCloud ? '企业剩余次数' : '账户余额'">
+      <div v-if="billingStore.showBalanceStrip" class="account-strip" :aria-label="billingStore.privateCloud ? '企业剩余次数' : '账户余额'">
         <template v-if="billingStore.privateCloud">
           <span
             class="metric-pill"

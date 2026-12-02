@@ -609,7 +609,11 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
             # 私有云侧 ref_id(=task_id) 唯一约束 + 本地 billing_status 状态机保证。
             # 招标文件解析（tender_parse）2026-11-09 起走独立配额池 parse_task，
             # 与标书检查等 AI 任务（ai_task）分开扣减。
-            from backend.services.quota_client import consume_ai_task, is_private_cloud
+            from backend.services.quota_client import (
+                consume_ai_task,
+                is_private_cloud,
+                is_quota_enabled,
+            )
 
             if is_private_cloud():
                 if task.billing_status == "settled":
@@ -624,7 +628,7 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
                         ).where(AiUsageRecord.task_id == task_id)
                     )
                 ).one()
-                await consume_ai_task(
+                report_kwargs = dict(
                     ref_id=str(task_id),
                     service_type=task_kind,
                     usage_type=usage_type,
@@ -635,6 +639,18 @@ async def settle_task_consumption(task_kind: str, task_id: str) -> ConsumptionRe
                     user_id=str(getattr(user, "external_user_id", "") or "") or None,
                     user_name=(user.username if user else None),
                 )
+                if is_quota_enabled():
+                    await consume_ai_task(**report_kwargs)
+                else:
+                    # 自有算力无限额模式：最佳努力上报本地统计看板，失败仅告警不阻塞结算
+                    try:
+                        await consume_ai_task(**report_kwargs)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[quota] unlimited mode usage report failed (ignored): task_id=%s err=%s",
+                            task_id,
+                            exc,
+                        )
                 task.billing_status = "settled"
                 task.billing_error = None
                 task.billing_settled_at = task.billing_settled_at or utc_now()

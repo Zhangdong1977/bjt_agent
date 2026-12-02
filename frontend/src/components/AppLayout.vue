@@ -68,7 +68,7 @@ function formatMetric(value: number) {
       </div>
 
       <div class="header-right">
-        <div class="account-strip" :aria-label="billingStore.privateCloud ? '企业剩余次数' : '账户余额'">
+        <div v-if="billingStore.showBalanceStrip" class="account-strip" :aria-label="billingStore.privateCloud ? '企业剩余次数' : '账户余额'">
           <template v-if="billingStore.privateCloud">
             <span
               class="metric metric--pill metric--points"

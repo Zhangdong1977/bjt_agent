@@ -169,13 +169,39 @@ def _grant_lot_response(
 async def get_wallet(db: DBSession, current_user: CurrentUser) -> WalletResponse:
     # 私有云模式：钱包语义映射为企业共享次数池（points=AI 剩余次数；
     # gift 位置放 OCR 剩余次数，前端按 features 开关把文案切为"剩余次数"）
-    from backend.services.quota_client import fetch_quota_status, is_private_cloud
+    from backend.services.quota_client import (
+        fetch_quota_status,
+        is_private_cloud,
+        is_quota_enabled,
+    )
 
     if is_private_cloud():
+        if not is_quota_enabled():
+            return WalletResponse(
+                balance_wen=0,
+                points=0,
+                recharge_balance_points=0,
+                gift_balance_points=0,
+                total_balance_points=0,
+                low_balance_threshold=0,
+                low_balance=False,
+                parse_remaining_points=None,
+            )
         try:
             quota = await fetch_quota_status()
         except Exception:  # noqa: BLE001 - 展示路径：配额服务异常时展示 0
             quota = {}
+        if quota.get("quotaLimited") is False:
+            return WalletResponse(
+                balance_wen=0,
+                points=0,
+                recharge_balance_points=0,
+                gift_balance_points=0,
+                total_balance_points=0,
+                low_balance_threshold=0,
+                low_balance=False,
+                parse_remaining_points=None,
+            )
         ai_remaining = float(quota.get("aiRemaining") or 0)
         ocr_remaining = float(quota.get("ocrRemaining") or 0)
         # 解析独立配额池：后台未升级（键缺失）时为 None，前端不展示该胶囊

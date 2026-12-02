@@ -171,10 +171,14 @@ async def authorize_billable_task_start(
         check_ai_quota,
         check_parse_quota,
         is_private_cloud,
+        is_quota_enabled,
     )
 
     private_cloud = is_private_cloud()
     if private_cloud:
+        if not is_quota_enabled():
+            # 客户自有算力无限额模式（如设计院）：不做配额预检，也不做计费未结算并发闸门
+            return await get_sales_config(db)
         try:
             if quota_usage == "parse_task":
                 await check_parse_quota()

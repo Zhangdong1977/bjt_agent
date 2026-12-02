@@ -11,6 +11,11 @@ export const useBillingStore = defineStore("billing", () => {
   const loading = ref(false);
   // 私有云模式：钱包语义映射为共享次数池（recharge=AI剩余，gift=OCR剩余）
   const privateCloud = computed(() => features.value?.private_cloud === true);
+  // 私有云下是否启用配额限制（false = 客户自有算力无限额模式，隐藏余量胶囊与提醒）
+  const quotaEnabled = computed(() => features.value?.quota_enabled !== false);
+  const unlimitedPrivateCloud = computed(() => privateCloud.value && !quotaEnabled.value);
+  // 顶栏余额/剩余次数胶囊可见性：待 features 就绪后渲染，无限额私有云模式隐藏
+  const showBalanceStrip = computed(() => features.value !== null && !unlimitedPrivateCloud.value);
 
   async function fetchFeatures() {
     if (features.value) return features.value;
@@ -31,7 +36,11 @@ export const useBillingStore = defineStore("billing", () => {
   const remindedScenes = new Set<string>();
 
   async function fetchWallet() {
-    void fetchFeatures();
+    await fetchFeatures();
+    if (unlimitedPrivateCloud.value) {
+      wallet.value = null;
+      return;
+    }
     loading.value = true;
     try {
       wallet.value = await billingApi.getWallet();
@@ -41,6 +50,8 @@ export const useBillingStore = defineStore("billing", () => {
   }
 
   async function remindLowBalance(scene: string, force = false) {
+    await fetchFeatures();
+    if (unlimitedPrivateCloud.value) return false;
     await fetchWallet();
     if (!wallet.value?.low_balance || (!force && remindedScenes.has(scene))) return false;
     remindedScenes.add(scene);
@@ -63,6 +74,9 @@ export const useBillingStore = defineStore("billing", () => {
     wallet,
     features,
     privateCloud,
+    quotaEnabled,
+    unlimitedPrivateCloud,
+    showBalanceStrip,
     loading,
     balanceWen,
     rechargeBalance,

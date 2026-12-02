@@ -42,6 +42,14 @@ def is_private_cloud() -> bool:
     return get_settings().billing_mode == "private_cloud"
 
 
+def is_quota_enabled() -> bool:
+    """私有云模式下是否启用算力/次数配额限制（False = 客户自有算力，不做次数限制）。"""
+    settings = get_settings()
+    if not is_private_cloud():
+        return True
+    return bool(settings.private_cloud_quota_enabled)
+
+
 def resolve_sub_agent_concurrency(claim_value: Optional[int]) -> int:
     """解析任务内 Sub-Agent 并发数（标书检查/查重用，≥1）。
 
@@ -122,7 +130,12 @@ async def check_ai_quota(*, force: bool = False) -> dict[str, Any]:
 
     Raises QuotaExhausted: 授权无效（QUOTA_LICENSE_INVALID）或 AI 次数耗尽
     （QUOTA_EXHAUSTED）——由 authorize_billable_task_start 转 402。
+    自有算力无限额模式（PRIVATE_CLOUD_QUOTA_ENABLED=false 或上游返回
+    quotaLimited=false）直接放行。
     """
+    if not is_quota_enabled():
+        return {"valid": True, "quotaLimited": False}
+
     data = await fetch_quota_status(force=force)
 
     if not data.get("valid"):
@@ -130,6 +143,8 @@ async def check_ai_quota(*, force: bool = False) -> dict[str, Any]:
             "QUOTA_LICENSE_INVALID",
             str(data.get("reason") or "私有云授权无效（到期或停用），请联系管理员"),
         )
+    if data.get("quotaLimited") is False:
+        return data
     if float(data.get("aiRemaining") or 0) <= 0:
         raise QuotaExhausted(
             "QUOTA_EXHAUSTED",
@@ -144,10 +159,12 @@ async def check_parse_quota(*, force: bool = False) -> dict[str, Any]:
     """招标文件解析独立配额预检（2026-11-09 与 AI 次数拆池）。
 
     Raises QuotaExhausted: 授权无效（QUOTA_LICENSE_INVALID）或解析次数耗尽
-    （PARSE_QUOTA_EXHAUSTED）。响应缺 parseRemaining 键（私有云后台未升级，
-    配额维度未开通）时放行并告警——避免滚动部署窗口期把解析全拦死；
-    结算侧照常落 parse_task 流水，后台升级后自然纳入统计。
+    （PARSE_QUOTA_EXHAUSTED）。自有算力无限额模式（PRIVATE_CLOUD_QUOTA_ENABLED=false
+    或上游返回 quotaLimited=false）或响应缺 parseRemaining 键（私有云后台未升级）时放行。
     """
+    if not is_quota_enabled():
+        return {"valid": True, "quotaLimited": False}
+
     data = await fetch_quota_status(force=force)
 
     if not data.get("valid"):
@@ -155,6 +172,8 @@ async def check_parse_quota(*, force: bool = False) -> dict[str, Any]:
             "QUOTA_LICENSE_INVALID",
             str(data.get("reason") or "私有云授权无效（到期或停用），请联系管理员"),
         )
+    if data.get("quotaLimited") is False:
+        return data
     if data.get("parseRemaining") is None:
         logger.warning("[quota] parse dimension not provisioned upstream; allow parse task")
         return data

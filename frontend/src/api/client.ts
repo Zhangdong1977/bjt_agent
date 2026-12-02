@@ -354,6 +354,7 @@ export const profileApi = {
 export interface CloudFeatures {
   billing_mode: string
   private_cloud: boolean
+  quota_enabled?: boolean
   recharge_enabled: boolean
   sms_enabled: boolean
   register_enabled: boolean
