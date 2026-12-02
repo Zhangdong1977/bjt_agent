@@ -1,4 +1,4 @@
--- Migration 048: 招标文件解析（tender-parse）模块（doc/招标文件解析需求.md §5）。
+-- Migration 054: 招标文件解析（tender-parse）模块（doc/招标文件解析需求.md §5）。
 -- 解析记录表（独立轻量记录，不强绑 Project，需求 §8 Q10 默认）+ 记录-文档关联表
 -- （P0 单文件，多文件 P2 放开，需求 §8 Q4 默认）。记录行兼作计费任务行
 -- （列集照 033/040 任务级模式，reconcile_task_billing 统一引用）。
