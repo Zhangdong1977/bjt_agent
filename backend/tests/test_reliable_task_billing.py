@@ -111,8 +111,11 @@ async def test_account_level_active_task_limit_blocks_parallel_paid_work():
     # Count queries in authorize_billable_task_start order: review, blind_check,
     # bid_draft, polish, bid_wizard_qa, bid_wizard_index, bid_wizard_write
     # (every new billable kind must join the active-task gate too).
+    # 私有云线的计数多一张招标文件解析表（master-agent-xajf e664d1c）。
     db.execute = AsyncMock(
-        side_effect=[_scalar(1), _scalar(0), _scalar(0), _scalar(0), _scalar(0), _scalar(0), _scalar(0)]
+        side_effect=[
+            _scalar(1), _scalar(0), _scalar(0), _scalar(0), _scalar(0), _scalar(0), _scalar(0), _scalar(0)
+        ]
     )
     settings = SimpleNamespace(billing_max_active_tasks_per_user=1)
     with patch.object(task_lifecycle, "ensure_wallet", new=AsyncMock(return_value=wallet)), patch.object(
