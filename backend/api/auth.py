@@ -234,7 +234,9 @@ async def login(request: Request, body: LoginRequest, db: DBSession) -> Token:
         user.nickname = external_nickname
     if enterprise_name and not user.company:
         user.company = enterprise_name
-    await db.flush()
+    # 必须先于返回 Token 提交：FastAPI yield 依赖在响应发出后才 teardown commit，
+    # 负载均衡多节点下前端紧接着的 GET /api/auth/me 会在另一节点查不到刚创建的新用户而 401
+    await db.commit()
 
     # Create tokens with claims
     token_data = {
@@ -341,7 +343,7 @@ async def vsto_sso(request: Request, body: VstoSsoRequest, db: DBSession) -> Tok
         user.nickname = external_nickname
     if enterprise_name and not user.company:
         user.company = enterprise_name
-    await db.flush()
+    await db.commit()
 
     token_data = {
         "sub": user.id,
