@@ -41,7 +41,8 @@ from backend.agent.tools.structure_tools import (
     StructureDataLoader,
 )
 from backend.agent.tools import MergeDeciderTool
-from backend.agent.prompt import SYSTEM_PROMPT_WITH_RULE
+from backend.agent.prompt import SYSTEM_PROMPT_WITH_RULE, build_system_prompt_with_rule
+from backend.services.usage_context import seal_required_for_rule_doc
 
 settings = get_settings()
 
@@ -92,6 +93,7 @@ class BidReviewAgent(BaseAgent):
         cancel_event: Optional[asyncio.Event] = None,
         heartbeat_timeout: int = 60,
         heartbeat_session_factory=None,
+        task_has_e001: bool = True,
         *,
         tender_doc_path: str | None = None,
         bid_doc_path: str | None = None,
@@ -136,6 +138,7 @@ class BidReviewAgent(BaseAgent):
         self.bid_docs = bid_docs
         self.user_id = user_id
         self.rule_doc_path = rule_doc_path
+        self.task_has_e001 = task_has_e001
         self.event_callback = event_callback
         self._logger = logger
         self.heartbeat_timeout = heartbeat_timeout
@@ -1303,11 +1306,13 @@ class BidReviewAgent(BaseAgent):
         if experience_skills:
             experience_guidance = self._render_experience_guidance(experience_skills)
 
-        return SYSTEM_PROMPT_WITH_RULE.format(
+        return build_system_prompt_with_rule(
             rule_doc_content=rule_doc_content,
             doc_inventory=doc_inventory,
             image_directory_map=image_directory_map,
             experience_guidance=experience_guidance,
+            seal_enabled=seal_required_for_rule_doc(self.rule_doc_path),
+            task_has_e001=self.task_has_e001,
         )
 
     def _render_experience_guidance(self, skills: list[dict]) -> str:

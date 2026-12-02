@@ -431,8 +431,19 @@ async def refine_with_llm(
     from backend.services.usage_recorder import record_llm_usage
 
     client = llm_client or create_llm_client(timeout=timeout)
+    categories = (report_input or {}).get("categories") or []
+    has_e001 = any(
+        str(c.get("code") or "").upper() == "E001"
+        for c in categories
+        if isinstance(c, dict)
+    )
+    system_prompt = (
+        REPORT_SYSTEM_PROMPT
+        if (has_e001 or not categories)
+        else REPORT_SYSTEM_PROMPT.replace("未按要求签字盖章、", "")
+    )
     messages = [
-        Message(role="system", content=REPORT_SYSTEM_PROMPT),
+        Message(role="system", content=system_prompt),
         Message(role="user", content=build_user_prompt(report_input, rejection_level=rejection_level)),
     ]
     started = time.monotonic()

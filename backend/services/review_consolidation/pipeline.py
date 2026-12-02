@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
@@ -306,7 +307,78 @@ def _row_text(row: dict) -> str:
     return "\n".join(str(row.get(k) or "") for k in ("title", "problem", "source_quote"))
 
 
-def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = False) -> dict:
+_SEAL_TOPIC_RE = re.compile(
+    r"签字|盖章|公章|印章|签章|签署|手写签名|法人章|骑缝章|未加盖|未签字|未盖章"
+)
+_SUBSTANTIVE_ISSUE_RE = re.compile(
+    r"报价|金额|总价|单价|最高限价|超限价|工期|交货期|有效期|质保期|保证金|"
+    r"业绩|合同|发票|社保|营业执照|资质|证书|资格|项目负责人|人员配备|"
+    r"偏离|偏差|未响应|遗漏.{0,8}项|未提供.{0,12}(?:承诺函|证明|材料|清单|方案|报表|执照|证书|合同|身份证)|"
+    r"不一致|错误|笔误|错别字|名称.{0,6}不符|编号.{0,6}不符|授权期限|过期|失效|伪造|弄虚作假|机器码"
+)
+
+
+def task_has_e001(todos: list | None, findings: list | None) -> bool:
+    """判断本次审查任务是否勾选了 E001 签字盖章检查."""
+    from backend.services.usage_context import seal_required_for_rule_doc
+
+    if todos:
+        return any(
+            seal_required_for_rule_doc(
+                getattr(t, "rule_doc_path", None)
+                or (t.get("rule_doc_path") if isinstance(t, dict) else None)
+                or getattr(t, "rule_doc_name", None)
+                or (t.get("rule_doc_name") if isinstance(t, dict) else None)
+            )
+            for t in todos
+        )
+    if findings:
+        return any(
+            seal_required_for_rule_doc(
+                getattr(f, "rule_doc_name", None)
+                or (f.get("rule_doc_name") if isinstance(f, dict) else None)
+            )
+            for f in findings
+        )
+    return True
+
+
+def is_pure_seal_signature_row(row: dict) -> bool:
+    """判断一条清单行是否纯属签字/盖章/落款占位符问题（不含其他实质问题）."""
+    if not isinstance(row, dict):
+        return False
+    if (row.get("rule_code") or "").upper() == "E001":
+        return False
+    text = " ".join(
+        str(row.get(k) or "")
+        for k in ("title", "problem", "suggestion")
+    )
+    if not _SEAL_TOPIC_RE.search(text):
+        return False
+    if _SUBSTANTIVE_ISSUE_RE.search(text):
+        return False
+    return True
+
+
+def filter_non_e001_seal_rows(rows: list) -> tuple[list, int]:
+    """未勾选 E001 时，过滤掉纯签字/盖章类清单行，返回 (保留行, 过滤条数)."""
+    kept = []
+    removed = 0
+    for row in rows or []:
+        if is_pure_seal_signature_row(row):
+            removed += 1
+        else:
+            kept.append(row)
+    return kept, removed
+
+
+def apply_severity_table(
+    rows: list,
+    *,
+    enabled: bool = True,
+    only_new: bool = False,
+    ignore_seal_terms: bool = False,
+) -> dict:
     """按严重度判定表重写清单行的等级（doc 33 的 3.3）；返回统计.
 
     - 表命中：severity 用表的值，severity_source="table"；needs_confirmation 表示"看不清、要核对原件"；
@@ -346,6 +418,7 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
                 resolve_severity(
                     row.get("rule_code"), row.get("check_item"), _row_text(row),
                     title=row.get("title"), problem=row.get("problem"), source_quote=row.get("source_quote"),
+                    ignore_seal_terms=ignore_seal_terms,
                 )
                 if table else None
             )
@@ -395,13 +468,23 @@ def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = F
     return stats
 
 
-def _severity_table_step(rows: list, *, only_new: bool = False) -> dict:
+def _severity_table_step(
+    rows: list,
+    *,
+    only_new: bool = False,
+    ignore_seal_terms: bool = False,
+) -> dict:
     """跑严重度判定表；开关与任何异常都在这里兜住（失败只是不重写等级）."""
     try:
         from backend.config import get_settings
 
         enabled = bool(getattr(get_settings(), "review_severity_table_enabled", True))
-        return apply_severity_table(rows, enabled=enabled, only_new=only_new)
+        return apply_severity_table(
+            rows,
+            enabled=enabled,
+            only_new=only_new,
+            ignore_seal_terms=ignore_seal_terms,
+        )
     except Exception:  # noqa: BLE001 — 判定表失败只是不重写等级
         logger.exception("[Consolidation] severity table failed")
         return {}
@@ -426,8 +509,15 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
     if not ctx.rows:
         return
     try:
+        has_e001 = task_has_e001(ctx.todos, ctx.findings)
+        if not has_e001:
+            ctx.rows, filtered = filter_non_e001_seal_rows(ctx.rows)
+            if filtered:
+                ctx.stats["e001_filtered"] = ctx.stats.get("e001_filtered", 0) + filtered
         # 顺序要紧：先按判定表定级，再做矛盾调和——反过来会把调和刚降下来的 critical 升回去
-        ctx.stats["severity_table"] = _severity_table_step(ctx.rows)
+        ctx.stats["severity_table"] = _severity_table_step(
+            ctx.rows, ignore_seal_terms=not has_e001,
+        )
         from backend.services.review_consolidation.conflicts import (
             check_image_evidence,
             evidence_from_task,
@@ -502,10 +592,15 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
     返回 action_checklist；同时就地更新 report（schema_version=2）。
     """
     rows = ctx.rows or p0_rows(ctx)
+    has_e001 = task_has_e001(ctx.todos, ctx.findings)
+    if not has_e001:
+        rows, filtered = filter_non_e001_seal_rows(rows)
+        if filtered:
+            ctx.stats["e001_filtered"] = ctx.stats.get("e001_filtered", 0) + filtered
 
     # 严重度判定表（doc 33 的 3.3）：原子化 / 规则切分的行已在 reconcile_step 里按表定过级；
     # 这里只补兜底生成的行（stage1 失败时 ctx.rows 为空，P0 行是上面这一句才生成的）
-    stats = _severity_table_step(rows, only_new=True)
+    stats = _severity_table_step(rows, only_new=True, ignore_seal_terms=not has_e001)
     if stats:
         ctx.stats["severity_table"] = stats
 

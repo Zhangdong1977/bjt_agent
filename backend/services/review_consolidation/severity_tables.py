@@ -363,11 +363,26 @@ def table_for(rule_code: Any, check_item: Any) -> Optional[SeverityTable]:
     return _COMPILED[rule][name] if name else None
 
 
-def match_symptom(table: SeverityTable, text_value: Any) -> Symptom:
+_SEAL_CRITICAL_TERMS = frozenset({
+    "未按要求签署",
+    "未按要求盖章",
+    "未加盖",
+    "未签章",
+    "未签字",
+})
+
+
+def match_symptom(
+    table: SeverityTable,
+    text_value: Any,
+    *,
+    ignore_seal_terms: bool = False,
+) -> Symptom:
     """文本按顺序匹配判定表的第一条 symptom.
 
     匹配文本 = 清单行的标题 + 问题 + 引用（调用方拼好传入），去掉 markdown 强调标记。
     处在否定语境里的命中不算（见 _is_negated）：一条 symptom 的全部命中都被否定，就当它没命中。
+    ignore_seal_terms=True（任务未勾选 E001）时，跳过签字/盖章类触发词。
     表里最后一个 symptom 是兜底行（没有 match），所以总有返回。
     """
     blob = re.sub(r"[\*`_]+", "", str(text_value or ""))
@@ -375,6 +390,8 @@ def match_symptom(table: SeverityTable, text_value: Any) -> Symptom:
         if pattern is None:
             return s
         for m in pattern.finditer(blob):
+            if ignore_seal_terms and m.group(0) in _SEAL_CRITICAL_TERMS:
+                continue
             if not _is_negated(blob, m.start(), m.group(0)):
                 return s
     return table.symptoms[-1][0]                  # 理论上到不了：兜底行总在最后
@@ -388,6 +405,7 @@ def resolve_severity(
     title: Any = None,
     problem: Any = None,
     source_quote: Any = None,
+    ignore_seal_terms: bool = False,
 ) -> dict:
     """按判定表给一条清单行定级；没有表返回 {source: None}（维持现状）.
 
@@ -404,7 +422,7 @@ def resolve_severity(
     table = table_for(rule_code, check_item)
     if table is None:
         return {"matched": None, "level": None, "source": None}
-    s = match_symptom(table, text_value)
+    s = match_symptom(table, text_value, ignore_seal_terms=ignore_seal_terms)
     if is_compliant_statement(title, problem, source_quote):
         return {
             "matched": s,
