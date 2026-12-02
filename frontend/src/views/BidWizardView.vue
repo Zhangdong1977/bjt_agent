@@ -10,6 +10,11 @@ import {
   createWizard,
   deleteWizard,
   estimateIndexCost,
+  estimateReviewTask,
+  createReviewTask,
+  estimateReviewContinue,
+  createReviewContinueTask,
+  generateCapabilityMap as apiGenerateCapability,
   generateQuestionnaire,
   generateQuestionnaireRound,
   generateSpec,
@@ -34,6 +39,7 @@ import {
   rollbackSpec as apiRollbackSpec,
   reindexMaterial as apiReindexMaterial,
   reviseSpec as apiReviseSpec,
+  saveCapability as apiSaveCapability,
   saveRequirements as apiSaveRequirements,
   saveSpec as apiSaveSpec,
   updateWizardStage,
@@ -44,13 +50,31 @@ import {
   GENERATION_WORD_COUNT_MAX,
   GENERATION_WORD_COUNT_MIN,
   GENERATION_WORD_COUNT_PRESETS,
+  GENERATION_OUTLINE_DEPTH_CHOICES,
+  OUTLINE_DEPTH_DEFAULT,
+  OUTLINE_MAX_NODES,
+  SPEC_ARTICLE_COUNT_MAX,
+  SPEC_ARTICLE_COUNT_MIN,
+  SPEC_CHARTS_MAX,
+  SPEC_LEVEL_MAX,
+  SPEC_SUMMARY_MAX_CHARS,
+  SPEC_TEXT_COUNT_MAX,
+  SPEC_TEXT_COUNT_MIN,
+  SPEC_TITLE_MAX_CHARS,
   type GenerationOptions,
   type GenerationPart,
+  type CapabilityStance,
+  type CapabilityConfidence,
   type Wizard,
+  type WizardCapabilityItem,
+  type WizardStyleCard,
+  type WizardDocCheck,
+  type WizardFigStats,
   type WizardListItem,
   type WizardMaterial,
   type WizardQaHistoryItem,
   type WizardQuestion,
+  type WizardScoreCoverage,
   type WizardSection,
   type WizardSpecNode,
   type WizardWritingTask,
@@ -59,15 +83,20 @@ import {
 import { documentsApi, projectsApi } from "@/api/client";
 import type { Document } from "@/types";
 import { useVstoBridge } from "@/composables/useVstoBridge";
+import { useAuthStore } from "@/stores/auth";
 import { useBillingStore } from "@/stores/billing";
-import { prepareChartAssets, splitMermaidFences } from "@/utils/chartAssets";
+import { prepareChartAssets, splitMermaidFences, svgToDataUrl } from "@/utils/chartAssets";
 import { renderMarkdown } from "@/utils/markdown";
+import { isLegacyOfficeFilename, partitionLegacyFiles } from "@/utils/uploadValidation";
 import StatusDot from "@/components/StatusDot.vue";
+import RechargeEntry from "@/components/billing/RechargeEntry.vue";
+import { notifyInsufficientBalance, openRecharge } from "@/components/billing/recharge";
 import logoUrl from "@/assets/images/ui/common-logo-black.png";
 import iconWallet from "@/assets/images/ui/metric-icon-wallet.png";
 import iconPoints from "@/assets/images/ui/metric-icon-points.png";
 
 const bridge = useVstoBridge();
+const authStore = useAuthStore();
 const billingStore = useBillingStore();
 
 function formatMetric(value: number) {
@@ -78,6 +107,45 @@ function formatMetric(value: number) {
 function refreshWallet() {
   void billingStore.fetchWallet().catch(() => undefined);
 }
+
+/** 未充值用户进入向导时的一次性说明（2026-11-29 用户决策：付费墙后移到「生成大纲」）。
+ *  同一账号只提示一次，记在 localStorage；余额 > 0 的用户不提示。 */
+const FREE_TRIAL_NOTICE_KEY = "bjt.bidWizard.freeTrialNotice.v1";
+
+async function notifyFreeTrialOnce() {
+  try {
+    await billingStore.fetchWallet();
+  } catch {
+    return; // 钱包读不到就不提示，不影响向导
+  }
+  if (view.value !== "wizard" || (billingStore.wallet?.total_balance_points ?? 0) > 0) return;
+  const userId = authStore.user?.id || "";
+  const key = userId ? `${FREE_TRIAL_NOTICE_KEY}:${userId}` : FREE_TRIAL_NOTICE_KEY;
+  let seen = false;
+  try {
+    seen = localStorage.getItem(key) === "1";
+  } catch {
+    /* 隐私模式等场景忽略 */
+  }
+  if (seen) return;
+  try {
+    localStorage.setItem(key, "1");
+  } catch {
+    /* ignore */
+  }
+  Modal.info({
+    title: "免费试用说明",
+    content:
+      "解读招标文件与需求问卷可免费试用；生成编写大纲起需要消耗点数。" +
+      "免费试用每个自然日有次数上限，用完后充值即可继续。",
+    okText: "我知道了",
+  });
+}
+
+/** 钱包已读且可用点数 ≤ 0：大纲阶段在按钮旁常驻一行「需要点数 + 去充值」。 */
+const zeroBalance = computed(
+  () => billingStore.wallet !== null && billingStore.wallet.total_balance_points <= 0,
+);
 
 // ---- 文档连接三态（与暗标检查页 hero 卡同语义）：ready / busy（连接中）/ disconnected ----
 // useVstoBridge 只在收到 bjt.vsto.context 时置 contextReady，没有"连接中"与"超时"概念；
@@ -133,12 +201,33 @@ function sectionBookmarks(nodeId: string): { start: string; end: string } {
   return { start: `AIWIZ_${safe}_S`, end: `AIWIZ_${safe}_E` };
 }
 
-const STAGES: { key: WizardStage; title: string; hint: string }[] = [
-  { key: "material", title: "素材准备", hint: "上传招标文件与公司素材，AI 自动分段索引" },
-  { key: "requirement", title: "需求确认", hint: "AI 提问挖掘编写需求，可采纳素材建议答案" },
-  { key: "outline", title: "编写大纲", hint: "目录＋每章摘要＋图表规划，可手工或 AI 修改" },
-  { key: "writing", title: "逐章撰写", hint: "逐章生成并写入 Word，每章可单独撤销/重生成" },
+const STAGES: { key: WizardStage; title: string; hint: string; guide: string }[] = [
+  {
+    key: "material",
+    title: "素材准备",
+    hint: "上传招标文件与公司素材，AI 自动分段索引",
+    guide: "推荐顺序：① 上传招标文件（必传）→ ② AI 解读招标要素 → ③ 按建议补齐公司素材。素材越全，后续写得越准。",
+  },
+  {
+    key: "requirement",
+    title: "需求确认",
+    hint: "AI 提问挖掘编写需求，可采纳素材建议答案",
+    guide: "从上到下依次确认：① 生成要求（字数必填*）→ ② 需求问答 → ③ 应答口径 → ④ 额外需求，然后点「下一步：编写大纲」。",
+  },
+  {
+    key: "outline",
+    title: "编写大纲",
+    hint: "目录＋每章摘要＋图表规划，可手工或 AI 修改",
+    guide: "先生成大纲（可选目录层数，默认 4 级），再按需调整（拖拽排序 / 编辑摘要 / AI 一句话修改）。确认后进入撰写——确认前可反复调整，撰写中修改大纲需重新生成对应章。",
+  },
+  {
+    key: "writing",
+    title: "逐章撰写",
+    hint: "逐章生成并写入 Word，每章可单独撤销/重生成",
+    guide: "点「开始撰写」全文云端生成（先在 Word 中点好插入位置）→ 推荐先 AI 审读优化 → 统一写入 Word；机检不合格项自动修复。",
+  },
 ];
+const STEP_WORDS = ["一", "二", "三", "四"];
 const stageIndexOf: Record<string, number> = { material: 0, requirement: 1, outline: 2, writing: 3 };
 const STAGE_TITLES: Record<string, string> = Object.fromEntries(
   STAGES.map((stage) => [stage.key, stage.title]),
@@ -153,6 +242,8 @@ const busy = ref(""); // 当前阻塞交互的操作名（按钮态）
 // =============================================================== 项目列表（§4.0 入口）
 
 const view = ref<"list" | "wizard">("list");
+/** 完整操作指引面板开关（2026-10-25：用户要完整操作指引——hero 常驻入口，随时可看）。 */
+const showGuide = ref(false);
 const projectList = ref<{ active: WizardListItem[]; archived: WizardListItem[] } | null>(null);
 const newListName = ref("");
 const archivedExpanded = ref(false);
@@ -193,6 +284,8 @@ async function enterWizard(wizardId: string) {
   startMaterialPoll();
   if (wizard.value.stage === "writing") await resumeWriting();
   void scrollQaThreadToBottom();
+  // 零余额用户：进来说明一次「解读与问卷免费、生成大纲要点数」（同账号只提示一次）
+  void notifyFreeTrialOnce();
 }
 
 function onCreateProject() {
@@ -308,7 +401,11 @@ async function withBusy(name: string, action: () => Promise<void>): Promise<bool
     await action();
     return true;
   } catch (error) {
-    pageError.value = friendlyError(error, "操作失败，请稍后重试");
+    // 402 计费闸门弹「点数余额不足」提示框（含去充值入口），覆盖撰写/重生成/审读/问答等
+    // 所有经 withBusy 的计费提交；其余错误维持页面文案
+    if (!notifyInsufficientBalance(error, "点数余额不足，无法发起任务。")) {
+      pageError.value = friendlyError(error, "操作失败，请稍后重试");
+    }
     return false;
   } finally {
     busy.value = "";
@@ -331,6 +428,8 @@ const bridgeStateText = computed(() => {
 async function gotoStage(index: number) {
   if (!wizard.value || busy.value) return;
   if (index === stageIndex.value) return;
+  // 素材未解析完不允许前进到需求确认（2026-10-24 用户反馈）：进途任务只等不拦
+  if (stageIndex.value === 0 && index > 0 && requirementGateText.value) return;
   if (index > stageIndex.value && index >= 3 && !wizard.value.spec_confirmed_at) return;
   await withBusy("stage", async () => {
     wizard.value = await updateWizardStage(wizard.value!.id, STAGES[index].key);
@@ -343,6 +442,7 @@ const tenderDocs = ref<Document[]>([]);
 const materials = ref<WizardMaterial[]>([]);
 const tenderUploading = ref(false);
 const materialUploading = ref(false);
+const uploadProgressText = ref("");
 let materialPollTimer: ReturnType<typeof setInterval> | null = null;
 let tenderPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -423,11 +523,20 @@ function onUploadTender(event: Event) {
   const files = Array.from(input.files || []);
   input.value = "";
   if (!files.length || !wizard.value) return;
+  // 旧版 .doc/.xls 拦截（后端解析必败）：出队提示，其余文件继续
+  const { accepted, warnings } = partitionLegacyFiles(files);
+  if (warnings.length) {
+    Modal.warning({
+      title: "已跳过旧版格式文件",
+      content: warnings.join("") + (accepted.length ? `其余 ${accepted.length} 份继续上传。` : ""),
+    });
+  }
+  if (!accepted.length) return;
   void withBusy("tender", async () => {
     // 支持多份（正文 + 补遗/澄清等）：逐份上传；任一文件变化后端清空旧解读
     tenderUploading.value = true;
     try {
-      for (const file of files) {
+      for (const file of accepted) {
         await apiUploadTender(wizard.value!.id, file);
       }
       await Promise.all([refreshWizard(), loadTenderDoc()]);
@@ -445,15 +554,68 @@ function onDeleteTenderDocument(documentId: string) {
   });
 }
 
+/** 批量上传素材（2026-10-23 修复）：单份失败不中断整批；409（活跃计费任务满——
+ *  素材索引任务实测 5-45s 结算）按退避重试；402 余额不足或 409 重试耗尽则终止整批。
+ *  此前串行循环遇 409 直接抛出且跳过列表刷新，导致 24 份传成功 5 份界面却毫无显示。 */
+async function uploadMaterialsResilient(
+  files: File[],
+  category: string | null,
+  onProgress?: (done: number, total: number) => void,
+): Promise<{ uploaded: WizardMaterial[]; failed: { name: string; reason: string }[]; abortedReason?: string }> {
+  const uploaded: WizardMaterial[] = [];
+  const failed: { name: string; reason: string }[] = [];
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        uploaded.push((await apiUploadMaterial(wizard.value!.id, file, category)) as WizardMaterial);
+        break;
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        const reason = friendlyError(error, "上传失败");
+        if (status === 402) {
+          // 弹「点数余额不足」提示框（一键去充值）；abortedReason 仍带回页面说明中止原因
+          notifyInsufficientBalance(error, "点数余额不足，已中止剩余素材上传。");
+          return { uploaded, failed, abortedReason: reason };
+        }
+        if (status === 409) {
+          if (attempt >= 8) {
+            return {
+              uploaded,
+              failed,
+              abortedReason: "素材索引任务并发已达上限且持续未释放，已上传的素材不受影响，请稍等一分钟再继续上传剩余素材",
+            };
+          }
+          await new Promise((resolve) => setTimeout(resolve, 3000 + attempt * 2000));
+          continue;
+        }
+        failed.push({ name: file.name, reason });
+        break;
+      }
+    }
+    onProgress?.(index + 1, files.length);
+  }
+  return { uploaded, failed };
+}
+
 function onUploadMaterials(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = Array.from(input.files || []);
   input.value = "";
   if (!files.length || !wizard.value) return;
+  // 旧版 .doc/.xls 拦截：与招标文件同口径，出队提示、其余继续（不计入预估与计费确认）
+  const { accepted, warnings } = partitionLegacyFiles(files);
+  if (warnings.length) {
+    Modal.warning({
+      title: "已跳过旧版格式文件",
+      content: warnings.join(""),
+    });
+  }
+  if (!accepted.length) return;
   void withBusy("material", async () => {
     // 上传前预估确认（决策 17a）：token 量级 + 约点数，实际按用量计费
     const estimate = await estimateIndexCost(
-      files.reduce((sum, file) => sum + file.size, 0),
+      accepted.reduce((sum, file) => sum + file.size, 0),
     ).catch(() => null);
     let costText = "按实际用量计费";
     if (estimate) {
@@ -463,7 +625,7 @@ function onUploadMaterials(event: Event) {
     const confirmed = await new Promise<boolean>((resolve) => {
       Modal.confirm({
         title: "确认上传素材？",
-        content: `已选 ${files.length} 份素材，${costText}（上传后自动建立索引，费用计入账户）`,
+        content: `已选 ${accepted.length} 份素材，${costText}（上传后自动建立索引，费用计入账户）`,
         okText: "上传并索引",
         cancelText: "取消",
         onOk: () => resolve(true),
@@ -472,14 +634,22 @@ function onUploadMaterials(event: Event) {
     });
     if (!confirmed) return;
     materialUploading.value = true;
-    try {
-      for (const file of files) {
-        await apiUploadMaterial(wizard.value!.id, file, localCategory.value || null);
-      }
-      await Promise.all([refreshWizard(), loadMaterials()]);
-      startMaterialPoll();
-    } finally {
+    const outcome = await uploadMaterialsResilient(accepted, localCategory.value || null, (done, total) => {
+      uploadProgressText.value = `上传中 ${done}/${total}…`;
+    }).finally(() => {
       materialUploading.value = false;
+      uploadProgressText.value = "";
+    });
+    // 无论整批结果如何，已成功的素材必须立即显示：列表刷新与轮询不再被异常跳过
+    await Promise.all([refreshWizard(), loadMaterials()]);
+    startMaterialPoll();
+    if (outcome.abortedReason) {
+      pageError.value = outcome.abortedReason;
+    } else if (outcome.failed.length) {
+      Modal.warning({
+        title: "部分素材上传失败",
+        content: `已上传 ${outcome.uploaded.length}/${accepted.length} 份，失败 ${outcome.failed.length} 份（可稍后重试）：${outcome.failed.map((item) => item.name).join("、")}`,
+      });
     }
   });
 }
@@ -565,8 +735,18 @@ function onUploadFromClient() {
     clientError.value = "所选素材缺少本机文件路径，无法上传；请刷新列表后重新勾选";
     return;
   }
+  // 客户端素材库可能存有旧版 .doc/.xls（桥只回文件名没有 File 对象，按扩展名拦截）
+  const legacyItems = picked.filter((item) =>
+    isLegacyOfficeFilename(item.original_filename || item.url || ""),
+  );
+  const uploadable = picked.filter((item) => !legacyItems.includes(item));
+  if (!uploadable.length) {
+    clientError.value = "所选素材均为旧版 .doc/.xls 格式，暂不支持解析；请先在 Office 中另存为 .docx/.xlsx 后再选取。";
+    return;
+  }
   const skipped = clientChecked.value.size - picked.length;
-  const items = picked.map((item) => ({
+  const legacySkipped = legacyItems.length;
+  const items = uploadable.map((item) => ({
     id: String(item.id),
     url: item.url!,
     filename: item.original_filename || (item.url || "").split(/[\\/]/).pop() || String(item.id),
@@ -575,7 +755,7 @@ function onUploadFromClient() {
   // 桥列表无文件大小，无法按字节预估（决策 17a 的预估弹窗退化为通用文案）
   Modal.confirm({
     title: "上传所选客户端素材？",
-    content: `已选 ${items.length} 份素材${skipped ? `（另 ${skipped} 份缺少本机路径已跳过）` : ""}，上传后自动建立索引（按实际用量计费，费用计入账户）`,
+    content: `已选 ${items.length} 份素材${skipped ? `（另 ${skipped} 份缺少本机路径已跳过）` : ""}${legacySkipped ? `（另 ${legacySkipped} 份旧版 .doc/.xls 已跳过）` : ""}，上传后自动建立索引（按实际用量计费，费用计入账户）`,
     okText: "上传并索引",
     cancelText: "取消",
     onOk: () =>
@@ -702,6 +882,18 @@ const stageLive = computed(() => {
   return Boolean(busy.value);
 });
 
+/** 进入需求确认的门槛（2026-10-24 用户反馈）：招标文件解析完 + 素材池无解析/索引进途。
+ *  失败不阻断（进步骤二仍可重试索引）；返回空串=放行，非空=按钮禁用文案。 */
+const requirementGateText = computed(() => {
+  if (!tenderReady.value) return "等待招标文件解析…";
+  const parsing = materials.value.filter(
+    (item) => item.doc_status === "pending" || item.doc_status === "parsing",
+  ).length;
+  if (parsing) return `素材解析中（${parsing} 份）…`;
+  if (indexSummary.value.indexing > 0) return `素材索引中（${indexSummary.value.indexing} 份）…`;
+  return "";
+});
+
 /** AI 招标解读（§4.2：解读后驱动用户补素材）。 */
 interface SuggestedMaterial {
   name: string;
@@ -737,7 +929,35 @@ function analysisStrings(field: string): string[] {
 }
 const analysisRequirements = computed(() => analysisStrings("tender_requirements"));
 const analysisScoring = computed(() => analysisStrings("scoring_criteria"));
-const analysisRejection = computed(() => analysisStrings("rejection_items"));
+/** 废标/否决条款（批次五 E4）：结构化 {title, requirement} 两行展示；存量平铺字符串兼容为 title-only。 */
+const analysisRejection = computed<{ title: string; requirement: string }[]>(() => {
+  const raw = analysis.value?.rejection_items;
+  if (!Array.isArray(raw)) return [];
+  return (raw as unknown[])
+    .map((item) => {
+      if (item && typeof item === "object") {
+        const record = item as Record<string, unknown>;
+        return { title: String(record.title || "").trim(), requirement: String(record.requirement || "").trim() };
+      }
+      return { title: String(item || "").trim(), requirement: "" };
+    })
+    .filter((item) => item.title)
+    .slice(0, 50);
+});
+/** 评分台账（23 号 O2）：结构化得分点 {title, weight, criteria}——旧向导/无评分办法时为空（模板自动隐藏）。 */
+const analysisScoringItems = computed<{ title: string; weight?: string; criteria?: string; isBusiness?: boolean }[]>(() => {
+  const raw = analysis.value?.scoring_items;
+  if (!Array.isArray(raw)) return [];
+  return (raw as Record<string, unknown>[])
+    .filter((item) => item && typeof item === "object" && typeof item.title === "string" && item.title.trim())
+    .map((item) => ({
+      title: String(item.title).trim(),
+      weight: typeof item.weight === "string" ? item.weight.trim() : "",
+      criteria: typeof item.criteria === "string" ? item.criteria.trim() : "",
+      isBusiness: item.is_business === true,
+    }))
+    .slice(0, 30);
+});
 const suggestedMaterials = computed<SuggestedMaterial[]>(() => {
   const raw = analysis.value?.suggested_materials;
   if (!Array.isArray(raw)) return [];
@@ -765,12 +985,21 @@ const savedAtText = ref(""); // 本会话最近一次保存作答的时刻（HH:
 const followupSkipNotice = ref("");
 
 // ---- 生成要求（决策 38-42）：编写需求里固定的三项硬约束，随「保存作答」一并保存；字数在进入编写大纲时必填 ----
-const GEN_PART_ORDER: GenerationPart[] = ["business", "technical"];
-const GEN_PART_LABELS: Record<GenerationPart, string> = { business: "商务部分", technical: "技术部分" };
-const genOptions = reactive<{ parts: GenerationPart[]; word_count: number | null; charts: boolean }>({
+// 2026-10-23 产品要求：屏蔽商务应标编写——生成内容固定为技术部分（后端 schema/normalize 双侧同步收敛，此处只做固定展示）
+const GEN_TECHNICAL_ONLY = "技术应标书（当前版本仅提供技术应标部分的编写）";
+// 2026-10-24 用户反馈：废弃纯 mermaid 制图——图表引擎固定 bidfig（后端 schema/normalize 同步收敛存量 mermaid）
+const genOptions = reactive<{
+  parts: GenerationPart[];
+  word_count: number | null;
+  charts: boolean;
+  fig_mode: "bidfig";
+  outline_depth: number;
+}>({
   parts: ["technical"],
   word_count: null,
   charts: true,
+  fig_mode: "bidfig",
+  outline_depth: OUTLINE_DEPTH_DEFAULT,
 });
 const genWordInput = ref<number | "">(""); // type=number 输入框原值（"" = 未填）
 const genWordInputEl = ref<HTMLInputElement | null>(null);
@@ -791,28 +1020,23 @@ function savedGenerationOptions(): GenerationOptions | null {
   return saved && typeof saved === "object" ? saved : null;
 }
 
-/** 从向导恢复生成要求草稿（进入向导 / 保存后与后端规范化结果对齐）；无已存值回默认：仅技术、未填字数、配图。 */
+/** 从向导恢复生成要求草稿（进入向导 / 保存后与后端规范化结果对齐）；无已存值回默认：仅技术、未填字数、配图。
+ *  parts 固定技术（2026-10-23 商务屏蔽）；fig_mode 固定 bidfig（2026-10-24 废弃 mermaid）——
+ *  均由后端收敛存量数据，前端不展示、不参与脏比对。 */
 function loadGenerationOptionsFromWizard() {
   const saved = savedGenerationOptions();
-  genOptions.parts = saved?.parts?.length ? sortParts(saved.parts) : ["technical"];
+  genOptions.parts = ["technical"];
   genOptions.word_count = typeof saved?.word_count === "number" ? saved.word_count : null;
   genOptions.charts = saved ? saved.charts !== false : true;
+  genOptions.fig_mode = "bidfig";
+  // 目录层数（2026-11-19）：存量数据无该字段=默认 4；越界值后端也会收敛，这里同步回退
+  genOptions.outline_depth = (GENERATION_OUTLINE_DEPTH_CHOICES as readonly number[]).includes(
+    saved?.outline_depth as number,
+  )
+    ? (saved!.outline_depth as number)
+    : OUTLINE_DEPTH_DEFAULT;
   genWordInput.value = genOptions.word_count ?? "";
   genOptionsError.value = "";
-}
-
-/** parts 固定顺序（商务、技术），与后端去重保序的结果可逐项比对，避免假"未保存"。 */
-function sortParts(parts: GenerationPart[]): GenerationPart[] {
-  return GEN_PART_ORDER.filter((part) => parts.includes(part));
-}
-
-function togglePart(part: GenerationPart) {
-  if (genOptions.parts.includes(part)) {
-    if (genOptions.parts.length === 1) return; // 至少勾一（决策 39）：最后一项不可取消
-    genOptions.parts = genOptions.parts.filter((item) => item !== part);
-  } else {
-    genOptions.parts = sortParts([...genOptions.parts, part]);
-  }
 }
 
 function onGenWordInput() {
@@ -840,16 +1064,19 @@ const genOptionsPayload = computed<GenerationOptions>(() => ({
   parts: [...genOptions.parts],
   word_count: genOptions.word_count,
   charts: genOptions.charts,
+  fig_mode: genOptions.fig_mode,
+  outline_depth: genOptions.outline_depth,
 }));
 
 const hasUnsavedGenOptions = computed(() => {
   const saved = savedGenerationOptions();
   const draft = genOptionsPayload.value;
   if (!saved) {
-    return draft.parts.join() !== "technical" || draft.word_count != null || draft.charts !== true;
+    return draft.word_count != null || draft.charts !== true;
   }
+  // parts/fig_mode 已固定（商务屏蔽、mermaid 废弃）；outline_depth 归步骤三所有（2026-11-19 用户定位），
+  // 步骤二无入口不会改动，不参与脏比对（payload 仍携带当前值回传，防整体覆盖时被重置）
   return (
-    sortParts(saved.parts || []).join() !== draft.parts.join() ||
     (saved.word_count ?? null) !== draft.word_count ||
     (saved.charts !== false) !== draft.charts
   );
@@ -1042,6 +1269,163 @@ function onEnterOutline() {
   });
 }
 
+// ---- 应答口径（23 号 O3）+ 口径卡（O4）：AI 建议三态口径，逐条确认后注入大纲/撰写 ----
+
+const capabilityItems = ref<WizardCapabilityItem[]>([]);
+const styleCardDraft = ref<WizardStyleCard>({
+  company_name: "",
+  project_short_name: "",
+  self_reference: "我司",
+  forbidden_words: [],
+  notes: "",
+});
+/** 禁用词编辑框（逗号/顿号分隔）与数组互转。 */
+const forbiddenWordsText = computed({
+  get: () => (styleCardDraft.value.forbidden_words || []).join("、"),
+  set: (value: string) => {
+    styleCardDraft.value.forbidden_words = value
+      .split(/[,，、;；\s]+/)
+      .map((word) => word.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+  },
+});
+const STANCE_LABELS: Record<CapabilityStance, string> = {
+  existing: "现有已实现",
+  build: "本项目建设",
+  confirm: "待确认",
+};
+/** 三态口径悬停短解（2026-11-19 用户反馈：选项含义与选中后果要让用户知道）；完整说明见卡片内展开块。 */
+const STANCE_HINTS: Record<CapabilityStance, string> = {
+  existing: "正文写「本系统已实现」并须引用素材真实依据；没有依据硬选有虚假应标风险（废标/履约纠纷），机检会持续提示",
+  build: "正文写「本项目建设内容」并给出实施与交付安排；中标后即合同义务，需评估实施成本与工期",
+  confirm: "正文不写具体能力参数，交稿安全不虚构；带风险的条目开标前必须回来拍板，机检会提示",
+};
+/** 口径说明展开块（默认收起，一行入口不占屏）。 */
+const capHelpExpanded = ref(false);
+const CONFIDENCE_LABELS: Record<CapabilityConfidence, string> = {
+  high: "高置信",
+  medium: "中置信",
+  low: "低置信",
+};
+const CAP_CONFIDENCE_RANK: Record<CapabilityConfidence, number> = { low: 0, medium: 1, high: 2 };
+
+/** 需拍板判定（口径确认项，2026-11-19）：待确认态/低置信/无据 existing/带风险注记。
+ * 分区在生成、载入、保存时快照冻结——编辑中改判不挪卡片（点一下 radio 行就跳区会很乱），
+ * 下一次 sync（保存回填/重新生成）才重算分区。 */
+const capDecisionIdx = ref<Set<number>>(new Set());
+const capLowRiskExpanded = ref(false);
+function capNeedsDecision(item: WizardCapabilityItem): boolean {
+  return (
+    item.stance === "confirm" ||
+    item.confidence === "low" ||
+    (item.stance === "existing" && !item.evidence) ||
+    Boolean(item.risk_note)
+  );
+}
+function refreshCapZones() {
+  capDecisionIdx.value = new Set(
+    capabilityItems.value.map((item, idx) => (capNeedsDecision(item) ? idx : -1)).filter((idx) => idx >= 0),
+  );
+  capLowRiskExpanded.value = false;
+}
+/** 需拍板行：风险注记优先、置信度低在前，同序保持 AI 原始重要度序。 */
+const capDecisionRows = computed(() =>
+  capabilityItems.value
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ idx }) => capDecisionIdx.value.has(idx))
+    .sort((a, b) => {
+      const key = (row: { item: WizardCapabilityItem }) =>
+        (row.item.risk_note ? 0 : 10) + (CAP_CONFIDENCE_RANK[row.item.confidence || "medium"] ?? 1);
+      return key(a) - key(b) || a.idx - b.idx;
+    })
+    .map(({ item }) => item),
+);
+const capLowRiskRows = computed(() =>
+  capabilityItems.value.filter((_, idx) => !capDecisionIdx.value.has(idx)),
+);
+
+/** 复制口径确认问题（贴到微信/钉钉发给确认人，线下拍板后回来改判）。 */
+async function copyCapabilityQuestion(item: WizardCapabilityItem) {
+  const lines = [`【应标口径确认】${item.title}`];
+  if (item.confirm_question) lines.push(item.confirm_question);
+  if (item.evidence_needed) lines.push(`需补证据（可改判「现有已实现」）：${item.evidence_needed}`);
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    pushLog("ok", "确认问题已复制——可粘贴到微信/钉钉发给确认人");
+  } catch (error) {
+    pageError.value = friendlyError(error, "复制失败，请手动选择文本复制");
+  }
+}
+
+/** 把已存 requirements 里的口径数据同步进本地编辑态（进入阶段/生成后调用）。 */
+function syncCapabilityFromWizard() {
+  const requirements = wizard.value?.requirements || null;
+  const stored = requirements?.capability_map;
+  capabilityItems.value = Array.isArray(stored)
+    ? stored.map((item) => ({ ...item, stance: item.stance || "confirm" }))
+    : [];
+  const card = requirements?.style_card;
+  styleCardDraft.value = card
+    ? { ...card, forbidden_words: [...(card.forbidden_words || [])] }
+    : { company_name: "", project_short_name: "", self_reference: "我司", forbidden_words: [], notes: "" };
+  refreshCapZones();
+}
+
+/** 已保存并注入下游（confirmed 条目存在）——展示「已保存」提示的依据。 */
+const capabilitySaved = computed(() => {
+  const stored = wizard.value?.requirements?.capability_map;
+  return Array.isArray(stored) && stored.some((item) => item.confirmed);
+});
+
+function onGenerateCapability() {
+  if (!wizard.value || busy.value) return;
+  const run = () =>
+    void withBusy("capability", async () => {
+      // 同步接口：返回的 wizard 已带最新建议——必须回填，否则本地还是旧 requirements、
+      // 选项列表不显示（2026-10-24 用户反馈：要点进后续阶段再跳回才看到）
+      wizard.value = await apiGenerateCapability(wizard.value!.id);
+      syncCapabilityFromWizard();
+      pushLog("ok", "AI 口径建议已生成——逐条确认后点「保存口径」");
+    });
+  if (capabilityItems.value.length) {
+    Modal.confirm({
+      title: "重新生成口径建议？",
+      content: "会覆盖当前列表里未保存的改动（已保存的口径在重新生成并保存前不受影响）。",
+      okText: "重新生成",
+      cancelText: "取消",
+      onOk: run,
+    });
+    return;
+  }
+  run();
+}
+
+function onSaveCapability() {
+  if (!wizard.value || busy.value || !capabilityItems.value.length) return;
+  void withBusy("capabilitySave", async () => {
+    // 回填保存后的 wizard（含 spec_stale 等最新状态）
+    wizard.value = await apiSaveCapability(wizard.value!.id, {
+      items: capabilityItems.value.map((item) => ({
+        title: item.title,
+        requirement: item.requirement || "",
+        stance: item.stance,
+        evidence: item.evidence || "",
+        // 决策包随保存透传——丢了会让已拍板卡片退回裸三态（后端归一同样透传）
+        confidence: item.confidence || "medium",
+        confirm_question: item.confirm_question || "",
+        confirm_owner: item.confirm_owner || "",
+        evidence_needed: item.evidence_needed || "",
+        risk_note: item.risk_note || "",
+        note: item.note || "",
+      })),
+      style_card: styleCardDraft.value,
+    });
+    syncCapabilityFromWizard();
+    pushLog("ok", "应答口径已保存——将注入大纲与章节撰写；已生成的大纲会标记为基于旧需求");
+  });
+}
+
 // ---- 补充素材 + 再次检查（反馈⑭）：就地上传；触发的问题关闭，其余问答保留 ----
 
 const supplementInput = ref<HTMLInputElement | null>(null);
@@ -1051,14 +1435,31 @@ const supplementMaterialIds = ref<string[]>([]); // 本次会话补充上传的�
 const supplementBindings = ref<Record<string, string[]>>({}); // 问题 id → 本次会话为该问题补充的素材 id（反馈⑲：进度就地显示在问题卡下方）
 const reqActionError = ref(""); // 就近展示（页顶 pageError 在任务面板里易滚出视野，反馈⑨教训）
 
-/** 素材行状态灯（替代 Tag 色块）：解析/索引中呼吸，失败红，已索引绿。 */
-function materialStatus(item: WizardMaterial): { tone: "running" | "waiting" | "done" | "error"; text: string } {
+/** 素材「部分索引」说明（33 号 §1.3）：索引到单素材上限即停，其后内容未参与生成。
+ *  后端零迁移——index_status 仍是 indexed，只把说明写进 index_error，并以固定前缀开头
+ *  （与后端 MATERIAL_TRUNCATED_PREFIX 一致）；其余 index_error（解析/索引失败）不走此判定。 */
+const MATERIAL_TRUNCATED_PREFIX = "已索引前";
+
+function materialTruncationNote(item: WizardMaterial): string | null {
+  const message = String(item.index_error || "").trim();
+  return item.index_status === "indexed" && message.startsWith(MATERIAL_TRUNCATED_PREFIX)
+    ? message
+    : null;
+}
+
+function materialTruncationHint(item: WizardMaterial): string {
+  return `${materialTruncationNote(item) || ""}；建议拆分后分批上传（如按单位工程/章节拆成多份），让全部内容都进入索引。`;
+}
+
+/** 素材行状态灯（替代 Tag 色块）：解析/索引中呼吸，失败红，已索引绿，部分索引橙。 */
+function materialStatus(item: WizardMaterial): { tone: "running" | "waiting" | "done" | "error" | "todo"; text: string } {
   if (item.doc_status === "pending" || item.doc_status === "parsing") {
     return { tone: "running", text: item.doc_status === "pending" ? "排队解析" : "解析中" };
   }
   if (item.index_status === "indexing") return { tone: "running", text: "AI 索引中" };
   if (item.index_status === "pending") return { tone: "waiting", text: "排队索引" };
   if (item.index_status === "indexed") {
+    if (materialTruncationNote(item)) return { tone: "todo", text: "部分索引" };
     return { tone: "done", text: item.chunk_count ? `已索引（${item.chunk_count} 段）` : "已索引" };
   }
   return { tone: "error", text: "索引失败" };
@@ -1145,6 +1546,15 @@ function onSupplementFilesChange(event: Event) {
   const files = Array.from(input.files || []);
   input.value = "";
   if (!files.length || !wizard.value) return;
+  // 旧版 .doc/.xls 拦截：与素材准备阶段同口径，出队提示、其余继续
+  const { accepted, warnings } = partitionLegacyFiles(files);
+  if (warnings.length) {
+    Modal.warning({
+      title: "已跳过旧版格式文件",
+      content: warnings.join(""),
+    });
+  }
+  if (!accepted.length) return;
   const targetQuestion = supplementForQuestion.value
     ? questionnaire.value.find((item) => item.id === supplementForQuestion.value) || null
     : null;
@@ -1153,7 +1563,7 @@ function onSupplementFilesChange(event: Event) {
     try {
       // 上传前预估确认（决策 17a），与素材准备阶段同口径
       const estimate = await estimateIndexCost(
-        files.reduce((sum, file) => sum + file.size, 0),
+        accepted.reduce((sum, file) => sum + file.size, 0),
       ).catch(() => null);
       let costText = "按实际用量计费";
       if (estimate) {
@@ -1165,7 +1575,7 @@ function onSupplementFilesChange(event: Event) {
           title: "确认补充素材？",
           content: `${
             targetQuestion ? "上传后该问题关闭，其余问题与作答保留。" : "上传后素材自动建立索引。"
-          }已选 ${files.length} 份素材，${costText}（费用计入账户）。索引完成后点「再次检查」，AI 将基于新素材发起下一轮提问。`,
+          }已选 ${accepted.length} 份素材，${costText}（费用计入账户）。索引完成后点「再次检查」，AI 将基于新素材发起下一轮提问。`,
           okText: "上传并索引",
           cancelText: "取消",
           onOk: () => resolve(true),
@@ -1173,25 +1583,31 @@ function onSupplementFilesChange(event: Event) {
         });
       });
       if (!confirmed) return;
-      const createdIds: string[] = [];
-      for (const file of files) {
-        const created = await apiUploadMaterial(wizard.value!.id, file, null);
-        createdIds.push(created.id);
-        supplementMaterialIds.value.push(created.id);
-      }
+      const outcome = await uploadMaterialsResilient(accepted, null);
+      const createdIds = outcome.uploaded.map((item) => item.id);
+      supplementMaterialIds.value.push(...createdIds);
       if (targetQuestion) {
-        supplementBindings.value = {
-          ...supplementBindings.value,
-          [targetQuestion.id]: [...(supplementBindings.value[targetQuestion.id] || []), ...createdIds],
-        };
-        const draft = ensureAnswerDraft(targetQuestion);
-        draft.action = "supplemented";
-        draft.answer = "";
-      } else {
-        supplementInfo.value = files.map((file) => file.name).join("、");
+        if (createdIds.length) {
+          supplementBindings.value = {
+            ...supplementBindings.value,
+            [targetQuestion.id]: [...(supplementBindings.value[targetQuestion.id] || []), ...createdIds],
+          };
+          const draft = ensureAnswerDraft(targetQuestion);
+          draft.action = "supplemented";
+          draft.answer = "";
+        }
+      } else if (outcome.uploaded.length) {
+        supplementInfo.value = outcome.uploaded.map((item) => item.original_filename).join("、");
       }
+      // 与素材准备阶段同口径：已成功的素材必须显示，刷新与轮询不再被单份失败跳过
       await Promise.all([refreshWizard(), loadMaterials()]);
       startMaterialPoll();
+      const failNote = outcome.abortedReason
+        ? outcome.abortedReason
+        : outcome.failed.length
+          ? `已上传 ${outcome.uploaded.length}/${accepted.length} 份，失败 ${outcome.failed.length} 份（可稍后重试）：${outcome.failed.map((item) => item.name).join("、")}`
+          : "";
+      if (failNote) reqActionError.value = failNote;
     } catch (error) {
       reqActionError.value = friendlyError(error, "补充素材失败，请稍后重试");
     }
@@ -1314,10 +1730,33 @@ function onAskQuestion() {
   });
 }
 
+// 追问侧栏「采纳并入需求」的出错原因就近显示（33 号 §5.1：生产 43 次 POST /qa/adopt 400——
+// 问卷没保存就点采纳，报错却经 withBusy 跑到页顶、在窄任务面板里被挤出视野，6317157b 因此流失）
+const qaActionError = ref("");
+
+/** 问卷是否已保存过（与后端 /qa/adopt 的 400 条件一致：requirements 为空＝没保存过作答）。 */
+const questionnaireSaved = computed(() => wizard.value?.requirements != null);
+// 作答一保存成功，「请先保存作答」的就近提示即过时，立即撤掉
+watch(questionnaireSaved, (saved) => {
+  if (saved) qaActionError.value = "";
+});
+
 function onAdoptQaAnswer(item: WizardQaHistoryItem) {
   if (!wizard.value || item.adopted) return;
+  // 前置校验：没保存过作答时后端必 400——就近提示、不发请求
+  if (!questionnaireSaved.value) {
+    qaActionError.value = "请先保存作答：上方「生成要求/问卷」区点「保存作答」后，再来采纳这条问答。";
+    return;
+  }
+  qaActionError.value = "";
   void withBusy("qaAdopt", async () => {
-    wizard.value = await apiAdoptAnswer(wizard.value!.id, item.question, item.answer);
+    try {
+      wizard.value = await apiAdoptAnswer(wizard.value!.id, item.question, item.answer);
+    } catch (error) {
+      // 采纳失败就近显示（含「请先保存作答」类的 400），不再只依赖页顶 pageError
+      qaActionError.value = friendlyError(error, "采纳失败，请稍后重试");
+      throw error;
+    }
     item.adopted = true;
     loadQaHistoryFromWizard(); // 服务端已同步置 adopted，以其为准（刷新后一致）
   });
@@ -1335,6 +1774,19 @@ const specDirty = ref(false);
 const reviseInstruction = ref("");
 const collapsedUids = ref<Set<number>>(new Set());
 const openDetailUid = ref<number | null>(null);
+// 大纲区动作的出错原因就近显示（页顶 pageError 在窄任务面板里常滚出视野，反馈⑨教训）：
+// 保存/生成/AI 修改出错显示在工具栏下，确认大纲出错显示在「下一步」按钮上方
+const specActionError = ref("");
+const specErrorAt = ref<"toolbar" | "actions">("toolbar");
+// 生成/AI 修改的响应带回的超上限取舍说明（不落库，下一次大纲操作时清掉）
+const specNotice = ref("");
+const specAtLimit = computed(() => specNodes.value.length >= OUTLINE_MAX_NODES);
+const specLimitHint = `大纲最多 ${OUTLINE_MAX_NODES} 个章节（含子章节），请先删除或合并现有章节`;
+
+/** 「加子章」置灰的原因；空串=可加（已满额或已到最深层级）。 */
+function addChildDisabledReason(level: number): string {
+  return level >= SPEC_LEVEL_MAX ? `目录最多 ${SPEC_LEVEL_MAX} 级` : specAtLimit.value ? specLimitHint : "";
+}
 
 const canConfirmSpec = computed(() =>
   Boolean(specNodes.value.length && !wizard.value?.spec_stale),
@@ -1351,10 +1803,8 @@ const specTotalWords = computed(() =>
 
 // 生成要求在大纲阶段的读法（决策 40/41）：字数目标只做对齐提示不硬拦；不配图时隐藏图表编辑入口
 const specWordTarget = computed(() => savedGenerationOptions()?.word_count ?? null);
-const specScopeLabel = computed(() => {
-  const parts = savedGenerationOptions()?.parts;
-  return parts?.length ? sortParts(parts).map((part) => GEN_PART_LABELS[part]).join("+") : "";
-});
+// 2026-10-23 商务屏蔽：范围固定技术部分（存量 business 已被后端收敛，不展示）
+const specScopeLabel = computed(() => "技术部分");
 const specChartsEnabled = computed(() => savedGenerationOptions()?.charts !== false);
 
 interface SpecTreeItem {
@@ -1452,10 +1902,12 @@ function toggleDetail(uid: number) {
 }
 
 function addNode(afterIndex: number, level: number) {
+  if (specAtLimit.value) return;
   const node: EditableSpecNode = {
     node_id: "",
     title: "新章节",
-    level: Math.max(1, level),
+    // 「加子章」可能超出后端允许的最深层级（按钮已置灰，这里兜底）
+    level: Math.min(SPEC_LEVEL_MAX, Math.max(1, level)),
     summary: "",
     article_count: 2,
     text_count: 400,
@@ -1465,6 +1917,22 @@ function addNode(afterIndex: number, level: number) {
   specNodes.value.splice(afterIndex + 1, 0, node);
   openDetailUid.value = node._uid;
   markSpecDirty();
+}
+
+/** 段落数/每段字数失焦时收进后端允许的范围（越界的值保存会被拒）。用 blur 而非 change：
+ *  v-model.number 自己监听 change，同一个事件里钳制会被它写回原值。 */
+function clampSpecCount(
+  node: WizardSpecNode,
+  field: "article_count" | "text_count",
+  min: number,
+  max: number,
+) {
+  const numeric = Number(node[field]);
+  const clamped = Number.isFinite(numeric) ? Math.min(max, Math.max(min, Math.round(numeric))) : min;
+  if (node[field] !== clamped) {
+    node[field] = clamped;
+    markSpecDirty();
+  }
 }
 
 /** 删除整个子树（父章连子章一起删，避免旧实现残留深层级子章挂错父级）。 */
@@ -1589,27 +2057,49 @@ function onSpecDrop(targetIndex: number, event: DragEvent) {
 
 function addChart(node: WizardSpecNode) {
   if (!node.charts) node.charts = [];
+  if (node.charts.length >= SPEC_CHARTS_MAX) return; // 每章图表上限（按钮已置灰，这里兜底）
   node.charts.push({ type: "table", title: "新图表", points: "" });
   markSpecDirty();
+}
+
+/** 大纲区动作统一入口：清掉上一次的就近提示；出错时把原因在大纲按钮旁再显示一份。 */
+async function runSpecAction(
+  name: string,
+  errorAt: "toolbar" | "actions",
+  action: () => Promise<void>,
+): Promise<void> {
+  specActionError.value = "";
+  specErrorAt.value = errorAt;
+  pageError.value = "";
+  const completed = await withBusy(name, action);
+  if (!completed) specActionError.value = pageError.value;
 }
 
 function onGenerateSpec() {
   if (!wizard.value) return;
   if (wizard.value.requirements === null) {
-    pageError.value = "请先完成需求确认（保存 AI 提问的回答）";
+    specActionError.value = "请先完成需求确认（保存 AI 提问的回答）";
+    specErrorAt.value = "toolbar";
+    pageError.value = specActionError.value;
     return;
   }
-  void withBusy("spec", async () => {
-    wizard.value = await generateSpec(wizard.value!.id);
+  specNotice.value = "";
+  void runSpecAction("spec", "toolbar", async () => {
+    // 目录层数随生成就地提交（2026-11-19）：步骤三 chip 选择合并落库进生成要求，本轮即生效
+    wizard.value = await generateSpec(wizard.value!.id, genOptions.outline_depth);
+    // 章节超上限被取舍时，后端会说明去掉了哪些章节
+    specNotice.value = wizard.value.spec_notice || "";
     loadSpecFromWizard();
+    loadGenerationOptionsFromWizard();
   });
 }
 
 function onReviseSpec() {
   if (!wizard.value || !reviseInstruction.value.trim()) return;
   // busy 名与生成区分开：状态条文案随动作而定（生成=编排结构，修订=按指令改结构）
-  void withBusy("specRevise", async () => {
+  void runSpecAction("specRevise", "toolbar", async () => {
     wizard.value = await apiReviseSpec(wizard.value!.id, reviseInstruction.value.trim());
+    specNotice.value = wizard.value.spec_notice || "";
     loadSpecFromWizard();
     reviseInstruction.value = "";
   });
@@ -1617,39 +2107,16 @@ function onReviseSpec() {
 
 function onRollbackSpec() {
   if (!wizard.value) return;
-  void withBusy("spec", async () => {
+  void runSpecAction("spec", "toolbar", async () => {
     wizard.value = await apiRollbackSpec(wizard.value!.id);
+    specNotice.value = "";
     loadSpecFromWizard();
   });
 }
 
-function onSaveSpec() {
-  if (!wizard.value || !specNodes.value.length) return;
-  void withBusy("spec", async () => {
-    const payload = specNodes.value.map((node) => ({
-      title: node.title,
-      level: node.level,
-      summary: node.summary || null,
-      article_count: node.article_count || 2,
-      text_count: node.text_count || 400,
-      charts: node.charts,
-    })) as WizardSpecNode[];
-    wizard.value = await apiSaveSpec(wizard.value!.id, payload);
-    loadSpecFromWizard();
-  });
-}
-
-function onConfirmSpec() {
-  if (!wizard.value) return;
-  void withBusy("spec", async () => {
-    if (specDirty.value) await onSaveSpecInner();
-    wizard.value = await confirmSpec(wizard.value!.id);
-    wizard.value = await updateWizardStage(wizard.value!.id, "writing");
-  });
-}
-
-async function onSaveSpecInner() {
-  const payload = specNodes.value.map((node) => ({
+/** 保存载荷：逐字段映射（_uid 等前端状态不提交）。 */
+function buildSpecPayload(): WizardSpecNode[] {
+  return specNodes.value.map((node) => ({
     title: node.title,
     level: node.level,
     summary: node.summary || null,
@@ -1657,13 +2124,35 @@ async function onSaveSpecInner() {
     text_count: node.text_count || 400,
     charts: node.charts,
   })) as WizardSpecNode[];
-  wizard.value = await apiSaveSpec(wizard.value!.id, payload);
+}
+
+function onSaveSpec() {
+  if (!wizard.value || !specNodes.value.length) return;
+  void runSpecAction("spec", "toolbar", async () => {
+    await onSaveSpecInner();
+  });
+}
+
+function onConfirmSpec() {
+  if (!wizard.value) return;
+  void runSpecAction("spec", "actions", async () => {
+    if (specDirty.value) await onSaveSpecInner();
+    wizard.value = await confirmSpec(wizard.value!.id);
+    wizard.value = await updateWizardStage(wizard.value!.id, "writing");
+  });
+}
+
+async function onSaveSpecInner() {
+  wizard.value = await apiSaveSpec(wizard.value!.id, buildSpecPayload());
+  specNotice.value = ""; // 手工保存不做取舍，上一次的取舍说明不再适用
   loadSpecFromWizard();
 }
 
 // =============================================================== 阶段 4：逐章撰写
 
-const writeMode = ref<"auto" | "confirm">("auto");
+// 2026-10-24 用户反馈（第二次）：步骤四固定「审读后统一写入」——全文生成 → AI 审读优化 → 统一写入 Word，
+// 不再提供写入模式选择（writeMode 仅作内部态保留恒为 review，兼容既有分支引用）
+const writeMode = ref<"review" | "auto" | "confirm">("review");
 const selectedNodes = ref<Set<string>>(new Set());
 const taskId = ref("");
 const task = ref<WizardWritingTask | null>(null);
@@ -1732,6 +2221,13 @@ function upsertSection(meta: Partial<WizardSection> & { node_id: string }) {
       ...meta,
     } as WizardSection);
   }
+}
+
+/** 章节行所属任务 id（审读任务上下文展示跨任务底座时，底座章指向源撰写任务——
+ * 取内容/标记 written/替换 Word 必须用行级 id，用当前任务 id 会 404）。 */
+function sectionTaskId(nodeId: string): string {
+  const row = sections.value.find((item) => item.node_id === nodeId);
+  return row?.task_id || taskId.value || "";
 }
 
 function specNodeIds(): string[] {
@@ -1870,6 +2366,24 @@ watch(
   { immediate: true },
 );
 
+// 进入需求确认阶段时同步口径编辑态（23 号 O3/O4）：本地改动保留在阶段内，重进以已存值为准
+// （含"重进时已在本阶段"的恢复场景——wizard id 变化同样触发）
+watch([stageIndex, () => wizard.value?.id], ([index]) => {
+  if (index === 1) syncCapabilityFromWizard();
+});
+
+/** 历史模板素材数（23 号 O7）：大纲生成将参照其目录结构（仅层级/覆盖面，不照抄章节名）。 */
+function isHistoryTemplateCategory(category?: string | null): boolean {
+  const text = (category || "").trim();
+  return Boolean(text) && (text.includes("历史模板") || text === "HistoryDoc");
+}
+const historyTemplateCount = computed(
+  () =>
+    materials.value.filter(
+      (item) => item.index_status === "indexed" && isHistoryTemplateCategory(item.category),
+    ).length,
+);
+
 function onStartWriting() {
   if (!wizard.value) return;
   // 提交清单按 spec 顺序（Set 的插入顺序受级联操作影响，不可直接用）
@@ -1912,29 +2426,67 @@ async function repositionAnchor() {
   }
 }
 
+/** 审读轮正在审读的批（2026-11-19 用户反馈）：全目录展示时给对应章节标「审读中」；
+ * 每收到新批整体替换（上一批自动清除），进入修订阶段/任务终态清空。 */
+const reviewingNodes = ref<Set<string>>(new Set());
+
 function trackTask(next: WizardWritingTask) {
   stopTaskStream();
   stopTaskPoll();
   taskId.value = next.id;
   task.value = next;
   sections.value = [];
+  reviewingNodes.value = new Set();
+  reviewFindingsExpanded.value = false;
   awaitingWrite.value = [];
   writeError.value = "";
   anchorLost.value = false;
   writingNode.value = "";
   eventLog.value = [];
-  pushLog("info", next.continue_of ? "单章重生成任务已提交" : "撰写任务已提交");
+  const isReview = (next.summary as Record<string, unknown> | null)?.action === "review";
+  pushLog(
+    "info",
+    isReview
+      ? "AI 审读任务已提交——先逐章找问题，再自动修订重点章节"
+      : next.continue_of
+        ? "单章重生成任务已提交"
+        : writeMode.value === "review"
+          ? "撰写任务已提交——全文生成后统一写入 Word（建议先「AI 审读优化全稿」再写入）"
+          : "撰写任务已提交",
+  );
   void primeTaskSectionsThenListen(next.id);
   startTaskPoll();
 }
 
 /** 先回填章节终态再开流：SSE 无 Last-Event-ID 会从 0 全量回放，已 written 章节必须先已知，
  * 幂等防护才能跳过（否则重开页面会把已写章节重复插入 Word）；顺带把已生成未写入章节
- * 入队补写（§4.3 断点续作：撰写中重开页面继续写入"已生成未写入"章节）。 */
+ * 入队补写（§4.3 断点续作：撰写中重开页面继续写入"已生成未写入"章节）。
+ * 审读任务上下文（2026-11-19 用户反馈）：先拉跨任务全稿清单作**底座**（全目录展示，
+ * 底座章 task_id 指向其源撰写任务），再叠加当前任务的修订章行（task_id=当前任务）。 */
 async function primeTaskSectionsThenListen(id: string) {
   try {
-    for (const row of await listWritingSections(id)) upsertSection(row);
-    if (writeMode.value === "auto") {
+    if (isReviewTask.value && wizard.value) {
+      try {
+        for (const row of await listLatestSections(wizard.value.id)) {
+          const status = (["pending", "generating", "generated", "written", "failed"] as const).includes(
+            row.status as never,
+          )
+            ? (row.status as WizardSection["status"])
+            : "generated";
+          upsertSection({
+            node_id: row.node_id,
+            title: row.title,
+            status,
+            word_count: row.word_count ?? undefined,
+            task_id: row.task_id,
+          });
+        }
+      } catch {
+        /* 底座失败不阻断：靠当前任务回填（退回旧的部分列表行为） */
+      }
+    }
+    for (const row of await listWritingSections(id)) upsertSection({ ...row, task_id: id });
+    if (!isReviewTask.value && writeMode.value === "auto") {
       for (const item of sections.value.filter((section) => section.status === "generated")) {
         enqueueWrite(item.node_id);
       }
@@ -2010,9 +2562,39 @@ function handleTaskEvent(event: Record<string, unknown>) {
   const type = String(event.type || "");
   if (type === "status") {
     const status = String(event.status || "");
-    if (status === "completed" || status === "failed" || status === "cancelled") void refreshTask();
+    if (status === "completed" || status === "failed" || status === "cancelled") {
+      reviewingNodes.value = new Set(); // 终态清掉「审读中」标记
+      void refreshTask();
+    }
   } else if (type === "phase") {
-    pushLog("info", `开始逐章撰写（共 ${event.section_total || "?"} 章）`);
+    const phase = String(event.phase || "");
+    if (phase === "reviewing") {
+      pushLog("info", `开始 AI 审读（共 ${event.section_total || "?"} 章）…`);
+    } else if (phase === "revising") {
+      reviewingNodes.value = new Set(); // 批审读全部结束，进入修订
+      pushLog("info", `审读完成，开始修订 ${event.section_total || 0} 个重点章节…`);
+    } else if (phase === "auto_fixing") {
+      pushLog("info", `质检发现不合格项，自动修复中（第 ${event.round || 1} 轮，涉及 ${event.section_total || 0} 章）…`);
+    } else {
+      pushLog("info", `开始逐章撰写（共 ${event.section_total || "?"} 章）`);
+    }
+  } else if (type === "review_batch") {
+    // 正在审读的批（整批替换：SSE 重放时旧批事件不残留）
+    const nodes = Array.isArray(event.nodes) ? (event.nodes as unknown[]).map(String) : [];
+    reviewingNodes.value = new Set(nodes);
+  } else if (type === "review_findings") {
+    pushLog("info", `AI 审读已发现 ${event.total || 0} 个问题…`);
+  } else if (type === "revision_completed") {
+    const nodeId = String(event.node_id || "");
+    // 修订不自动写入 Word：章节此前多已写入，自动插入会成稿重复——统一走「替换 Word 中本章」
+    upsertSection({
+      node_id: nodeId,
+      title: String(event.title || ""),
+      status: "generated",
+      word_count: Number(event.word_count || 0),
+      task_id: taskId.value || undefined,
+    });
+    pushLog("ok", `修订完成 ${nodeId} ${displayTitle(nodeId, String(event.title || ""))}——修订版已保存，Word 中仍是旧版；在目录该章行点「替换 Word 中本章」原位更新`);
   } else if (type === "section_started") {
     const nodeId = String(event.node_id || "");
     // SSE 重放幂等：written 是终态，不被旧的 started 事件降级（否则紧随的 completed 防护会失效）
@@ -2021,6 +2603,7 @@ function handleTaskEvent(event: Record<string, unknown>) {
       node_id: nodeId,
       title: String(event.title || event.node_id || ""),
       status: "generating",
+      task_id: taskId.value || undefined,
     });
   } else if (type === "section_completed") {
     const nodeId = String(event.node_id || "");
@@ -2031,6 +2614,7 @@ function handleTaskEvent(event: Record<string, unknown>) {
       title: String(event.title || ""),
       status: "generated",
       word_count: Number(event.word_count || 0),
+      task_id: taskId.value || undefined,
     });
     pushLog("ok", `完成章节 ${event.node_id} ${displayTitle(String(event.node_id), String(event.title || ""))}`);
     if (writeMode.value === "auto") {
@@ -2042,6 +2626,7 @@ function handleTaskEvent(event: Record<string, unknown>) {
       node_id: String(event.node_id || ""),
       status: "failed",
       error_message: String(event.error || "生成失败"),
+      task_id: taskId.value || undefined,
     });
     pushLog("error", `章节失败 ${event.node_id}：${String(event.error || "生成失败")}`);
   } else if (type === "error") {
@@ -2064,18 +2649,22 @@ async function refreshTask(quiet = false) {
       listWritingSections(taskId.value),
     ]);
     task.value = current;
-    for (const row of sectionRows) upsertSection(row);
+    // 行级 task_id：审读任务轮询回填的行属于当前任务（否则会 merge 到底座章的源任务 id 上）
+    for (const row of sectionRows) upsertSection({ ...row, task_id: taskId.value });
     if (!taskRunning.value) {
       stopTaskPoll();
       stopTaskStream();
       refreshWallet();
-      if (current.status === "completed") pushLog("ok", "撰写任务完成");
+      if (current.status === "completed") pushLog("ok", taskStatusText.value);
       if (current.status === "failed") pushLog("error", current.error_message || "任务失败");
       if (current.status === "cancelled") pushLog("info", "任务已取消");
-      // 恢复场景：已生成未写入的章节进入待写入队列
-      const pending = sectionRows.filter((row) => row.status === "generated").map((row) => row.node_id);
-      for (const node of pending) enqueueWrite(node);
-      pumpWriteQueue();
+      // 恢复场景：已生成未写入的章节进入待写入队列。
+      // 审读任务除外——修订章此前多已写入 Word，自动插入会成稿重复（统一走「替换 Word 中本章」）
+      if (!isReviewTask.value) {
+        const pending = sectionRows.filter((row) => row.status === "generated").map((row) => row.node_id);
+        for (const node of pending) enqueueWrite(node);
+        pumpWriteQueue();
+      }
     }
   } catch (error) {
     if (!quiet) pageError.value = friendlyError(error, "读取撰写任务失败");
@@ -2095,7 +2684,7 @@ function pumpWriteQueue() {
 
 /** 把一章写入 Word（书签锚点推进 + 章首/章尾书签对 + 图表预处理 + written 回报）。 */
 async function writeSection(nodeId: string) {
-  return writeSectionForRow(taskId.value, nodeId);
+  return writeSectionForRow(sectionTaskId(nodeId), nodeId);
 }
 
 /** 「重新写入 Word」批量动作可跨任务消费各章最新内容（决策 31），故接受行级 task_id。 */
@@ -2113,7 +2702,8 @@ async function writeSectionForRow(rowTaskId: string, nodeId: string) {
   try {
     const content = await getWritingSectionContent(rowTaskId, nodeId);
     if (!content.content) throw new Error("章节内容为空");
-    const prepared = await prepareChartAssets(content.content);
+    // 题注按节编号（图 节号-N）：逐节写入时避免每节都从"图 1"重新起号
+    const prepared = await prepareChartAssets(content.content, { numberPrefix: nodeId });
     const marks = sectionBookmarks(nodeId);
     const result = await bridge.insertSection(prepared.content, {
       anchorBookmark: ANCHOR_BOOKMARK,
@@ -2168,7 +2758,7 @@ const previewSegments = computed(() =>
 
 async function previewSection(nodeId: string) {
   if (!taskId.value) return;
-  const content = await getWritingSectionContent(taskId.value, nodeId);
+  const content = await getWritingSectionContent(sectionTaskId(nodeId), nodeId);
   previewModal.nodeId = nodeId;
   previewModal.title = displayTitle(nodeId, content.title);
   previewModal.content = content.content || "";
@@ -2194,12 +2784,14 @@ function onRegenerateSection(nodeId: string) {
 /** 重生成完成后替换 Word 中的旧章（书签对删旧插新，同一撤销单元）。 */
 async function replaceSectionInWord(nodeId: string) {
   if (!taskId.value || writingNode.value) return;
+  const rowTaskId = sectionTaskId(nodeId);
   writingNode.value = nodeId;
   writeError.value = "";
   try {
-    const content = await getWritingSectionContent(taskId.value, nodeId);
+    const content = await getWritingSectionContent(rowTaskId, nodeId);
     if (!content.content) throw new Error("章节内容为空");
-    const prepared = await prepareChartAssets(content.content);
+    // 题注按节编号（图 节号-N）：替换旧章时与本节原编号口径保持一致
+    const prepared = await prepareChartAssets(content.content, { numberPrefix: nodeId });
     const marks = sectionBookmarks(nodeId);
     const result = await bridge.sectionReplace(marks.start, marks.end, prepared.content, {
       sectionStartBookmark: marks.start,
@@ -2215,7 +2807,7 @@ async function replaceSectionInWord(nodeId: string) {
           : result.error || "替换 Word 章节失败";
       return;
     }
-    await markSectionWritten(taskId.value, nodeId);
+    await markSectionWritten(rowTaskId, nodeId);
     upsertSection({ node_id: nodeId, status: "written" });
     pushLog("ok", `已替换 Word 中的本章：${displayTitle(nodeId, content.title)}`);
   } catch (error) {
@@ -2234,6 +2826,213 @@ const writtenWords = computed(() =>
     .reduce((sum, item) => sum + (item.word_count || 0), 0),
 );
 
+// ---- 撰写完成态报告（23 号 O1/O2/O9）：全稿质检 / 得分点覆盖 / 复制全稿 ----
+/** summary.doc_checks：机检条目（旧任务无此字段=空数组，卡片整体隐藏——决策 42 口径）。 */
+const docChecks = computed<WizardDocCheck[]>(() => {
+  const raw = task.value?.summary?.doc_checks;
+  if (!Array.isArray(raw)) return [];
+  return (raw as Record<string, unknown>[])
+    .filter((item) => item && typeof item === "object")
+    .map((item) => ({
+      severity: String(item.severity || "warning"),
+      node_id: String(item.node_id || ""),
+      type: String(item.type || ""),
+      detail: String(item.detail || ""),
+    }));
+});
+const docCheckErrors = computed(() => docChecks.value.filter((item) => item.severity === "error"));
+const docCheckWarnings = computed(() => docChecks.value.filter((item) => item.severity !== "error"));
+/** summary.auto_fix（2026-10-25 质检自动修复闭环）：系统自动修复轮次/修复数/残留 error 数；
+ * 复盘轮补充：图表编号重排与超稿压缩计数（旧任务无字段=0，徽标自动隐藏）。 */
+const autoFixInfo = computed(() => {
+  const raw = task.value?.summary?.auto_fix;
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  return {
+    enabled: record.enabled !== false,
+    rounds: Number(record.rounds) || 0,
+    fixedTotal: Number(record.fixed_total) || 0,
+    remainingErrors: Number(record.remaining_errors) || 0,
+    renumberedCaptions: Number(record.renumbered_captions) || 0,
+    compressedNodes: Array.isArray(record.compressed_nodes) ? record.compressed_nodes.length : 0,
+  };
+});
+/** summary.score_coverage：得分点覆盖矩阵；空数组（无评分台账/旧任务）隐藏卡片。 */
+const scoreCoverage = computed<WizardScoreCoverage[]>(() => {
+  const raw = task.value?.summary?.score_coverage;
+  if (!Array.isArray(raw)) return [];
+  return (raw as Record<string, unknown>[])
+    .filter((item) => item && typeof item === "object")
+    .map((item) => ({
+      title: String(item.title || ""),
+      weight: typeof item.weight === "string" ? item.weight : "",
+      criteria: typeof item.criteria === "string" ? item.criteria : "",
+      is_business: item.is_business === true,
+      needs_bidder_facts: item.needs_bidder_facts === true,
+      covered_by: Array.isArray(item.covered_by) ? (item.covered_by as unknown[]).map(String) : [],
+    }))
+    .filter((item) => item.title);
+});
+/** 商务/报价类得分点（E3）：商务人工准备、不计入覆盖；技术类未覆盖才提示补章。 */
+const businessScoreItems = computed(() => scoreCoverage.value.filter((item) => item.is_business));
+/** 得分依据为投标人既有事实的得分点（33 号 §5.2）：靠商务附件得分、技术章认领不了，
+ *  既不算「已覆盖」也不算「未覆盖」——混进未覆盖会变成虚假的补章提示。 */
+const bidderFactScoreItems = computed(
+  () => scoreCoverage.value.filter((item) => !item.is_business && item.needs_bidder_facts),
+);
+const uncoveredScoreItems = computed(
+  () => scoreCoverage.value.filter((item) => !item.is_business && !item.needs_bidder_facts && !item.covered_by.length)
+);
+/** 覆盖卡每行徽标文案：商务 → 人工准备；既有事实 → 需商务附件支撑；其余看有无章节响应。 */
+function coverageBadgeText(item: WizardScoreCoverage): string {
+  if (item.is_business) return "商务人工准备";
+  if (item.needs_bidder_facts) return "需商务附件支撑";
+  return item.covered_by.length ? "已覆盖" : "未覆盖";
+}
+/** summary.fig_stats（批次五 E1 观察）：全稿图表块计数；旧任务无该字段。 */
+const figStats = computed<WizardFigStats | null>(() => {
+  const raw = task.value?.summary?.fig_stats;
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  return {
+    fig_mode: typeof record.fig_mode === "string" ? record.fig_mode : "mermaid",
+    mermaid: Number(record.mermaid) || 0,
+    bidfig: Number(record.bidfig) || 0,
+    degraded: Number(record.degraded) || 0,
+  };
+});
+
+// ---- 审读-修订轮（23 号 O5）：发起确认（计费透明预估）+ 审读报告 ----
+
+/** summary.findings（审读轮）：Reader 逐章问题清单；low 只进报告、high/medium 已自动修订。 */
+interface ReviewFinding {
+  node_id: string;
+  severity: "high" | "medium" | "low";
+  where: string;
+  issue: string;
+}
+const reviewFindings = computed<ReviewFinding[]>(() => {
+  const raw = task.value?.summary?.findings;
+  if (!isReviewTask.value || !Array.isArray(raw)) return [];
+  return (raw as Record<string, unknown>[])
+    .filter((item) => item && typeof item === "object")
+    .map((item) => ({
+      node_id: String(item.node_id || ""),
+      severity: (["high", "medium", "low"].includes(String(item.severity))
+        ? String(item.severity)
+        : "low") as ReviewFinding["severity"],
+      where: String(item.where || ""),
+      issue: String(item.issue || ""),
+    }))
+    .filter((item) => item.issue);
+});
+const reviewRevisedCount = computed(() => {
+  const raw = task.value?.summary?.revised_total;
+  return Number(raw) || 0;
+});
+/** 问题明细默认收起（2026-11-19 用户反馈：明细占屏大、多数用户只看概要）——
+ * 收起态只看严重程度分布 + 修订/待修订统计，愿意看再展开；切任务重置为收起。 */
+const reviewFindingsExpanded = ref(false);
+/** 概要行的严重程度分布（严重/中等/轻微各几条）。 */
+const reviewSeverityCounts = computed(() => {
+  const counts = { high: 0, medium: 0, low: 0 };
+  for (const item of reviewFindings.value) counts[item.severity] += 1;
+  return counts;
+});
+/** 待继续修订的章（上轮 severity 优先选章后、未获单轮修订名额的剩余问题章）。 */
+interface ReviewPendingNode {
+  node_id: string;
+  top_severity: "high" | "medium";
+}
+const reviewPending = computed<ReviewPendingNode[]>(() => {
+  if (!isReviewTask.value) return [];
+  const raw = (task.value?.summary as Record<string, unknown> | null)?.revision_pending;
+  if (!Array.isArray(raw)) return [];
+  return (raw as Record<string, unknown>[])
+    .filter((item) => item && typeof item === "object" && item.node_id)
+    .map((item) => ({
+      node_id: String(item.node_id),
+      top_severity: String(item.top_severity) === "high" ? "high" : "medium",
+    }));
+});
+const reviewPendingHighCount = computed(
+  () => reviewPending.value.filter((item) => item.top_severity === "high").length,
+);
+/** 审读任务的全稿章数（chapters_total）——页面所有「全稿 N 章」口径以此为准，
+ * 防止把「本轮修订章数」误当全稿章数（2026-11-19 生产工单：60 章被误读成 20 章）。 */
+const reviewChaptersTotal = computed(() => {
+  const raw = (task.value?.summary as Record<string, unknown> | null)?.chapters_total;
+  return Number(raw) || 0;
+});
+/** 审读任务的全稿字数（word_count 为终态复算口径，含修订版与未修订章）。 */
+const reviewTotalWords = computed(() => {
+  const raw = (task.value?.summary as Record<string, unknown> | null)?.word_count;
+  return Number(raw) || 0;
+});
+const REVIEW_SEVERITY_TEXT: Record<ReviewFinding["severity"], string> = {
+  high: "严重",
+  medium: "中等",
+  low: "轻微",
+};
+/** 可发起审读：撰写任务已完成、非审读轮（一轮封顶）、无进行中任务。 */
+const canStartReview = computed(
+  () =>
+    Boolean(taskId.value) &&
+    task.value?.status === "completed" &&
+    !isReviewTask.value &&
+    !taskRunning.value,
+);
+function onStartReview() {
+  if (!taskId.value || busy.value || !canStartReview.value) return;
+  void withBusy("review", async () => {
+    // 计费透明预估（照素材索引确认弹窗模式）：量级提示，实际按用量结算
+    const estimate = await estimateReviewTask(taskId.value!).catch(() => null);
+    let costText = "按实际用量计费";
+    if (estimate) {
+      costText = `${estimate.chapters} 章约 ${(estimate.total_words / 10000).toFixed(1)} 万字，预计约 ${(estimate.estimated_tokens / 1000).toFixed(1)} 千 token`;
+      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 点）`;
+    }
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: "发起一轮 AI 审读？",
+        content: `AI 将逐章审读全稿找出影响得分的问题（严重/中等问题章节会自动修订，完成后逐章替换进 Word）。${costText}。`,
+        okText: "开始审读",
+        cancelText: "取消",
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+    if (!confirmed) return;
+    const created = await createReviewTask(taskId.value!);
+    trackTask(created);
+  });
+}
+const copyDraftBusy = ref(false);
+/** 复制全稿 Markdown（23 号 O9 轻量版）：按大纲序聚合已生成章节内容。 */
+async function copyFullDraft() {
+  if (!taskId.value || copyDraftBusy.value) return;
+  copyDraftBusy.value = true;
+  try {
+    const rows = sortedSections.value.filter((item) => item.status === "generated" || item.status === "written");
+    const parts: string[] = [];
+    for (const row of rows) {
+      // 行级 task_id（审读任务上下文列表含跨任务底座章，须向其源任务取内容）
+      const content = await getWritingSectionContent(row.task_id || taskId.value!, row.node_id);
+      if (content.content) parts.push(content.content);
+    }
+    if (!parts.length) {
+      window.alert("尚无已生成的章节可复制");
+      return;
+    }
+    await navigator.clipboard.writeText(parts.join("\n\n"));
+    pushLog("ok", `已复制全稿文本（Markdown 源，${parts.length} 章）——可粘贴到任意编辑器`);
+  } catch (error) {
+    pageError.value = friendlyError(error, "复制全稿失败");
+  } finally {
+    copyDraftBusy.value = false;
+  }
+}
+
 const TASK_STATUS_TEXT: Record<string, string> = {
   pending: "排队中",
   running: "撰写中",
@@ -2241,7 +3040,61 @@ const TASK_STATUS_TEXT: Record<string, string> = {
   failed: "失败",
   cancelled: "已取消",
 };
-const taskStatusText = computed(() => TASK_STATUS_TEXT[task.value?.status || ""] || "撰写任务");
+/** 当前任务是否审读轮（23 号 O5 + 2026-11-19 继续修订）：summary.action=review /
+ * review_continue（Reader/Revise 编排在同一任务行，续修轮跳过 Reader 只做修订）。 */
+const isReviewTask = computed(() =>
+  ["review", "review_continue"].includes(
+    String((task.value?.summary as Record<string, unknown> | null)?.action || ""),
+  ),
+);
+/** 可继续修订：审读系任务已完成、仍有待修订章、无进行中任务（用户决定，逐段预估确认）。 */
+const canContinueReview = computed(
+  () =>
+    Boolean(taskId.value) &&
+    isReviewTask.value &&
+    task.value?.status === "completed" &&
+    reviewPending.value.length > 0 &&
+    !taskRunning.value,
+);
+function onStartReviewContinue() {
+  if (!taskId.value || busy.value || !canContinueReview.value) return;
+  void withBusy("review", async () => {
+    const estimate = await estimateReviewContinue(taskId.value!).catch(() => null);
+    let costText = "按实际用量计费";
+    if (estimate) {
+      costText = `待修订 ${estimate.chapters} 章约 ${(estimate.total_words / 10000).toFixed(1)} 万字，预计约 ${(estimate.estimated_tokens / 1000).toFixed(1)} 千 token`;
+      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 点）`;
+    }
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: `继续修订剩余 ${reviewPending.value.length} 章？`,
+        content:
+          `上一轮审读发现这些章节存在问题但未及自动修订（其中 ${reviewPendingHighCount.value} 章为严重问题）。` +
+          `继续后将按原审读结论逐章修订——不再通读全稿，${costText}。` +
+          `修订完成后用「替换 Word 中本章」或「重新写入 Word」更新文档；也可以保持现状，仅对个别章节手动「重生成」。`,
+        okText: "继续修订",
+        cancelText: "暂不修订",
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+    if (!confirmed) return;
+    const created = await createReviewContinueTask(taskId.value!);
+    trackTask(created);
+  });
+}
+const taskStatusText = computed(() => {
+  const status = task.value?.status || "";
+  if (isReviewTask.value) {
+    const isContinue =
+      String((task.value?.summary as Record<string, unknown> | null)?.action || "") ===
+      "review_continue";
+    if (status === "running") return isContinue ? "AI 修订中" : "AI 审读中";
+    if (status === "pending") return isContinue ? "排队修订" : "排队审读";
+    if (status === "completed") return isContinue ? "修订完成" : "审读完成";
+  }
+  return TASK_STATUS_TEXT[status] || "撰写任务";
+});
 const taskTone = computed<"running" | "waiting" | "done" | "error" | "idle">(() => {
   const status = task.value?.status;
   if (status === "completed") return "done";
@@ -2259,6 +3112,26 @@ const SECTION_STATUS_TEXT: Record<string, string> = {
   written: "已写入",
   failed: "失败",
 };
+
+/** 审读任务上下文的章节行状态文案（2026-11-19 用户反馈：全目录展示时区分
+ * 「正在审读的批/正在修订的章/已修订章」与底座章的原内容状态）。 */
+function sectionStatusText(section: { node_id: string; status: string; task_id?: string | null }): string {
+  if (!isReviewTask.value) return SECTION_STATUS_TEXT[section.status] || section.status;
+  if (section.status === "generating") return "修订中";
+  if (section.task_id === taskId.value) {
+    // 属于本审读任务的行 = 修订章（generated=已修订待替换进 Word；written=已修订并替换）
+    return section.status === "written" ? "已修订·已替换" : "已修订";
+  }
+  return SECTION_STATUS_TEXT[section.status] || section.status;
+}
+
+/** 已修订章数：完成后用 summary 权威值；运行中按属于当前审读任务的章节行计数
+ * （全目录底座章 task_id 指向源撰写任务，不计入）。 */
+const reviewRevisedSoFar = computed(() => {
+  if (!isReviewTask.value) return 0;
+  if (task.value?.status === "completed") return reviewRevisedCount.value;
+  return sections.value.filter((item) => item.task_id === taskId.value).length;
+});
 function sectionTone(status: string): "waiting" | "running" | "done" | "error" | "todo" {
   if (status === "written") return "done";
   if (status === "failed") return "error";
@@ -2374,12 +3247,15 @@ function resetLocalState() {
   genOptions.parts = ["technical"];
   genOptions.word_count = null;
   genOptions.charts = true;
+  genOptions.fig_mode = "bidfig";
   genWordInput.value = "";
   genOptionsError.value = "";
   qaQuestion.value = "";
   qaHistory.value = [];
   specNodes.value = [];
   specDirty.value = false;
+  specActionError.value = "";
+  specNotice.value = "";
   reviseInstruction.value = "";
   selectedNodes.value = new Set();
   pickCollapsed.value = new Set();
@@ -2434,6 +3310,7 @@ onUnmounted(() => {
           <span class="metric-pill" :style="{ '--pill-icon': `url(${iconPoints})` }">
             <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}积分</span>
           </span>
+          <RechargeEntry />
         </template>
       </div>
     </header>
@@ -2441,17 +3318,25 @@ onUnmounted(() => {
     <section class="blind-card hero-card">
       <div class="hero-head">
         <div class="section-kicker">WORD · 四阶段智能撰写</div>
-        <button
-          v-if="view === 'wizard' && wizard"
-          type="button"
-          class="hero-action"
-          :disabled="Boolean(busy)"
-          title="返回项目列表（进行中的撰写任务继续在云端执行，重进自动恢复）"
-          @click="onBackToList"
-        >项目列表</button>
+        <div class="hero-head-actions">
+          <button
+            type="button"
+            class="hero-action"
+            :class="{ active: showGuide }"
+            @click="showGuide = !showGuide"
+          >{{ showGuide ? "收起操作指引" : "完整操作指引" }}</button>
+          <button
+            v-if="view === 'wizard' && wizard"
+            type="button"
+            class="hero-action"
+            :disabled="Boolean(busy)"
+            title="返回项目列表（进行中的撰写任务继续在云端执行，重进自动恢复）"
+            @click="onBackToList"
+          >项目列表</button>
+        </div>
       </div>
       <h1>标书生成</h1>
-      <p>基于招标文件与企业素材，AI 依次完成需求确认、大纲编写与逐章撰写，并按章写入当前 Word 文档；每章可单独重写或整体移除。</p>
+      <p>基于招标文件与企业素材分四步成稿：步骤一 素材准备 → 步骤二 需求确认 → 步骤三 编写大纲 → 步骤四 逐章撰写，并按章写入当前 Word 文档；每章可单独重写或整体移除。本工具当前仅编写技术标书，商务标内容不在生成范围内。</p>
       <div class="document-state" :class="`state-${bridgeState}`">
         <span class="dot" />
         <span>{{ bridgeStateText }}</span>
@@ -2464,6 +3349,20 @@ onUnmounted(() => {
         >重新连接文档</button>
       </div>
       <div v-if="pageError" class="hero-error" role="alert">{{ pageError }}</div>
+    </section>
+
+    <!-- 完整操作指引（2026-10-25 用户需求）：hero 常驻入口随时展开，四步主流程 + 成稿后推荐顺序 + 常见问题 -->
+    <section v-if="showGuide" class="card full-guide-card">
+      <h3>标书生成 · 完整操作指引</h3>
+      <p class="hint" style="margin:0 0 8px">前提：已安装标捷通插件并登录，在 Word 中打开「标书生成」进入本页；点数余额见右上角，AI 生成/审读按用量消耗点数。</p>
+      <ol class="guide-steps">
+        <li><b>步骤一 · 素材准备</b>：上传招标文件（必填，可多份）与公司素材（资质业绩、方案资料、历史标书模板等）。系统自动解析并建立素材索引，解析与索引完成前「下一步」不可点；历史标书会被识别为「历史模板」，生成大纲时参照其目录结构。</li>
+        <li><b>步骤二 · 需求确认</b>：①先填「生成要求」——字数必填、选择是否配图；②点「开始检查」，AI 对照招标要求检查素材并向你提问，逐条作答（可直接采纳建议答案，也可改为实际情况）；③逐条确认「应答口径」；④其他要求写入「额外的需求」（可选）。需求变化后可点「再次检查」让 AI 复查。</li>
+        <li><b>步骤三 · 编写大纲</b>：生成前可选「目录层数」（2-6 级，默认 4 级）；AI 生成目录、每章摘要与图表规划；可拖拽调整章节顺序、编辑内容，或用一句话让「AI 修改」调整。点「下一步：逐章撰写（确认大纲）」时系统会核对技术类评分项是否都有章节响应——有漏项会提示补章（可用 AI 修改或手动添加），补齐后才能确认。</li>
+        <li><b>步骤四 · 逐章撰写</b>：点「开始撰写」前先在 Word 中点好要开始插入的位置（锚点）；流程固定为全文生成 → 推荐先「AI 审读优化全稿」→ 再统一写入 Word。撰写在云端进行，可离开页面，重新进入自动恢复进度。</li>
+      </ol>
+      <p class="guide-sub"><b>成稿后推荐顺序</b>：①「AI 审读优化全稿」——AI 通读全文找出影响得分的问题并自动修订重点章节（消耗点数，提交前先出预估）；②机检不合格项（图表编号、占位、失效引用、措辞红线等）系统已自动修复并复检，质检报告只呈现合格状态；③「写入 Word」统一输出，写入后每章可单独重写、替换或移除；④「复制全稿文本」可粘贴到任意编辑器继续加工。</p>
+      <p class="guide-sub"><b>常见问题</b>：页面与 Word 断开→点「重新连接文档」；想把已写入内容挪到别的位置→「移除全部 AI 内容」（一次 Ctrl+Z 可整体恢复），再到目标位置「重新写入 Word」；某章不满意→在该章节上点「重生成」，完成后用「替换 Word 中本章」更新旧章。</p>
     </section>
 
     <div v-if="loading" class="wiz-loading">正在进入标书生成…</div>
@@ -2493,7 +3392,7 @@ onUnmounted(() => {
               {{ busy === "create" ? "创建中…" : "新建项目" }}
             </button>
           </div>
-          <p class="hint">AI 将引导你完成：上传招标文件与公司素材 → 确认编写需求 → 制定编写大纲 → 逐章撰写并写入 Word。</p>
+          <p class="hint">AI 将分四步引导你完成：步骤一 素材准备（上传招标文件与公司素材）→ 步骤二 需求确认 → 步骤三 编写大纲 → 步骤四 逐章撰写并写入 Word。仅编写技术标书，商务标内容请线下编制。</p>
         </div>
 
         <div class="card">
@@ -2575,8 +3474,24 @@ onUnmounted(() => {
         </button>
       </nav>
 
+      <!-- 2026-10-25 步骤指引：当前阶段标题头（步骤一~四 + 推荐操作顺序 + 进度），随 stage-bar 同步 -->
+      <header class="stage-head">
+        <h2>
+          <span class="step-tag">步骤{{ STEP_WORDS[stageIndex] }}</span>
+          {{ STAGES[stageIndex].title }}
+          <span class="step-progress">第 {{ stageIndex + 1 }} / {{ STAGES.length }} 步</span>
+        </h2>
+        <p class="stage-guide">{{ STAGES[stageIndex].guide }}</p>
+      </header>
+
       <!-- ==================================================== 阶段 1：素材准备 -->
       <section v-if="stageIndex === 0" class="stage-panel">
+        <!-- 2026-10-23 商务屏蔽：第一步就向用户注明本工具仅生成技术标书 -->
+        <div class="tech-only-notice" role="note">
+          <strong>本工具当前仅编写「技术标书」。</strong>
+          商务标内容（企业资质证书、业绩证明、财务报表、纳税社保证明、报价与商务条款等）不在 AI 生成范围内，
+          请线下自行编制；素材准备阶段也无需上传此类商务材料。
+        </div>
         <div class="card">
           <h3>① 招标文件（必传一份，可多份）</h3>
           <div v-for="doc in tenderDocs" :key="doc.id" class="doc-line">
@@ -2595,11 +3510,11 @@ onUnmounted(() => {
                 ? "上传中…"
                 : tenderDocs.length
                   ? "继续添加招标文件（补遗 / 澄清等，可多选）"
-                  : "点击上传招标文件（PDF / Word / Excel，可多选）"
+                  : "点击上传招标文件（PDF / Word .docx / Excel .xlsx，可多选）"
             }}
-            <input type="file" multiple accept=".pdf,.docx,.doc,.xlsx" hidden :disabled="tenderUploading || Boolean(busy)" @change="onUploadTender">
+            <input type="file" multiple accept=".pdf,.docx,.xlsx" hidden :disabled="tenderUploading || Boolean(busy)" @change="onUploadTender">
           </label>
-          <p class="hint">支持多份招标文件（正文、补遗书、澄清/修改文件等），格式 PDF / Word / Excel；AI 解读将合并全部文件内容。</p>
+          <p class="hint">支持多份招标文件（正文、补遗书、澄清/修改文件等），格式 PDF / Word（.docx）/ Excel（.xlsx），暂不支持旧版 .doc / .xls；AI 解读将合并全部文件内容。</p>
         </div>
 
         <div v-if="tenderReady" class="card">
@@ -2625,10 +3540,26 @@ onUnmounted(() => {
                 <li v-for="(item, index) in analysisScoring" :key="index">{{ item }}</li>
               </ul>
             </div>
+            <!-- 23 号 O2：评分台账（结构化得分点，含分值）——大纲按此映射章节，完成后出覆盖矩阵 -->
+            <div v-if="analysisScoringItems.length" class="analysis-group">
+              <strong>评分台账（大纲将逐项响应）</strong>
+              <ul class="analysis-reqs score-items">
+                <li v-for="(item, index) in analysisScoringItems" :key="index">
+                  <span class="score-title">{{ item.title }}</span>
+                  <span v-if="item.isBusiness" class="score-weight">商务</span>
+                  <span v-if="item.weight" class="score-weight">{{ item.weight }}</span>
+                  <span v-if="item.criteria" class="score-criteria">{{ item.criteria }}</span>
+                </li>
+              </ul>
+            </div>
+            <!-- 批次五 E4：废标条款结构化两行（要点短语 + 具体要求）；存量平铺数据经出参归一后同构展示 -->
             <div v-if="analysisRejection.length" class="analysis-group">
               <strong>废标风险条款</strong>
-              <ul class="analysis-reqs">
-                <li v-for="(item, index) in analysisRejection" :key="index">{{ item }}</li>
+              <ul class="analysis-reqs score-items">
+                <li v-for="(item, index) in analysisRejection" :key="index">
+                  <span class="score-title">{{ item.title }}</span>
+                  <span v-if="item.requirement" class="score-criteria">{{ item.requirement }}</span>
+                </li>
               </ul>
             </div>
             <div v-if="suggestedMaterials.length" class="analysis-suggest">
@@ -2679,10 +3610,10 @@ onUnmounted(() => {
               </select>
             </div>
             <label class="upload-btn" :class="{ disabled: materialUploading || Boolean(busy) }">
-              {{ materialUploading ? "上传中…" : "点击上传素材（可多选）" }}
-              <input type="file" multiple accept=".pdf,.docx,.doc,.xlsx,.png,.jpg,.jpeg,.bmp,.webp" hidden :disabled="materialUploading || Boolean(busy)" @change="onUploadMaterials">
+              {{ materialUploading ? uploadProgressText || "上传中…" : "点击上传素材（可多选）" }}
+              <input type="file" multiple accept=".pdf,.docx,.xlsx,.md,.markdown,.png,.jpg,.jpeg,.bmp,.webp" hidden :disabled="materialUploading || Boolean(busy)" @change="onUploadMaterials">
             </label>
-            <p class="hint">支持 PDF / Word / Excel / 图片（PNG、JPG 等），图片将自动 OCR 识别文字后建立索引。</p>
+            <p class="hint">支持 PDF / Word（.docx）/ Excel（.xlsx）/ 图片（PNG、JPG 等），图片将自动 OCR 识别文字后建立索引；暂不支持旧版 .doc / .xls，请另存为 .docx / .xlsx 后上传。</p>
           </template>
 
           <template v-else>
@@ -2744,6 +3675,8 @@ onUnmounted(() => {
               <span class="doc-name">{{ item.original_filename }}</span>
               <Tag v-if="item.category" color="default">{{ item.category }}</Tag>
               <StatusDot :tone="materialStatus(item).tone">{{ materialStatus(item).text }}</StatusDot>
+              <!-- 部分索引（33 号 §1.3）：后端到单素材上限即停，其后内容未参与生成——必须让用户看见 -->
+              <Tag v-if="materialTruncationNote(item)" color="orange" :title="materialTruncationHint(item)">部分索引</Tag>
               <button v-if="item.index_status === 'indexed'" type="button" class="link-btn" @click="viewMaterialIndex(item)">查看索引</button>
               <button v-if="item.index_status === 'failed'" type="button" class="link-btn" @click="reindexFailed(item)">重试索引</button>
               <button type="button" class="link-btn danger" @click="removeMaterial(item)">删除</button>
@@ -2753,8 +3686,14 @@ onUnmounted(() => {
         </div>
 
         <div class="stage-actions">
-          <button type="button" class="primary" :disabled="!tenderReady || Boolean(busy)" @click="gotoStage(1)">
-            {{ tenderReady ? "下一步：需求确认" : "等待招标文件解析…" }}
+          <button
+            type="button"
+            class="primary"
+            :disabled="Boolean(requirementGateText) || Boolean(busy)"
+            :title="requirementGateText || '进入需求确认'"
+            @click="gotoStage(1)"
+          >
+            {{ requirementGateText || "下一步：需求确认" }}
           </button>
         </div>
       </section>
@@ -2765,7 +3704,7 @@ onUnmounted(() => {
           ref="supplementInput"
           type="file"
           multiple
-          accept=".pdf,.docx,.doc,.xlsx,.png,.jpg,.jpeg,.bmp,.webp"
+          accept=".pdf,.docx,.doc,.xlsx,.md,.markdown,.png,.jpg,.jpeg,.bmp,.webp"
           hidden
           :disabled="Boolean(busy)"
           @change="onSupplementFilesChange"
@@ -2782,24 +3721,13 @@ onUnmounted(() => {
 
         <!-- 生成要求（决策 38-42）：编写需求里固定的三项硬约束，随「保存作答」一并保存；字数在进入编写大纲时必填 -->
         <div class="card gen-card">
-          <h3>生成要求</h3>
+          <h3>① 生成要求（字数必填<em class="req-mark" title="进入编写大纲前必填">*</em>）</h3>
           <p class="hint" style="margin:0 0 10px">决定大纲的内容范围、总篇幅与是否配图。随「保存作答」一并保存；修改后已生成的大纲会标记为基于旧需求，需重新生成。</p>
           <div class="gen-row">
             <span class="gen-label">生成内容</span>
             <div class="gen-field gen-inline">
-              <label
-                v-for="part in GEN_PART_ORDER"
-                :key="part"
-                class="radio"
-                :title="genOptions.parts.length === 1 && genOptions.parts.includes(part) ? '至少保留一项' : ''"
-              >
-                <input
-                  type="checkbox"
-                  :checked="genOptions.parts.includes(part)"
-                  :disabled="Boolean(busy) || (genOptions.parts.length === 1 && genOptions.parts.includes(part))"
-                  @change="togglePart(part)"
-                >{{ GEN_PART_LABELS[part] }}
-              </label>
+              <!-- 2026-10-23 商务屏蔽：固定技术应标，不再提供商务勾选 -->
+              <span class="gen-fixed">{{ GEN_TECHNICAL_ONLY }}</span>
             </div>
           </div>
           <div class="gen-row">
@@ -2844,6 +3772,13 @@ onUnmounted(() => {
               <label class="radio"><input v-model="genOptions.charts" type="radio" name="gen-charts" :value="false" :disabled="Boolean(busy)">否（全部文字表达）</label>
             </div>
           </div>
+          <div v-if="genOptions.charts" class="gen-row">
+            <span class="gen-label">图表引擎</span>
+            <div class="gen-field gen-inline">
+              <!-- 2026-10-24 用户反馈：废弃标准（mermaid）制图，固定新版渲染 -->
+              <span class="gen-fixed">新版渲染（架构/流程/甘特/时序/占比/指标对比，版式更精美）</span>
+            </div>
+          </div>
           <p v-if="hasUnsavedGenOptions" class="hint" style="margin:6px 0 0;color:#d46b08">
             <template v-if="questionnaire.length">生成要求有未保存的修改，点「保存作答」或「进入编写大纲」时一并保存。</template>
             <template v-else>生成要求将在「开始检查」后随「保存作答」一并保存。</template>
@@ -2851,7 +3786,7 @@ onUnmounted(() => {
         </div>
 
         <div class="card">
-          <h3>素材检查和需求确认</h3>
+          <h3>② 素材检查和需求确认</h3>
           <template v-if="!questionnaire.length">
             <p class="hint">AI 将检查您上传的素材，如有问题，AI 将向您提问并请您补充更多信息和素材（每个问题尽量附带素材依据的建议答案）。</p>
             <button type="button" class="primary" :disabled="Boolean(busy) || !tenderReady" @click="onGenerateQuestionnaire">开始检查</button>
@@ -2883,7 +3818,7 @@ onUnmounted(() => {
               </div>
               <div v-for="item in supplementProgressItems" :key="item.id" class="sp-row">
                 <span class="sp-name" :title="item.original_filename || ''">{{ item.original_filename }}</span>
-                <StatusDot :tone="materialStatus(item).tone">{{ materialStatus(item).text }}</StatusDot>
+                <StatusDot :tone="materialStatus(item).tone" :title="materialTruncationNote(item) ? materialTruncationHint(item) : undefined">{{ materialStatus(item).text }}</StatusDot>
                 <button
                   v-if="item.index_status === 'failed'"
                   type="button"
@@ -2915,7 +3850,7 @@ onUnmounted(() => {
                 <div v-if="ensureAnswerDraft(question).action === 'supplemented'" class="q-supplement">
                   <div v-for="item in qSupplementItems(question.id)" :key="item.id" class="sp-row">
                     <span class="sp-name" :title="item.original_filename || ''">{{ item.original_filename }}</span>
-                    <StatusDot :tone="materialStatus(item).tone">{{ materialStatus(item).text }}</StatusDot>
+                    <StatusDot :tone="materialStatus(item).tone" :title="materialTruncationNote(item) ? materialTruncationHint(item) : undefined">{{ materialStatus(item).text }}</StatusDot>
                     <button
                       v-if="item.index_status === 'failed'"
                       type="button"
@@ -2986,9 +3921,136 @@ onUnmounted(() => {
             </div>
           </template>
         </div>
+        <!-- 23 号 O3/O4：应答口径卡——AI 对照招标要求与素材逐项建议三态口径，确认后注入大纲/撰写。
+             2026-10-24 用户反馈：卡片常驻（未生成问卷时也占位），避免①②④跳号 -->
+        <div class="card">
+          <h3>③ 应答口径</h3>
+          <!-- 2026-11-19 用户反馈：三态口径的含义与选中后果要让用户知道——默认收起，点开看完整说明；
+               radio 悬停另有短解（STANCE_HINTS） -->
+          <div class="cap-stance-help">
+            <button type="button" class="link-btn" @click="capHelpExpanded = !capHelpExpanded">
+              {{ capHelpExpanded ? "收起口径说明 ▴" : "三种口径的含义与选中后果 ▾" }}
+            </button>
+            <div v-if="capHelpExpanded" class="cap-help-rows">
+              <div class="cap-help-row">
+                <span class="cap-help-tag existing">现有已实现</span>
+                <p>含义：我方系统<b>当前已具备</b>该能力。正文将写「本系统已实现…」，并<b>必须引用素材池中的真实依据</b>（项目案例/检测报告/截图）。</p>
+                <p class="cap-help-effect">选中的后果：响应最强、最利于得分；但这是事实承诺——<b>没有素材依据硬选＝虚假应标风险</b>（废标/中标后履约纠纷），机检会持续提示「须补素材依据或改判」。</p>
+              </div>
+              <div class="cap-help-row">
+                <span class="cap-help-tag build">本项目建设</span>
+                <p>含义：该能力作为<b>本项目的建设内容</b>交付。正文将写「本项目建设内容…」，并给出实施步骤与交付阶段安排。</p>
+                <p class="cap-help-effect">选中的后果：保持「全部满足」的正响应、不丢分；但中标后即成为合同义务——需评估实施成本与工期，承诺要能兑现。</p>
+              </div>
+              <div class="cap-help-row">
+                <span class="cap-help-tag confirm">待确认</span>
+                <p>含义：素材不足或事实暂不明确，先不写死。正文<b>不写具体能力参数与指标</b>，按「本项目建设内容（具体规则需求确认阶段固化）」兜底。</p>
+                <p class="cap-help-effect">选中的后果：交稿安全、绝不虚构；但带风险的条目（★条款/高分项）若拖到开标仍没拍板会失分甚至废标——机检会提示「开标前必须拍板」，请用「复制去确认」线下问清后回来改判。</p>
+              </div>
+            </div>
+          </div>
+          <template v-if="!capabilityItems.length">
+            <p class="hint">AI 对照招标要求与素材索引，逐条建议应答口径：「现有已实现」（须有素材依据）、「本项目建设」（交付内容）或「待确认」；对把握不足或标注风险的条目会给出确认问题，可复制发给研发/售前线下确认后再拍板。确认保存后口径将注入大纲与章节撰写，杜绝虚构能力。</p>
+            <p v-if="!questionnaire.length" class="hint">先完成上方「② 素材检查和需求确认」，AI 检查完成后即可在这里生成口径建议。</p>
+            <button type="button" class="primary" :disabled="Boolean(busy) || !analysis || !questionnaire.length" @click="onGenerateCapability">AI 生成口径建议</button>
+            <div v-if="busy === 'capability'" class="status-row">
+              <StatusDot tone="running">正在对照招标要求与素材逐项判断应答口径…</StatusDot>
+              <span class="hint" style="margin:0">处理期间请保持页面打开</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="req-toolbar">
+              <button type="button" class="link-btn" :disabled="Boolean(busy)" @click="onGenerateCapability">重新生成建议</button>
+              <span class="hint" style="margin:0">需拍板的条目排在上方（待确认/低置信/有风险），逐条改判后点「保存口径」；低风险条目按 AI 建议直接生效。「现有已实现」须有素材依据，否则机检会提示。</span>
+            </div>
+            <!-- 口径确认项（2026-11-19）：需拍板区平铺决策包（置信度/确认问题/补证指引/风险），
+                 风险与低置信排最前；低风险区默认折叠只留计数，想核对再展开 -->
+            <template v-if="capDecisionRows.length">
+              <h4>需拍板（{{ capDecisionRows.length }} 条）</h4>
+              <div v-for="(item, index) in capDecisionRows" :key="`cap-d-${index}`" class="cap-item">
+                <div class="cap-head">
+                  <strong>{{ item.title }}</strong>
+                  <span class="cap-badge" :class="`conf-${item.confidence || 'medium'}`">{{ CONFIDENCE_LABELS[item.confidence || "medium"] }}</span>
+                  <span v-if="item.risk_note" class="cap-badge risk">有风险</span>
+                </div>
+                <p v-if="item.requirement" class="cap-req">{{ item.requirement }}</p>
+                <div class="q-actions cap-actions">
+                  <label v-for="(label, stanceValue) in STANCE_LABELS" :key="stanceValue" class="radio" :title="STANCE_HINTS[stanceValue]">
+                    <input v-model="item.stance" type="radio" :name="`cap-d-${index}`" :value="stanceValue">{{ label }}
+                  </label>
+                </div>
+                <p v-if="item.evidence" class="cap-evidence">素材依据：{{ item.evidence }}</p>
+                <p v-else-if="item.stance === 'existing'" class="cap-evidence warn">该口径为「现有已实现」但没有素材依据——建议补充素材或改判，保存后机检会持续提示</p>
+                <p v-if="item.confirm_question || item.evidence_needed" class="cap-confirm">
+                  <template v-if="item.confirm_question">确认问题：{{ item.confirm_question }}<template v-if="item.confirm_owner">（建议找{{ item.confirm_owner }}确认）</template></template>
+                  <template v-if="item.evidence_needed"><br>补齐证据可改判「现有已实现」：{{ item.evidence_needed }}</template>
+                  <button type="button" class="link-btn" style="margin-left:6px" @click="copyCapabilityQuestion(item)">复制去确认</button>
+                </p>
+                <p v-if="item.risk_note" class="cap-risk">风险：{{ item.risk_note }}</p>
+                <p v-if="item.note" class="hint" style="margin:2px 0 0">{{ item.note }}</p>
+              </div>
+            </template>
+            <template v-if="capLowRiskRows.length">
+              <h4 class="cap-zone-head">
+                低风险·按建议确认（{{ capLowRiskRows.length }} 条）
+                <button type="button" class="link-btn" @click="capLowRiskExpanded = !capLowRiskExpanded">{{ capLowRiskExpanded ? "收起 ▴" : "展开核对 ▾" }}</button>
+              </h4>
+              <p class="hint" style="margin:0 0 6px">这些建议置信度高且依据齐全——点「保存口径」即按建议生效；展开可逐条核对或改判。</p>
+              <template v-if="capLowRiskExpanded">
+                <div v-for="(item, index) in capLowRiskRows" :key="`cap-l-${index}`" class="cap-item cap-item-dim">
+                  <div class="cap-head">
+                    <strong>{{ item.title }}</strong>
+                    <span class="cap-badge" :class="`conf-${item.confidence || 'medium'}`">{{ CONFIDENCE_LABELS[item.confidence || "medium"] }}</span>
+                  </div>
+                  <p v-if="item.requirement" class="cap-req">{{ item.requirement }}</p>
+                  <div class="q-actions cap-actions">
+                    <label v-for="(label, stanceValue) in STANCE_LABELS" :key="stanceValue" class="radio" :title="STANCE_HINTS[stanceValue]">
+                      <input v-model="item.stance" type="radio" :name="`cap-l-${index}`" :value="stanceValue">{{ label }}
+                    </label>
+                  </div>
+                  <p v-if="item.evidence" class="cap-evidence">素材依据：{{ item.evidence }}</p>
+                  <p v-if="item.note" class="hint" style="margin:2px 0 0">{{ item.note }}</p>
+                </div>
+              </template>
+            </template>
+            <h4>口径卡（全稿统一措辞）</h4>
+            <div class="gen-row">
+              <span class="gen-label">统一称谓</span>
+              <div class="gen-field gen-inline">
+                <label v-for="option in ['我司', '我公司', '我方', '本公司']" :key="option" class="radio">
+                  <input v-model="styleCardDraft.self_reference" type="radio" name="cap-self" :value="option" :disabled="Boolean(busy)">{{ option }}
+                </label>
+              </div>
+            </div>
+            <div class="gen-row">
+              <span class="gen-label">公司名</span>
+              <div class="gen-field gen-inline">
+                <input v-model="styleCardDraft.company_name" type="text" class="cap-input" placeholder="全稿统一公司名（可留空）" :disabled="Boolean(busy)">
+              </div>
+            </div>
+            <div class="gen-row">
+              <span class="gen-label">项目简称</span>
+              <div class="gen-field gen-inline">
+                <input v-model="styleCardDraft.project_short_name" type="text" class="cap-input" placeholder="全稿统一项目名（可留空）" :disabled="Boolean(busy)">
+              </div>
+            </div>
+            <div class="gen-row">
+              <span class="gen-label">禁用词</span>
+              <div class="gen-field gen-inline">
+                <input v-model="forbiddenWordsText" type="text" class="cap-input" placeholder="逗号/顿号分隔，如：现有支持、行业领先（可留空）" :disabled="Boolean(busy)">
+              </div>
+            </div>
+            <div class="req-save-bar">
+              <button type="button" class="ghost" :disabled="Boolean(busy)" @click="onSaveCapability">
+                {{ busy === "capabilitySave" ? "保存中…" : "保存口径" }}
+              </button>
+              <span v-if="capabilitySaved" class="hint" style="margin:0;color:#389e0d">口径已保存并注入大纲/撰写；修改口径后已生成的大纲会标记为基于旧需求。</span>
+            </div>
+          </template>
+        </div>
         <!-- 追问侧栏（决策 32a / 43）：聊天式——历史按时间正序从上往下，输入框固定在卡片底部 -->
         <div class="card qa-card">
-          <h3>额外的需求</h3>
+          <h3>④ 额外的需求</h3>
           <p class="hint" style="margin:0 0 8px">每条问答点「采纳并入需求」即时生效，无需统一保存。如果您有额外的需求，请告诉 AI；AI 将基于招标要素与已索引素材回答，采纳的问答会并入编写需求（{{ supplementalCount }} 条补充说明），供大纲与撰写参考。每次提问按问答微任务计费。</p>
           <div ref="qaThreadEl" class="qa-thread">
             <p v-if="!qaHistory.length && busy !== 'qaAsk'" class="hint qa-empty">还没有提问。在下方输入框告诉 AI 您的额外需求，问答会按时间顺序显示在这里。</p>
@@ -3005,6 +4067,7 @@ onUnmounted(() => {
               <StatusDot tone="running">正在结合素材作答…</StatusDot>
             </div>
           </div>
+          <p v-if="qaActionError" class="wiz-error" style="margin:0 0 8px" role="alert">{{ qaActionError }}</p>
           <div class="qa-input-row">
             <input
               v-model="qaQuestion"
@@ -3026,7 +4089,7 @@ onUnmounted(() => {
               class="primary"
               :disabled="Boolean(busy)"
               @click="onEnterOutline"
-            >{{ busy === "requirements" && saveWillChangeAnswers ? "保存并进入…" : "进入编写大纲" }}</button>
+            >{{ busy === "requirements" && saveWillChangeAnswers ? "保存并进入下一步…" : "下一步：编写大纲" }}</button>
           </div>
         </div>
         <div v-else class="stage-actions">
@@ -3039,11 +4102,54 @@ onUnmounted(() => {
         <div v-if="wizard.spec_stale" class="stale-tip">
           需求/素材已变化，当前大纲基于旧输入。
           <button type="button" class="link-btn" :disabled="Boolean(busy)" @click="onGenerateSpec">重新生成大纲</button>
+          <!-- 目录层数（2026-11-19）：过期重生成前也可就地改层级 -->
+          <div class="gen-row" style="margin:6px 0 0">
+            <span class="gen-label">目录层数</span>
+            <div class="gen-field gen-inline">
+              <button
+                v-for="depth in GENERATION_OUTLINE_DEPTH_CHOICES"
+                :key="depth"
+                type="button"
+                class="chip"
+                :class="{ active: genOptions.outline_depth === depth }"
+                :disabled="Boolean(busy)"
+                @click="genOptions.outline_depth = depth"
+              >{{ depth }} 级</button>
+              <span class="hint" style="margin:0 0 0 8px">重新生成时生效</span>
+            </div>
+          </div>
         </div>
+        <!-- 23 号 O7：历史模板素材的目录结构将作为层级/覆盖面参照注入大纲生成 -->
+        <p v-if="historyTemplateCount" class="hint" style="margin:0;color:#389e0d">
+          已识别 {{ historyTemplateCount }} 份「历史模板」素材——生成大纲时将参照其目录结构（仅作层级与覆盖面参照，不照抄章节名）。
+        </p>
         <div class="card">
           <template v-if="!specNodes.length">
             <p class="hint">AI 将根据编写需求、招标要素与素材索引生成大纲：目录结构＋每章摘要＋图表规划。</p>
+            <!-- 目录层数（2026-11-19 用户反馈：编写大纲处要能选层级）——生成前就地选择，默认 4 级；
+                 与步骤二生成要求同一数据源（genOptions），此处改动随生成落库 -->
+            <div class="gen-row" style="margin-bottom:10px">
+              <span class="gen-label">目录层数</span>
+              <div class="gen-field gen-inline">
+                <button
+                  v-for="depth in GENERATION_OUTLINE_DEPTH_CHOICES"
+                  :key="depth"
+                  type="button"
+                  class="chip"
+                  :class="{ active: genOptions.outline_depth === depth }"
+                  :disabled="Boolean(busy)"
+                  @click="genOptions.outline_depth = depth"
+                >{{ depth }} 级</button>
+                <span class="hint" style="margin:0 0 0 8px">目录的目标层级，默认 4 级（章-节-条-目）；想改层级时，调整后重新生成大纲</span>
+              </div>
+            </div>
             <button type="button" class="primary" :disabled="Boolean(busy)" @click="onGenerateSpec">生成编写大纲</button>
+            <!-- 2026-11-29 付费墙后移：零余额用户的付费墙就在这个按钮上（解读与问卷已免费试用），
+                 点下去后端回 402 并弹「去充值」；这里先常驻一行说明，不让用户点了才知道 -->
+            <p v-if="zeroBalance" class="hint" style="margin:8px 0 0">
+              当前可用点数为 0：生成编写大纲需要消耗点数（解读与问卷为免费试用）。
+              <button type="button" class="link-btn" @click="openRecharge">去充值</button>
+            </p>
             <div v-if="busy === 'spec'" class="status-row">
               <StatusDot tone="running">正在检索素材并编排章节结构…</StatusDot>
               <span class="hint" style="margin:0">处理期间请保持页面打开</span>
@@ -3054,6 +4160,7 @@ onUnmounted(() => {
             <div v-else-if="indexingMaterials.length" class="status-row">
               <StatusDot tone="waiting">{{ indexingSummary(indexingMaterials) }}；生成的大纲暂不包含这些素材，建议索引完成后再生成</StatusDot>
             </div>
+            <p v-if="specActionError && specErrorAt === 'toolbar'" class="spec-inline-error" role="alert">{{ specActionError }}</p>
           </template>
           <template v-else>
             <div class="spec-toolbar">
@@ -3064,10 +4171,20 @@ onUnmounted(() => {
                 <button type="button" class="ghost" @click="setAllCollapsed(true)">全部收起</button>
                 <span v-if="specDirty" class="dirty-tip">有未保存的修改</span>
               </div>
-              <span class="spec-stat" :title="specWordTarget ? '字数目标来自需求确认阶段的生成要求；仅作对照，不强制' : ''">
-                <template v-if="specWordTarget">目标 {{ formatWordCount(specWordTarget) }}<template v-if="specScopeLabel">（{{ specScopeLabel }}）</template> · </template>{{ specNodes.length }} 章 · 当前约 {{ formatWordCount(specTotalWords) }}
+              <span
+                class="spec-stat"
+                :class="{ 'at-limit': specAtLimit }"
+                :title="specAtLimit ? specLimitHint : '字数目标来自需求确认阶段的生成要求；仅作对照，不强制'"
+              >
+                <template v-if="specWordTarget">目标 {{ formatWordCount(specWordTarget) }}<template v-if="specScopeLabel">（{{ specScopeLabel }}）</template> · </template>{{ specNodes.length }}/{{ OUTLINE_MAX_NODES }} 章 · 当前约 {{ formatWordCount(specTotalWords) }}
               </span>
             </div>
+            <p v-if="specActionError && specErrorAt === 'toolbar'" class="spec-inline-error" role="alert">{{ specActionError }}</p>
+            <div v-if="specNotice" class="spec-notice" role="status">
+              <!-- 系统取舍与 AI 合并是两件事（后端用换行分段），分行显示 -->
+              <p v-for="(part, index) in specNotice.split('\n')" :key="index">{{ part }}</p>
+            </div>
+            <p v-else-if="specAtLimit" class="spec-at-limit">大纲已达 {{ OUTLINE_MAX_NODES }} 个章节上限，不能再添加章节；如需新增，请先删除或合并现有章节。</p>
             <div class="spec-revise">
               <input
                 v-model="reviseInstruction"
@@ -3115,6 +4232,7 @@ onUnmounted(() => {
                   <input
                     v-model="row.node.title"
                     class="spec-title"
+                    :maxlength="SPEC_TITLE_MAX_CHARS"
                     @input="markSpecDirty"
                     @focus="openDetailUid = row.uid"
                   >
@@ -3124,8 +4242,8 @@ onUnmounted(() => {
                   <span class="row-actions">
                     <button type="button" class="link-btn" title="上移（含子树）" @click="moveNode(row.index, -1)">↑</button>
                     <button type="button" class="link-btn" title="下移（含子树）" @click="moveNode(row.index, 1)">↓</button>
-                    <button type="button" class="link-btn" @click="addNode(subtreeEndOf(row.index), row.node.level + 1)">加子章</button>
-                    <button type="button" class="link-btn" @click="addNode(subtreeEndOf(row.index), row.node.level)">加同级</button>
+                    <button type="button" class="link-btn" :disabled="Boolean(addChildDisabledReason(row.node.level))" :title="addChildDisabledReason(row.node.level)" @click="addNode(subtreeEndOf(row.index), row.node.level + 1)">加子章</button>
+                    <button type="button" class="link-btn" :disabled="specAtLimit" :title="specAtLimit ? specLimitHint : ''" @click="addNode(subtreeEndOf(row.index), row.node.level)">加同级</button>
                     <button type="button" class="link-btn danger" @click="removeNode(row.index)">删</button>
                     <button type="button" class="link-btn" @click="toggleDetail(row.uid)">{{ openDetailUid === row.uid ? "收起" : "编辑" }}</button>
                   </span>
@@ -3135,12 +4253,13 @@ onUnmounted(() => {
                     v-model="row.node.summary"
                     class="spec-summary"
                     rows="2"
+                    :maxlength="SPEC_SUMMARY_MAX_CHARS"
                     placeholder="本章摘要（写作纲领：回应什么、引用哪些素材）"
                     @input="markSpecDirty"
                   />
                   <div class="spec-meta">
-                    <label>段落数 <input v-model.number="row.node.article_count" type="number" min="1" max="8" @input="markSpecDirty"></label>
-                    <label>每段字数 <input v-model.number="row.node.text_count" type="number" min="100" max="3000" step="50" @input="markSpecDirty"></label>
+                    <label>段落数 <input v-model.number="row.node.article_count" type="number" min="1" max="8" @input="markSpecDirty" @blur="clampSpecCount(row.node, 'article_count', SPEC_ARTICLE_COUNT_MIN, SPEC_ARTICLE_COUNT_MAX)"></label>
+                    <label>每段字数 <input v-model.number="row.node.text_count" type="number" min="100" max="3000" step="50" @input="markSpecDirty" @blur="clampSpecCount(row.node, 'text_count', SPEC_TEXT_COUNT_MIN, SPEC_TEXT_COUNT_MAX)"></label>
                   </div>
                   <!-- 配图=否（决策 41）：隐藏图表编辑入口；后端保存时同样强制清空 -->
                   <template v-if="specChartsEnabled">
@@ -3148,25 +4267,32 @@ onUnmounted(() => {
                       <div v-for="(chart, chartIndex) in row.node.charts" :key="chartIndex" class="chart-row">
                         <select v-model="chart.type" @change="markSpecDirty">
                           <option value="table">表格</option>
-                          <option value="mermaid">图示</option>
+                          <option value="pie">占比图</option>
+                          <option value="bar">柱状对比图</option>
+                          <option value="arch">架构图</option>
+                          <option value="flow">流程图</option>
+                          <option value="seq">时序图</option>
+                          <option value="gantt">横道图</option>
+                          <option value="mermaid">图示（存量）</option>
                         </select>
                         <input v-model="chart.title" placeholder="图表标题" @input="markSpecDirty">
                         <input v-model="chart.points" placeholder="要点" @input="markSpecDirty">
                         <button type="button" class="link-btn danger" @click="row.node.charts?.splice(chartIndex, 1); markSpecDirty()">删</button>
                       </div>
                     </div>
-                    <button type="button" class="link-btn" @click="addChart(row.node)">＋图表计划</button>
+                    <button type="button" class="link-btn" :disabled="(row.node.charts?.length || 0) >= SPEC_CHARTS_MAX" :title="(row.node.charts?.length || 0) >= SPEC_CHARTS_MAX ? `每章最多规划 ${SPEC_CHARTS_MAX} 个图表` : ''" @click="addChart(row.node)">＋图表计划</button>
                   </template>
                   <p v-else class="hint" style="margin:4px 0 0">生成要求已选择「不配图」：本章不规划图表，正文全部以文字表达。</p>
                 </div>
               </div>
             </div>
           </template>
+          <p v-if="specNodes.length && specActionError && specErrorAt === 'actions'" class="spec-inline-error" style="margin:10px 0 0" role="alert">{{ specActionError }}</p>
         </div>
         <div v-if="specNodes.length" class="stage-actions">
           <button type="button" class="ghost" :disabled="Boolean(busy)" @click="gotoStage(1)">上一步</button>
           <button type="button" class="primary" :disabled="Boolean(busy) || !canConfirmSpec" @click="onConfirmSpec">
-            {{ wizard.spec_confirmed_at ? "已确认（再次进入撰写）" : "确认大纲，进入逐章撰写" }}
+            {{ wizard.spec_confirmed_at ? "已确认（再次进入撰写）" : "下一步：逐章撰写（确认大纲）" }}
           </button>
         </div>
         <div v-else class="stage-actions">
@@ -3209,35 +4335,178 @@ onUnmounted(() => {
                 </label>
               </div>
             </div>
-            <div class="mode-row">
-              <label class="radio"><input v-model="writeMode" type="radio" value="auto">自动连写（每章生成完自动写入 Word）</label>
-              <label class="radio"><input v-model="writeMode" type="radio" value="confirm">逐章确认（每章预览后手动写入）</label>
-            </div>
+            <!-- 2026-10-24 用户反馈：固定「审读后统一写入」，不再让用户选写入模式 -->
+            <p class="hint" style="margin:0 0 10px">流程固定为「审读后统一写入」：全文云端生成 → 推荐先「AI 审读优化全稿」→ 再统一写入 Word。</p>
             <button type="button" class="primary" :disabled="Boolean(busy)" @click="onStartWriting">开始撰写</button>
             <p class="hint">点「开始撰写」会在 Word 当前光标处建立插入锚点——请先在 Word 中点击要开始插入的位置。</p>
           </template>
           <template v-else>
             <div class="writing-head">
               <StatusDot :tone="taskTone">{{ taskStatusText }}</StatusDot>
-              <span>已写入 {{ writtenCount }} / {{ sections.length }} 章<template v-if="writtenWords"> · {{ writtenWords.toLocaleString() }} 字</template></span>
-              <span v-if="taskRunning" class="hint" style="margin:0">撰写与写入在后台进行，可离开此页；重新进入会自动恢复进度</span>
+              <!-- 审读任务上下文不显示「已写入 X / N 章」（分母是本轮修订章数，曾把全稿 60 章
+                   误读成 20 章）——改显全稿口径，修订/写入进度在下方区块分别说明 -->
+              <span v-if="isReviewTask">
+                全稿 {{ reviewChaptersTotal || sections.length }} 章<template v-if="reviewTotalWords"> · {{ reviewTotalWords.toLocaleString() }} 字</template> · 已修订 {{ reviewRevisedSoFar }} 章
+              </span>
+              <span v-else>已写入 {{ writtenCount }} / {{ sections.length }} 章<template v-if="writtenWords"> · {{ writtenWords.toLocaleString() }} 字</template></span>
+              <span v-if="taskRunning" class="hint" style="margin:0">{{ writeMode === "review" ? "全文生成中，完成后统一写入 Word；可离开此页，重新进入会自动恢复进度" : "撰写与写入在后台进行，可离开此页；重新进入会自动恢复进度" }}</span>
               <button v-if="taskRunning" type="button" class="ghost" :disabled="Boolean(busy)" @click="onCancelTask">取消撰写</button>
             </div>
+            <!-- 审读后统一写入（2026-10-24 默认）：完成后先引导 AI 审读，再统一写入；
+                 一轮封顶后（isReviewTask）改提示直接写入修订版 -->
+            <p
+              v-if="!taskRunning && writeMode === 'review' && generatedCount > 0 && writtenCount === 0 && !isReviewTask"
+              class="hint"
+              style="margin:0 0 6px"
+            >全文已生成。推荐先「AI 审读优化全稿」找出问题并自动修订重点章节，再点「写入 Word」统一输出；着急成稿也可直接写入。</p>
+            <!-- 2026-11-19 生产工单：明确告知「审读优化不会减少章节」，防把本轮修订章数误读成全稿章数；
+                 审读运行中也展示（全目录 + 审读中/修订中标识，2026-11-19 用户反馈） -->
+            <p
+              v-if="isReviewTask"
+              class="hint"
+              style="margin:0 0 6px"
+            >AI 审读优化不会删减章节——全稿 {{ reviewChaptersTotal || sections.length }} 章内容完整保留，下方为全稿章节目录；「写入 Word / 重新写入 Word」始终输出全稿全部章节。</p>
+            <!-- 2026-10-25 按键优化：主流程动作（审读/写入）升为主按钮并按推荐顺序排列；
+                 复制全稿文本（原名「复制全稿 Markdown」）带用途说明；移除类破坏性操作右置隔开 -->
             <div v-if="!taskRunning && (generatedCount > 0 || writtenCount > 0)" class="writing-tools">
+              <div class="flow-actions">
+                <button
+                  v-if="canStartReview && writtenCount === 0"
+                  type="button"
+                  class="primary"
+                  :disabled="Boolean(busy)"
+                  title="AI 通读全稿找出影响得分的问题并自动修订重点章节（消耗点数，提交前先出预估确认）"
+                  @click="onStartReview"
+                >{{ busy === "review" ? "AI 审读优化中…" : "AI 审读优化全稿（推荐先做）" }}</button>
+                <button
+                  v-if="generatedCount > 0"
+                  type="button"
+                  :class="canStartReview && writtenCount === 0 ? 'ghost' : 'primary'"
+                  :disabled="Boolean(busy)"
+                  title="把已生成的全部章节统一写入当前 Word 文档（不调用 AI、不计费）"
+                  @click="onRewriteAllSections"
+                >{{ writtenCount > 0 ? "重新写入 Word" : "写入 Word" }}（{{ generatedCount }} 章待写入）</button>
+              </div>
               <button
-                v-if="generatedCount > 0"
+                type="button"
+                class="link-btn"
+                :disabled="copyDraftBusy"
+                title="复制全部已生成章节的 Markdown 源文本（含表格与图示源码），可粘贴到任意编辑器继续加工"
+                @click="copyFullDraft"
+              >{{ copyDraftBusy ? "聚合中…" : "复制全稿文本" }}</button>
+              <!-- 23 号 O5：撰写完成后可发起一轮 AI 审读（找问题+自动修订重点章，计费预估确认）；
+                   已写入后审读降为次要入口（主按钮只在未写入时占据推荐位） -->
+              <button
+                v-if="canStartReview && writtenCount > 0"
                 type="button"
                 class="link-btn"
                 :disabled="Boolean(busy)"
-                @click="onRewriteAllSections"
-              >重新写入 Word（{{ generatedCount }} 章待写入）</button>
+                title="AI 通读全稿找出影响得分的问题并自动修订重点章节（消耗点数，提交前先出预估确认）"
+                @click="onStartReview"
+              >{{ busy === "review" ? "AI 审读优化中…" : "AI 审读优化全稿" }}</button>
               <button
                 v-if="writtenCount > 0"
                 type="button"
-                class="link-btn danger"
+                class="link-btn danger remove-all-btn"
                 :disabled="Boolean(busy)"
+                title="从当前 Word 文档删除全部 AI 撰写章节及你在其中的手工修改（一次 Ctrl+Z 可整体恢复）；移除后可在目标位置重新写入"
                 @click="onRemoveAllSections"
               >移除全部 AI 内容</button>
+            </div>
+            <!-- 23 号 O5：审读报告（Reader 问题清单 + 自动修订统计；修订章用「替换 Word 中本章」更新）
+                 + 2026-11-19：severity 优先选章说明 + 待修订章「继续修订」入口（用户决定，逐段预估确认）
+                 + 2026-11-19（二轮反馈）：明细默认收起只留概要（严重程度分布 + 修订统计），愿意看再展开 -->
+            <div v-if="!taskRunning && isReviewTask && reviewFindings.length" class="card qc-card">
+              <h3>审读报告</h3>
+              <p class="hint" style="margin:0 0 8px">
+                AI 通读全稿 {{ reviewChaptersTotal || sections.length }} 章，发现 {{ reviewFindings.length }} 个问题
+                （严重 {{ reviewSeverityCounts.high }} · 中等 {{ reviewSeverityCounts.medium }} · 轻微 {{ reviewSeverityCounts.low }}）；
+                本轮已自动修订 {{ reviewRevisedCount }} 章（按严重程度优先选章，单轮上限 20 章）。
+                <template v-if="reviewPending.length">仍有 {{ reviewPending.length }} 章待修订（含 {{ reviewPendingHighCount }} 章严重问题）。</template>
+                <template v-else>待修订章节已全部处理。</template>
+              </p>
+              <div v-if="reviewPending.length" style="margin:0 0 10px">
+                <button
+                  type="button"
+                  class="ghost"
+                  :disabled="Boolean(busy)"
+                  title="按上轮审读结论继续修订剩余问题章节（不通读全稿，费用低于完整审读；提交前先出预估确认）"
+                  @click="onStartReviewContinue"
+                >{{ busy === "review" ? "AI 修订中…" : `继续修订剩余 ${reviewPending.length} 章（预估后确认）` }}</button>
+                <p class="hint" style="margin:6px 0 0">
+                  待修订章节：
+                  <template v-for="(item, index) in reviewPending" :key="item.node_id"
+                    >{{ index ? "、" : "" }}{{ item.node_id }}{{ item.top_severity === "high" ? "（严重）" : "" }}</template>
+                </p>
+              </div>
+              <button
+                type="button"
+                class="link-btn"
+                @click="reviewFindingsExpanded = !reviewFindingsExpanded"
+              >{{ reviewFindingsExpanded ? "收起问题明细 ▴" : `展开全部 ${reviewFindings.length} 条问题明细 ▾` }}</button>
+              <template v-if="reviewFindingsExpanded">
+                <ul class="qc-list findings-list">
+                  <li
+                    v-for="(item, index) in reviewFindings"
+                    :key="index"
+                    :class="{ error: item.severity === 'high', warn: item.severity === 'medium' }"
+                  >
+                    <span class="qc-badge" :class="`rev-${item.severity}`">{{ REVIEW_SEVERITY_TEXT[item.severity] }}</span>
+                    <span v-if="item.node_id" class="qc-node">{{ item.node_id }}</span>
+                    <template v-if="item.where">{{ item.where }}：</template>{{ item.issue }}
+                  </li>
+                </ul>
+                <p class="hint">严重/中等问题对应的章节已自动修订（目录中标「已修订」）；轻微问题未改动、仅供人工参考。注意：AI 修订只更新系统里的稿子，<b>Word 文档仍是旧版</b>，需手动更新——逐章更新：在下方目录对「已修订」的章节点「替换 Word 中本章」（原位替换旧章，只动该章，其余内容不变）；整本更新：先「移除全部 AI 内容」（一次 Ctrl+Z 可整体恢复）再「重新写入 Word」。</p>
+              </template>
+            </div>
+            <!-- 23 号 O1/O6 + 2026-10-25 质检自动修复闭环：error 项由系统自动修复并复检后才呈现，
+                 用户不再面对「需处理」清单；残留（多轮未消除，罕见）才出现且直接给重生成指引 -->
+            <div v-if="!taskRunning && (docChecks.length || autoFixInfo)" class="card qc-card">
+              <h3>全稿质检报告</h3>
+              <p class="hint" style="margin:0 0 8px">
+                <template v-if="autoFixInfo && autoFixInfo.fixedTotal">系统已自动修复 {{ autoFixInfo.fixedTotal }} 处不合格项（经 {{ autoFixInfo.rounds }} 轮修复复检）。</template>
+                <template v-if="autoFixInfo && autoFixInfo.renumberedCaptions">已重排图表编号 {{ autoFixInfo.renumberedCaptions }} 处（消除跨章重号）。</template>
+                <template v-if="autoFixInfo && autoFixInfo.compressedNodes">已压缩超稿章节 {{ autoFixInfo.compressedNodes }} 章向规划篇幅收敛。</template>
+                <template v-if="docCheckErrors.length">仍有 {{ docCheckErrors.length }} 处经自动修复未完全消除——建议对相应章节单章重生成。</template>
+                <template v-else>全稿机检通过。</template>
+                <template v-if="docCheckWarnings.length">另有 {{ docCheckWarnings.length }} 条提示供人工确认。</template>
+              </p>
+              <ul v-if="docChecks.length" class="qc-list">
+                <li v-for="(item, index) in docChecks" :key="index" :class="item.severity">
+                  <span class="qc-badge">{{ item.severity === "error" ? "建议重生成" : "提示" }}</span>
+                  <span v-if="item.node_id" class="qc-node">{{ item.node_id }}</span>
+                  {{ item.detail }}
+                </li>
+              </ul>
+            </div>
+            <!-- 23 号批次五 E1：图表统计（bidfig 模式正文不应再出现 mermaid；降级=数据无效已省略） -->
+            <div v-if="!taskRunning && figStats && (figStats.bidfig || figStats.mermaid || figStats.degraded)" class="card qc-card">
+              <h3>图表统计</h3>
+              <p class="hint" style="margin:0">
+                引擎：{{ figStats.fig_mode === "bidfig" ? "新版渲染（bidfig）" : "标准（mermaid）" }}；
+                bidfig {{ figStats.bidfig }} 块 · mermaid {{ figStats.mermaid }} 块 · 数据无效已省略 {{ figStats.degraded }} 块。
+                <template v-if="figStats.fig_mode === 'bidfig' && figStats.mermaid">
+                  当前为新版渲染，正文不应出现 mermaid 图——建议对相关章节单章重生成。</template>
+              </p>
+            </div>
+            <!-- 23 号 O2：得分点覆盖矩阵（无评分台账时 summary 不含该字段，卡片自动隐藏） -->
+            <div v-if="!taskRunning && scoreCoverage.length" class="card qc-card">
+              <h3>得分点覆盖</h3>
+              <p class="hint" style="margin:0 0 8px">
+                {{ scoreCoverage.length }} 个评分项已映射<template v-if="businessScoreItems.length">（含商务/报价类 {{ businessScoreItems.length }} 项，商务人工准备、不计入覆盖）</template><template v-if="bidderFactScoreItems.length">（{{ bidderFactScoreItems.length }} 项靠持证人数/行驶证/过往经验等投标人既有材料得分，技术章只在正文写「（请补充）」指向商务附件，不计入覆盖）</template>；<template v-if="uncoveredScoreItems.length">技术类尚有 {{ uncoveredScoreItems.length }} 项未覆盖——超出技术标生成范围或需在大纲补章（商务标请线下编制）。</template><template v-else>技术类评分项均有章节响应。</template>
+              </p>
+              <ul class="qc-list coverage-list">
+                <li
+                  v-for="(item, index) in scoreCoverage"
+                  :key="index"
+                  :class="{ error: !item.is_business && !item.needs_bidder_facts && !item.covered_by.length, facts: item.needs_bidder_facts }"
+                >
+                  <span class="qc-badge">{{ coverageBadgeText(item) }}</span>
+                  <span class="score-title">{{ item.title }}</span>
+                  <span v-if="item.weight" class="score-weight">{{ item.weight }}</span>
+                  <span v-if="item.covered_by.length" class="qc-node">{{ item.covered_by.join("、") }}</span>
+                </li>
+              </ul>
             </div>
             <div v-if="writeError" class="wiz-error">
               {{ writeError }}
@@ -3248,11 +4517,18 @@ onUnmounted(() => {
                 <span class="log-time">{{ log.time }}</span>{{ log.text }}
               </div>
             </div>
+            <!-- 2026-11-19 用户反馈：审读运行中也展示全稿目录，正在审读的批/正在修订的章带状态标识 -->
+            <p v-if="isReviewTask" class="hint" style="margin:0 0 6px">
+              <template v-if="taskRunning">正在逐章审读全稿 {{ reviewChaptersTotal || sections.length }} 章目录——标「审读中」的是当前正在通读的章节，进入修订后标「修订中」；其余章节为已生成内容、暂未处理。</template>
+              <template v-else>全稿 {{ reviewChaptersTotal || sections.length }} 章目录如下；本轮自动修订了 {{ reviewRevisedSoFar }} 章（标「已修订」，已更新为修订版），其余章节为原生成内容、未改动。</template>
+            </p>
             <ul class="section-list">
               <li v-for="section in sortedSections" :key="section.node_id" class="section-row">
                 <span class="doc-name">{{ section.node_id }} {{ displayTitle(section.node_id, section.title) }}</span>
                 <StatusDot v-if="writingNode === section.node_id" tone="running">写入 Word 中…</StatusDot>
-                <StatusDot v-else :tone="sectionTone(section.status)">{{ SECTION_STATUS_TEXT[section.status] || section.status }}</StatusDot>
+                <!-- 2026-11-19 用户反馈：审读轮全目录展示——正在审读的批/正在修订的章给运行态标识 -->
+                <StatusDot v-else-if="reviewingNodes.has(section.node_id)" tone="running">审读中…</StatusDot>
+                <StatusDot v-else :tone="sectionTone(section.status)">{{ sectionStatusText(section) }}</StatusDot>
                 <button
                   v-if="section.status === 'generated' && !writingNode"
                   type="button"
@@ -3267,7 +4543,7 @@ onUnmounted(() => {
                   @click="onRegenerateSection(section.node_id)"
                 >重生成</button>
                 <button
-                  v-if="!taskRunning && section.status === 'generated' && writtenCount > 0"
+                  v-if="!taskRunning && section.status === 'generated' && (writtenCount > 0 || isReviewTask)"
                   type="button"
                   class="link-btn"
                   @click="replaceSectionInWord(section.node_id)"
@@ -3298,6 +4574,12 @@ onUnmounted(() => {
       <div class="preview-body">
         <template v-for="(segment, index) in previewSegments" :key="index">
           <pre v-if="segment.kind === 'text'" class="preview-text">{{ segment.content }}</pre>
+          <img
+            v-else-if="segment.kind === 'svg'"
+            :src="svgToDataUrl(segment.content)"
+            alt="图表预览"
+            style="max-width: 100%; height: auto"
+          >
           <blockquote v-else class="preview-mermaid">
             <pre>{{ segment.content }}</pre>
           </blockquote>
@@ -3319,6 +4601,8 @@ onUnmounted(() => {
 .hero-card{position:relative;overflow:hidden;border-top:3px solid var(--brand)}
 .hero-card::after{content:"";position:absolute;right:-34px;top:-52px;width:116px;height:116px;border-radius:50%;background:linear-gradient(135deg,rgba(215,4,26,.12),rgba(215,4,26,0));pointer-events:none}
 .hero-head{position:relative;z-index:1;display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.hero-head-actions{display:flex;flex:0 0 auto;align-items:center;gap:6px}
+.hero-action.active{border-color:var(--brand);color:var(--brand)}
 .section-kicker{margin-bottom:5px;color:var(--brand);font-size:10px;font-weight:700;letter-spacing:.12em}
 .hero-card h1{position:relative;margin:0;color:#171717;font-size:22px;line-height:1.35}
 .hero-card>p{position:relative;margin:8px 0 13px;color:#777;font-size:12px;line-height:1.65}
@@ -3358,10 +4642,19 @@ onUnmounted(() => {
 .stage-item:disabled{opacity:.45;cursor:not-allowed}
 .stage-no{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:1px solid currentColor;border-radius:50%;font-size:11px}
 .stage-panel{padding:0 0 24px;display:flex;flex-direction:column;gap:12px}
+/* 2026-10-25 步骤指引：当前阶段标题头（步骤一~四徽标+推荐顺序+第 X/4 步） */
+.stage-head{display:flex;flex-direction:column;gap:4px;padding:10px 14px;background:#fff;border:1px solid #ebebeb;border-radius:10px}
+.stage-head h2{margin:0;font-size:15px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.step-tag{display:inline-flex;align-items:center;padding:1px 10px;border-radius:999px;background:#fdeaea;color:#d7041a;font-size:12px;font-weight:600;white-space:nowrap}
+.step-progress{margin-left:auto;color:#bbb;font-size:12px;font-weight:400;white-space:nowrap}
+.stage-guide{margin:0;color:#888;font-size:12px;line-height:1.7}
 .card{background:#fff;border:1px solid #ebebeb;border-radius:10px;padding:14px}
 .card h3{margin:0 0 10px;font-size:14px}
 .card h4{margin:14px 0 8px;font-size:13px;color:#555}
 .hint{color:#999;font-size:12px;line-height:1.7;margin:8px 0 0}
+/* 2026-10-23 商务屏蔽：第一步「仅生成技术标书」醒目提示 */
+.tech-only-notice{padding:10px 12px;border:1px solid #bcd3f5;border-left:4px solid #2f6fdd;border-radius:7px;background:#f4f9ff;color:#31465f;font-size:13px;line-height:1.8}
+.tech-only-notice strong{color:#1d4fa5}
 .doc-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .doc-name{font-weight:500;word-break:break-all}
 .upload-btn{display:block;padding:18px;border:1.5px dashed #d9d9d9;border-radius:9px;text-align:center;color:#666;cursor:pointer;margin:4px 0}
@@ -3387,11 +4680,75 @@ onUnmounted(() => {
 .analysis-group{margin:6px 0 8px;font-size:12px}
 .analysis-group>strong{display:block;margin-bottom:2px;color:#555}
 .analysis-reqs{margin:4px 0 8px;padding-left:18px;color:#666;font-size:12px;line-height:1.8}
+/* 评分台账（23 号 O2）：标题/分值/评审标准同行，分值橙色徽标 */
+.score-items>li{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.score-title{color:#444}
+.score-weight{flex:none;padding:0 6px;border-radius:8px;background:#fff7e6;color:#d46b08;font-size:11px;font-weight:600}
+.score-criteria{color:#999;font-size:11.5px}
+/* 全稿质检报告卡 / 得分点覆盖卡（23 号 O1/O2） */
+.qc-card{border-top:3px solid #e6f7ff}
+.qc-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:5px}
+/* 审读问题明细展开态限高滚动（2026-11-19 二轮反馈）：几十条明细也不把页面撑穿 */
+.findings-list{max-height:340px;overflow-y:auto;margin-top:6px;padding-right:4px}
+.qc-list>li{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;padding:5px 8px;border-radius:6px;background:#fafafa;color:#555;font-size:12px;line-height:1.6}
+.qc-list>li.error{background:#fff1f0;color:#a8071a}
+.qc-badge{flex:none;padding:0 7px;border-radius:8px;background:#ededed;color:#666;font-size:10.5px;font-weight:600}
+.qc-list>li.error .qc-badge{background:#ffccc7;color:#a8071a}
+/* 既有事实类得分点（33 号 §5.2）：橙色「需商务附件支撑」——不是错误，但不能算已覆盖 */
+.qc-list>li.facts .qc-badge{background:#ffe7ba;color:#ad4e00}
+.qc-node{flex:none;padding:0 6px;border-radius:6px;border:1px solid #e8e8e8;color:#888;font-size:10.5px}
+/* 审读报告（23 号 O5）：严重红/中等橙/轻微灰徽标，中等行浅橙底 */
+.qc-badge.rev-high{background:#ffccc7;color:#a8071a}
+.qc-badge.rev-medium{background:#ffe7ba;color:#ad4e00}
+.qc-badge.rev-low{background:#ededed;color:#888}
+.qc-list>li.warn{background:#fffbe6;color:#7a5200}
+/* 应答口径卡（23 号 O3/O4）：条目卡 + 素材依据行 + 口径卡输入 */
+.cap-item{padding:9px 10px;border:1px solid #f0f0f0;border-radius:8px;margin-bottom:7px}
+.cap-head strong{font-size:12.5px}
+.cap-req{margin:3px 0 0;color:#888;font-size:12px;line-height:1.6}
+.cap-actions{margin-top:6px;margin-bottom:0}
+.cap-evidence{margin:5px 0 0;color:#389e0d;font-size:11.5px}
+.cap-evidence.warn{color:#d46b08}
+.cap-input{flex:1;min-width:200px;border:1px solid #e5e5e5;border-radius:6px;padding:5px 8px;font-size:12px}
+.cap-input:focus{outline:none;border-color:#d7041a}
+/* 口径确认项（2026-11-19）：置信度/风险徽章 + 确认问题与风险行 + 低风险折叠区弱化 */
+.cap-badge{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:9px;font-size:10.5px;font-weight:600;vertical-align:1px}
+.cap-badge.conf-high{background:#f6ffed;color:#389e0d}
+.cap-badge.conf-medium{background:#fffbe6;color:#d48806}
+.cap-badge.conf-low{background:#fff1f0;color:#cf1322}
+.cap-badge.risk{background:#fff1f0;color:#a8071a}
+.cap-confirm{margin:5px 0 0;color:#0958d9;font-size:12px;line-height:1.6}
+.cap-risk{margin:5px 0 0;color:#a8071a;font-size:12px;line-height:1.6}
+.cap-item-dim{background:#fafafa}
+.cap-zone-head{margin-top:12px}
+/* 三态口径说明展开块（2026-11-19）：含义+选中后果，默认收起只留一行入口 */
+.cap-stance-help{margin:2px 0 8px}
+.cap-stance-help .link-btn{padding-left:0}
+.cap-help-rows{margin-top:6px;display:flex;flex-direction:column;gap:7px}
+.cap-help-row{padding:8px 10px;border:1px solid #f0f0f0;border-radius:8px;background:#fafafa}
+.cap-help-row p{margin:3px 0 0;font-size:12px;line-height:1.7;color:#555}
+.cap-help-row p:first-of-type{margin-top:6px}
+.cap-help-effect{color:#873800}
+.cap-help-tag{display:inline-block;padding:1px 8px;border-radius:9px;font-size:11px;font-weight:600}
+.cap-help-tag.existing{background:#f6ffed;color:#389e0d}
+.cap-help-tag.build{background:#e6f4ff;color:#0958d9}
+.cap-help-tag.confirm{background:#fffbe6;color:#d46b08}
 .analysis-suggest{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0 8px;font-size:12px}
 .suggest-chip{padding:2px 10px;border:1px solid #ffd6d0;border-radius:999px;background:#fff5f4;color:#b80015;cursor:default}
 .material-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
 .material-row,.section-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border:1px solid #f0f0f0;border-radius:7px}
 .link-btn{border:0;background:transparent;color:#1677ff;cursor:pointer;padding:0 2px;font-size:12px}
+.link-btn:disabled{color:#bfbfbf;cursor:not-allowed}
+/* 2026-10-25 按键优化：成稿动作行——主流程按钮组 + 次要链接 + 破坏性操作右置隔开 */
+.writing-tools{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin:2px 0 8px}
+.flow-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.remove-all-btn{margin-left:auto}
+/* 完整操作指引面板（hero 常驻入口展开；类名避开既有 .guide-card=无权限提示卡） */
+.full-guide-card{margin-top:10px}
+.guide-steps{margin:0 0 10px;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:12px;line-height:1.8}
+.guide-steps b{color:#333}
+.guide-sub{margin:0 0 8px;font-size:12px;line-height:1.8;color:#555}
+.guide-sub b{color:#333}
 .link-btn.danger{color:#cf1322}
 .danger{color:#cf1322}
 .stale-tip{padding:8px 12px;border:1px solid #ffe58f;border-radius:7px;background:#fffbe6;color:#8c6d1f;font-size:12px}
@@ -3414,6 +4771,8 @@ button.ghost:disabled{opacity:.5;cursor:not-allowed}
 /* 生成要求卡（决策 38-42） */
 .gen-row{display:flex;align-items:flex-start;gap:10px;padding:6px 0;border-top:1px dashed #f0f0f0}
 .gen-row:first-of-type{border-top:0}
+/* 2026-10-23 商务屏蔽：生成内容固定技术应标的静态展示 */
+.gen-fixed{padding-top:3px;color:#555;font-size:12.5px;line-height:1.6}
 .gen-label{flex:none;width:64px;padding-top:3px;font-size:12.5px;font-weight:600;color:#444}
 .gen-field{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
 .gen-inline{flex-direction:row;flex-wrap:wrap;gap:14px;padding-top:3px}
@@ -3479,6 +4838,12 @@ button.ghost:disabled{opacity:.5;cursor:not-allowed}
 .spec-row:hover .row-actions,.spec-node.open .row-actions{display:flex}
 .spec-detail{margin:0 8px 8px 46px;border-top:1px dashed #e8e8e8;padding:8px 2px 0}
 .spec-stat{color:#999;font-size:12px;line-height:1.5}
+.spec-stat.at-limit{color:#d46b08;font-weight:600}
+/* 大纲区就近提示（2026-11-25）：出错原因 / 超上限取舍说明 / 满额提示 */
+.spec-inline-error{margin:0 0 10px;padding:8px 12px;border:1px solid #ffccc7;border-radius:7px;background:#fff1f0;color:#c23b3b;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.spec-notice,.spec-at-limit{margin:0 0 10px;padding:8px 12px;border:1px solid #ffd591;border-radius:7px;background:#fff7e6;color:#ad6800;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.spec-notice p{margin:0}
+.spec-notice p+p{margin-top:6px}
 .spec-summary{margin:7px 0 5px;resize:vertical}
 .spec-meta{display:flex;gap:16px;color:#777;font-size:12px;align-items:center}
 .spec-meta input{width:70px;border:1px solid #e5e5e5;border-radius:5px;padding:3px 5px;margin-left:4px}
@@ -3494,7 +4859,6 @@ button.ghost:disabled{opacity:.5;cursor:not-allowed}
 .pick-label{flex:1;min-width:0;gap:6px}
 .pick-label input[type=checkbox]{flex:none}
 .pick-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mode-row{display:flex;gap:18px;margin:10px 0 14px}
 .writing-head{display:flex;align-items:center;gap:12px;margin-bottom:8px;flex-wrap:wrap}
 .event-log{max-height:180px;overflow:auto;border:1px solid #f0f0f0;border-radius:8px;padding:8px 10px;margin-bottom:10px;background:#fafafa}
 .log-line{font-size:12px;color:#555;line-height:1.8}

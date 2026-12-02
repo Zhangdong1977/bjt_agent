@@ -116,6 +116,8 @@ class BidWizardIndexTask(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
+    # OCR 用量独立销售倍率快照（迁移 051）：NULL=结算不拆分（OCR 成本跟随功能倍率）
+    ocr_billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
     billing_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False, index=True
     )
@@ -139,7 +141,8 @@ class BidWizardQaTask(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    # questionnaire / spec_generate / spec_revise
+    # tender_analysis（解读）/ questionnaire（问卷 + 追问轮）/ qa_ask（侧栏追问）——未充值用户可免费试用；
+    # spec_generate / spec_revise / capability——必须付费。全集与归类见 services/bid_wizard_free_trial.py
     action: Mapped[str] = mapped_column(String(40), nullable=False)
     status: Mapped[str] = mapped_column(
         String(40), default="running", server_default="running", nullable=False, index=True
@@ -147,6 +150,16 @@ class BidWizardQaTask(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
+    # OCR 用量独立销售倍率快照（迁移 051）：NULL=结算不拆分（OCR 成本跟随功能倍率）
+    ocr_billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
+    # 免费试用标记（迁移 053，2026-11-29 用户决策）：可用余额 ≤ 0 的用户按「解读 / 问卷 / 追问
+    # 免费试用」放行的任务（services/bid_wizard_free_trial.py）。发起时一次落定，结算只认这一列、
+    # 不读钱包现值：True = 销售点 0、成本两列照记（billing.settle_task_consumption 走减免路径）。
+    # 倍率快照照常落真实值，不要用 billing_multiplier=0 表达免费——那与运营配置的「零倍率免费功能」
+    # 分不开，每日免费次数也没法数。
+    free_trial: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     billing_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False, index=True
     )
@@ -189,6 +202,8 @@ class BidWritingTask(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
+    # OCR 用量独立销售倍率快照（迁移 051）：NULL=结算不拆分（OCR 成本跟随功能倍率）
+    ocr_billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
     billing_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False, index=True
     )

@@ -49,12 +49,24 @@ DEFAULT_PACKAGES = (
     ("luxury", "豪华套餐", 100000, "10000", "5000", "plan-icon-luxury", None, 40),
 )
 
+# 充值弹窗活动横幅的初始文案（migration 049 同步种子到 sales_configs.promo_text；
+# 此处仅覆盖 sales_configs 空表的新环境 bootstrap，生产以运营端配置为准）。
+DEFAULT_PROMO_TEXT = (
+    "为庆祝标捷通智能标书检查服务上线，推出重磅优惠活动，充值满50元，赠送5元；"
+    "满100元，赠送20元；满300元，赠送100元；满1000元，赠送500元！充值越多，赠送越多！"
+    "活动随时下架，欢迎尽快充值！"
+)
+
 
 async def ensure_sales_defaults(db: AsyncSession) -> SalesConfig:
     config = await db.get(SalesConfig, "default")
     if config is None:
         config = SalesConfig(
-            id="default", sales_multiplier=Decimal("4"), low_balance_threshold=Decimal("0"), config_version=1
+            id="default",
+            sales_multiplier=Decimal("4"),
+            low_balance_threshold=Decimal("0"),
+            promo_text=DEFAULT_PROMO_TEXT,
+            config_version=1,
         )
         db.add(config)
         await db.flush()
@@ -104,6 +116,21 @@ def multiplier_for_task(config: SalesConfig, task_kind: str) -> Decimal:
         "bid_wizard_write": config.bid_wizard_write_multiplier,
     }.get(task_kind)
     return decimal_value(specific) if specific not in (None, "") else decimal_value(config.sales_multiplier)
+
+
+def ocr_multiplier_for_task(config: SalesConfig) -> Decimal | None:
+    """Independent OCR sales multiplier (migration 051).
+
+    Unlike :func:`multiplier_for_task`, NULL is meaningful here and does NOT
+    fall back to ``sales_multiplier``: it means "do not split OCR pricing", so
+    the task's OCR cost keeps riding the per-kind multiplier (historical
+    behaviour).  A configured value (including 0 = OCR free) is snapshotted
+    onto the task row and applied to the ``usage_type='ocr'`` cost share at
+    settlement.  Global on purpose — the OCR unit price is uniform across
+    task kinds, so no per-kind matrix is warranted.
+    """
+    value = config.ocr_multiplier
+    return decimal_value(value) if value not in (None, "") else None
 
 
 async def list_sales_packages(db: AsyncSession, *, online_only: bool = True) -> list[SalesPackage]:
@@ -173,7 +200,20 @@ async def apply_sales_snapshot(db: AsyncSession, payload: SalesSnapshotPayload) 
         if payload.config.bid_wizard_write_multiplier is not None
         else None
     )
+    # OCR 独立销售倍率（迁移 051）。旧版 operate-two 不推送该键 → None → 置 NULL
+    # （不拆分，OCR 跟随功能倍率），与分功能倍率的兼容规则一致。
+    config.ocr_multiplier = (
+        Decimal(str(payload.config.ocr_multiplier)) if payload.config.ocr_multiplier is not None else None
+    )
     config.low_balance_threshold = point_value(payload.config.low_balance_threshold)
+    # Recharge promo banner copy. An omitted key (older operate-two) keeps the
+    # current value, mirroring the per-feature multiplier compatibility rule;
+    # an explicit value (including "" to take the campaign down) is applied.
+    if "promo_text" in payload.config.model_fields_set:
+        promo_text = (payload.config.promo_text or "").strip()
+        if len(promo_text) > 500:
+            raise HTTPException(status_code=422, detail="充值活动文案不能超过 500 字")
+        config.promo_text = promo_text
     config.config_version = incoming_version
 
     existing = {

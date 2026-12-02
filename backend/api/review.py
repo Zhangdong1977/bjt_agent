@@ -169,7 +169,7 @@ async def start_review(
 
     # Extract concurrency from JWT claims
     from backend.api.deps import oauth2_scheme, get_token_claims
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     token = await oauth2_scheme(request)
     claims = get_token_claims(token)
     # 私有云模式统一覆盖为 private_cloud_sub_agent_concurrency（公有云不变）
@@ -182,6 +182,7 @@ async def start_review(
         status="pending",
         max_concurrency=concurrency,
         billing_multiplier=multiplier_for_task(sales_config, "review"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
         selected_rule_docs=selected_rule_docs,
     )
@@ -831,10 +832,28 @@ async def export_review_pdf(
         }),
     }
 
+    # 修改清单：优先用总体报告里的（schema_version≥2，含原子化/归组）；报告为空的
+    # 旧任务按 P0 粒度兜底（一个不合规明细一行），保证任何任务导出都含清单章。
+    overall_report = task.overall_report or {}
+    checklist = ((overall_report.get("action_checklist") or {}).get("items")) or None
+    if checklist is None:
+        from backend.services.review_consolidation import build_check_item_rows
+
+        todos_result = await db.execute(
+            select(TodoItem).where(TodoItem.session_id == task_id)
+        )
+        checklist = build_check_item_rows(findings, todos_result.scalars().all())["items"]
+
     try:
-        pdf_bytes = build_review_pdf(
+        from fastapi.concurrency import run_in_threadpool
+
+        # reportlab 构建是同步 CPU 活，放到线程池，避免清单/评分表变长后阻塞事件 loop
+        pdf_bytes = await run_in_threadpool(
+            build_review_pdf,
             project.name, task.completed_at, summary, groups,
             overall_report=task.overall_report,
+            checklist=checklist,
+            score_table=overall_report.get("score_table"),
         )
     except HTTPException:
         raise

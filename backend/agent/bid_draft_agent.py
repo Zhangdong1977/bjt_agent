@@ -19,6 +19,10 @@ from typing import Any, Callable, Optional
 
 from sqlalchemy import select
 
+from backend.agent.bid_doc_checks import assemble_checks
+from backend.agent.bidfig import (INVALID_PLACEHOLDER, clamp_bidfig_blocks,
+                                  close_unterminated_bidfig_fence,
+                                  extract_bidfig_fences, render_spec)
 from backend.models import BidDraftSection, BidDraftTask
 from backend.services.llm_factory import create_llm_client
 from backend.services.usage_recorder import instrument_llm_client
@@ -28,7 +32,9 @@ from mini_agent.schema import Message
 logger = logging.getLogger(__name__)
 
 ANALYSIS_CONTEXT_MAX_CHARS = 120_000
-OUTLINE_MAX_NODES = 60
+# 大纲章节总数上限（含子章节），与 AI编标向导共用。2026-11-25 自 60 调到 120：V1 的生成提示词
+# 仍按「不超过 60 个章节」规划，这里只放宽归一时的截尾线——模型偶发超出的章节不再被静默丢弃。
+OUTLINE_MAX_NODES = 120
 OUTLINE_CONTEXT_MAX_CHARS = 4_000
 ANALYSIS_JSON_MAX_CHARS = 8_000
 SECTION_RESULT_MAX_CHARS = 24_000
@@ -49,8 +55,13 @@ __TENDER_TEXT__
   "basic": {"project_name": "", "tendering_unit": "", "opening_date": "", "bid_deadline": "", "budget": ""},
   "tender_requirements": ["招标需求/技术要求要点，每条一句话"],
   "scoring_criteria": ["评分标准要点，每条一句话"],
-  "rejection_items": ["废标/否决条款要点，每条一句话"]
-}"""
+  "rejection_items": [{"title": "废标/否决条款要点（短语）", "requirement": "该条款的具体要求，一句话"}],
+  "scoring_items": [{"title": "评分项名称（照抄评分办法原文）", "weight": "分值或分值区间，如 9分；提取不到留空字符串", "criteria": "该评分项的评审标准要点，一句话"}]
+}
+
+评分办法（评标办法/评分细则章节）逐项拆出可独立计分的评分项进 scoring_items（含分值与评审标准），
+与 scoring_criteria（要点罗列）并存；评分办法整章缺失时 scoring_items 为空数组。
+rejection_items 每条拆 {title, requirement}（title=条款要点短语，requirement=具体要求；提取不到 requirement 留空字符串，不要虚构）。"""
 
 OUTLINE_SYSTEM_PROMPT = (
     "你是资深投标文件编写专家，根据招标要素设计投标文件（标书）章节大纲。"
@@ -73,18 +84,73 @@ __OUTLINE_HINT__
 2. level 为标题层级（1=一级标题），子章节依次加深；
 3. article_count 为建议段落数（1-8），text_count 为每段建议字数（100-3000）。"""
 
-SECTION_SYSTEM_PROMPT = (
-    "你是资深投标文件编写专家。撰写指定章节的正文，内容专业、具体、结构清晰、可直接用于投标文件。"
-    "只输出 Markdown 正文：不要输出本节标题（系统会自动添加），不要输出解释或前言，"
-    "不要把整节内容包进代码块围栏（mermaid 图表除外）。"
-    "严禁虚构公司的资质、业绩、项目、人员与数据；需要事实性内容时用“（请补充）”占位。"
-    "图表运用要求："
-    "①对比、参数、人员配置、职责分工、进度安排等结构化内容，优先用 Markdown 表格表达，不要堆砌长句；"
+_CHART_RULES_MERMAID = (
     "②适合图示表达的内容（项目组织架构、实施/服务流程、应急处理流程、进度计划横道图、占比构成等）"
     "用 mermaid 代码块（```mermaid 围栏）输出，语法必须严格合法（flowchart/gantt/pie/timeline 等），"
     "节点与标签使用中文，整段代码块独占成块、前后留空行，每节 mermaid 图最多 2 张；"
+)
+
+# fig_mode=bidfig（generation_options 开关，默认关）：架构/进度两类高频且真机翻车最多的图
+# 改为输出结构化 JSON，由服务端 bidfig 原语库确定性渲染（见 docs/标书生成-图表原语库-原型）。
+_CHART_RULES_BIDFIG = (
+    "②架构类（系统总体架构、分层结构、项目组织架构）用 ```bidfig 围栏输出一段 JSON"
+    "（独占成块、前后留空行，JSON 外不要添加解释），格式："
+    '{"kind":"arch","title":"图题","layers":[{"name":"层名","modules":[{"name":"模块名","sub":["要点1","要点2"]}]}],'
+    '"side":[{"name":"保障体系","items":["要点1","要点2"]}]}'
+    "（layers 自上而下为层次顺序，side 可省略，最多 3 条）；"
+    "③进度计划（横道图/甘特图）与里程碑用 ```bidfig 围栏输出 JSON，格式："
+    '{"kind":"gantt","title":"图题","phases":[{"name":"阶段名"}],'
+    '"tasks":[{"name":"任务名","phase":0,"start":"2026-11-01","end":"2026-12-10"}],'
+    '"milestones":[{"name":"M1 里程碑","date":"2026-12-10"}]}'
+    "（phase 填 phases 数组下标，milestones 可省略）；"
+    "④流程类（实施流程、服务流程、故障/应急处理流程、验收流程）用 ```bidfig 围栏输出 JSON，格式："
+    '{"kind":"flow","title":"图题","phases":[{"name":"阶段名","steps":[{"name":"步骤名","note":"要点（可省略）"}]}]}'
+    "（阶段即列、1-5 个，可省略 phases 改用顶层 steps 表示单列线性流程）；"
+    "⑤交互时序类（系统对接、模块调用、业务交互过程）用 ```bidfig 围栏输出 JSON，格式："
+    '{"kind":"seq","title":"图题","actors":["参与方A","参与方B","参与方C"],'
+    '"messages":[{"from":0,"to":1,"text":"消息或调用说明"}]}'
+    "（from/to 填 actors 数组下标，返回消息可加 \"dash\":true，参与方 2-6 个）；"
+    # 2026-10-24 用户反馈补充：占比构成（pie）与成组柱状对比（bar）原语上线——
+    # 占比类从"降级表格"清单移出，成为第五/第六种可出图类型。
+    "⑥占比构成类（人员结构、工作量/工期构成、分值分布等）用 ```bidfig 围栏输出 JSON，格式："
+    '{"kind":"pie","title":"图题","unit":"人","items":[{"name":"名称","value":12}]}'
+    "（items 2-12 项，value 填数量、不要自己算百分比，unit 可省略）；"
+    "⑦柱状对比类（性能/服务指标“招标要求 vs 我方应答”、各阶段资源投入等）用 ```bidfig 围栏输出 JSON，格式："
+    '{"kind":"bar","title":"图题","unit":"ms","groups":[{"name":"指标名","bars":[{"name":"招标要求","value":500},{"name":"我方应答","value":200}]}]}'
+    "（groups 1-8 组、每组 bars 1-4 根，value 与正文口径一致；"
+    # 2026-10-25 复盘：11.1 性能指标图把 600秒/5个/99.5% 混进同一根轴——语义误用
+    "各 bars 数值必须同量纲，秒/个/百分比等不同单位的指标不得混入同一张图，此类指标清单一律改用 Markdown 表格）；"
+    "⑧以上图表的日期、名称、数值严禁虚构，日期一律 YYYY-MM-DD 且与正文一致，每节 bidfig 图最多 2 张；"
+    # 2026-10-25 复盘：title 自带「图X-Y」+ 前端系统编号叠加成「图 2-1-1 图2-1 …」双编号
+    "各 bidfig JSON 的 title 只写图题文字（如「系统总体架构」），严禁自带「图/表X-Y」编号（编号由系统统一编排）；"
+    # 2026-10-23 批次五 E1：bidfig 模式实测 mermaid 混出 29%（16/56）——本模式图表只允许
+    # bidfig 围栏与 Markdown 表格，无原语支撑的图示一律表格化，严禁输出 mermaid 代码块。
+    "⑨其余类型图示（地图、界面示意等无原语支撑的）一律改用 Markdown 表格表达；"
+    "本模式严禁输出任何 mermaid 代码块（```mermaid 围栏）；"
+)
+
+SECTION_SYSTEM_PROMPT = (
+    "你是资深投标文件编写专家。撰写指定章节的正文，内容专业、具体、结构清晰、可直接用于投标文件。"
+    "只输出 Markdown 正文：不要输出本节标题（系统会自动添加），不要输出解释或前言，"
+    "不要把整节内容包进代码块围栏（图表代码块除外）。"
+    "严禁虚构公司的资质、业绩、项目、人员与数据；需要事实性内容时用“（请补充）”占位。"
+    "图表运用要求："
+    "①对比、参数、人员配置、职责分工、进度安排等结构化内容，优先用 Markdown 表格表达，不要堆砌长句；"
+    + _CHART_RULES_MERMAID +
     "③图表涉及的名称、日期、数值必须与正文一致，同样严禁虚构；"
     "④纯论述性内容保持文本段落，不要为凑图表而强行图示化。"
+)
+
+SECTION_SYSTEM_PROMPT_BIDFIG = (
+    "你是资深投标文件编写专家。撰写指定章节的正文，内容专业、具体、结构清晰、可直接用于投标文件。"
+    "只输出 Markdown 正文：不要输出本节标题（系统会自动添加），不要输出解释或前言，"
+    "不要把整节内容包进代码块围栏（图表代码块除外）。"
+    "严禁虚构公司的资质、业绩、项目、人员与数据；需要事实性内容时用“（请补充）”占位。"
+    "图表运用要求："
+    "①对比、参数、人员配置、职责分工、进度安排等结构化内容，优先用 Markdown 表格表达，不要堆砌长句；"
+    + _CHART_RULES_BIDFIG +
+    "⑧图表涉及的名称、日期、数值必须与正文一致，同样严禁虚构；"
+    "⑨纯论述性内容保持文本段落，不要为凑图表而强行图示化。"
 )
 
 SECTION_USER_TEMPLATE = """## 项目招标要素（摘要）
@@ -259,11 +325,75 @@ def close_unterminated_mermaid_fence(body: str) -> str:
     return "\n".join(lines) + ("\n" if body.endswith("\n") else "")
 
 
+def chart_quality_stats(text: str) -> dict[str, int]:
+    """assemble 汇总时的图表质检统计（P1 机检最小切片，进任务 summary）：
+
+    - mermaid / bidfig 图表块数与 bidfig 有效数（JSON 可解析且通过原语校验）；
+    - degraded=落盘前 clamp/出口渲染已降级的图块数；
+    - fact_gaps="（请补充）"事实性占位数（写作红线的不虚构出口，量化缺口供运营跟进）。
+    """
+    bidfig_valid = 0
+    lines = text.split("\n")
+    for fence in extract_bidfig_fences(text):
+        payload = "\n".join(lines[fence["start"] + 1: fence["end"]]).strip()
+        try:
+            render_spec(json.loads(payload))
+            bidfig_valid += 1
+        except Exception:  # noqa: BLE001 - 统计口径：任何失败都计入无效
+            pass
+    return {
+        "mermaid": len(extract_mermaid_fences(text)),
+        "bidfig": len(extract_bidfig_fences(text)),
+        "bidfig_valid": bidfig_valid,
+        "degraded": text.count(INVALID_PLACEHOLDER),
+        "fact_gaps": text.count("（请补充）"),
+    }
+
+
+def normalize_rejection_items(value: Any) -> list[dict[str, str]]:
+    """废标/否决条款归一（23 号批次五 E4）：新数据 {title, requirement} 结构化，
+    存量平铺字符串兼容读取（title=原文、requirement 留空）。"""
+    if not isinstance(value, list):
+        return []
+    items: list[dict[str, str]] = []
+    for raw in value[:50]:
+        if isinstance(raw, dict):
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                continue
+            items.append({"title": title[:200], "requirement": str(raw.get("requirement") or "").strip()[:500]})
+        else:
+            title = str(raw or "").strip()
+            if title:
+                items.append({"title": title[:200], "requirement": ""})
+    return items
+
+
 def _bound_analysis(analysis: dict[str, Any]) -> dict[str, Any]:
     def _strings(value: Any, limit: int, max_items: int) -> list[str]:
         if not isinstance(value, list):
             return []
         return [str(item).strip()[:limit] for item in value[:max_items] if str(item).strip()]
+
+    # 评分台账（23 号 O2）：结构化得分点——title 必填，weight/criteria 缺省空串（提取不到不虚构）
+    def _scoring_items(value: Any) -> list[dict[str, str]]:
+        if not isinstance(value, list):
+            return []
+        items: list[dict[str, str]] = []
+        for raw in value[:30]:
+            if not isinstance(raw, dict):
+                continue
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                continue
+            items.append(
+                {
+                    "title": title[:200],
+                    "weight": str(raw.get("weight") or "").strip()[:50],
+                    "criteria": str(raw.get("criteria") or "").strip()[:500],
+                }
+            )
+        return items
 
     basic_raw = analysis.get("basic") if isinstance(analysis.get("basic"), dict) else {}
     basic = {str(key)[:50]: str(value).strip()[:500] for key, value in list(basic_raw.items())[:30]}
@@ -271,7 +401,8 @@ def _bound_analysis(analysis: dict[str, Any]) -> dict[str, Any]:
         "basic": basic,
         "tender_requirements": _strings(analysis.get("tender_requirements"), 1_000, 50),
         "scoring_criteria": _strings(analysis.get("scoring_criteria"), 1_000, 50),
-        "rejection_items": _strings(analysis.get("rejection_items"), 1_000, 50),
+        "rejection_items": normalize_rejection_items(analysis.get("rejection_items")),
+        "scoring_items": _scoring_items(analysis.get("scoring_items")),
     }
 
 
@@ -410,7 +541,8 @@ class BidDraftAgent:
         return scope
 
     async def _generate_section(
-        self, node: dict[str, Any], analysis: dict[str, Any], outline: list[dict[str, Any]]
+        self, node: dict[str, Any], analysis: dict[str, Any], outline: list[dict[str, Any]],
+        fig_mode: str = "mermaid",
     ) -> None:
         self._publish(
             "section_started",
@@ -438,10 +570,13 @@ class BidDraftAgent:
             .replace("__ARTICLE_COUNT__", str(node.get("article_count") or 2))
             .replace("__TEXT_COUNT__", str(node.get("text_count") or 400))
         )
-        body = strip_code_fence(await self._generate(SECTION_SYSTEM_PROMPT, user_prompt))
+        system_prompt = SECTION_SYSTEM_PROMPT_BIDFIG if fig_mode == "bidfig" else SECTION_SYSTEM_PROMPT
+        body = strip_code_fence(await self._generate(system_prompt, user_prompt))
         if not body:
             raise RuntimeError(f"章节「{node['title']}」生成结果为空")
         body = clamp_mermaid_blocks(close_unterminated_mermaid_fence(body))
+        if fig_mode == "bidfig":
+            body = clamp_bidfig_blocks(close_unterminated_bidfig_fence(body))
         level = max(1, min(6, int(node.get("level") or 1)))
         content = f"{'#' * level} {node['title']}\n\n{body}"[:SECTION_RESULT_MAX_CHARS]
 
@@ -519,13 +654,17 @@ class BidDraftAgent:
 
         assembled_path = self.workspace_dir / "assembled.md"
         assembled_path.parent.mkdir(parents=True, exist_ok=True)
-        assembled_path.write_text("\n\n".join(parts), encoding="utf-8")
+        joined = "\n\n".join(parts)
+        assembled_path.write_text(joined, encoding="utf-8")
         return {
             "section_total": len(scope),
             "section_generated": generated,
             "section_failed": failed,
             "word_count": total_words,
             "assembled_path": str(assembled_path),
+            "charts": chart_quality_stats(joined),
+            # P1 组装期全文档机检：围栏配平/空章节/重复标题/模板残留/术语口径（只报告不改写）
+            "doc_checks": assemble_checks(joined),
         }
 
     # ------------------------------------------------------------------- run
@@ -541,6 +680,7 @@ class BidDraftAgent:
 
         options = task.generation_options if isinstance(task.generation_options, dict) else {}
         only_sections = options.get("only_sections") if isinstance(options.get("only_sections"), list) else None
+        fig_mode = "bidfig" if options.get("fig_mode") == "bidfig" else "mermaid"
 
         if isinstance(task.outline, list) and task.outline:
             outline = normalize_outline(task.outline)
@@ -555,7 +695,7 @@ class BidDraftAgent:
         for node in scope:
             self._check_cancel()
             try:
-                await self._generate_section(node, analysis, outline)
+                await self._generate_section(node, analysis, outline, fig_mode)
             except BidDraftCancelled:
                 raise
             except Exception as exc:

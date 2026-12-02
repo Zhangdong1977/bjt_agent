@@ -14,6 +14,8 @@ from billiard.exceptions import SoftTimeLimitExceeded
 
 from backend.celery_app import celery_app
 from backend.models import Document
+from backend.parsers.scan_detection import scanned_pdf_keys
+from backend.utils.markdown_images import IMAGE_SRC_NO_WS
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +266,9 @@ def _embed_image_descriptions_in_md(
     if not normalized:
         return markdown
 
-    image_pattern = re.compile(r"^([ \t]*!\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)[ \t]*)$")
+    image_pattern = re.compile(
+        r"^([ \t]*!\[[^\]]*\]\((" + IMAGE_SRC_NO_WS + r")(?:\s+[^)]*)?\)[ \t]*)$"
+    )
     output: list[str] = []
     for line in markdown.splitlines(keepends=True):
         body = line.rstrip("\r\n")
@@ -410,6 +414,27 @@ async def _save_parsed_content(file_path: Path, parsed_data: dict, document: Doc
     document.page_count = parsed_data.get("page_count")
     document.artifact_manifest_path = None
     document.evidence_blocks_path = None
+    # 解析质量信号持久化（JSONB，无迁移）：DOCX 路径恒有（含 images_total
+    # 基线），PDF/XLSX 暂无；供巡检与运营排查"解析静默丢内容"类问题
+    # （2026-10-21，doc 21 §八）。
+    parse_quality = parsed_data.get("parse_quality")
+    scan_detection = parsed_data.get("scan_detection")
+    if parse_quality or scan_detection:
+        metadata = dict(document.source_metadata or {})
+        if parse_quality:
+            metadata["parse_quality"] = parse_quality
+            logger.info(
+                f"[PARSE] quality: document_id={document_id}, {parse_quality}"
+            )
+        if scan_detection:
+            # 扫描件判定（复盘 §6.3）：前端文档列表读 source_metadata.scan_detection
+            # 提示"识别耗时与耗点较高"；coverage_summary 里另有 is_scanned 键供 SQL 巡检
+            metadata["scan_detection"] = scan_detection
+            if scan_detection.get("is_scanned"):
+                logger.info(
+                    f"[PARSE] scanned-copy pdf: document_id={document_id}, {scan_detection}"
+                )
+        document.source_metadata = metadata
     if not parsed_data.get("source_basis"):
         parsed_data["source_basis"] = _SOURCE_BASIS_BY_DOC_TYPE.get(
             document.doc_type, "unknown"
@@ -486,6 +511,14 @@ async def _save_parsed_content(file_path: Path, parsed_data: dict, document: Doc
             "unresolved_objects": 1,
             "warnings": [f"artifact_generation_failed:{type(exc).__name__}"],
         }
+
+    # 扫描件的两个键补进 coverage_summary（两条分支都要）。coverage_summary.status 的
+    # 三值不动——它是后端 Literal / duplicate_results 的 DB CHECK / 前端类型的共同约束，
+    # 不能加枚举值；扫描件事实用独立键表达，供 SQL 巡检：
+    #   select ... where coverage_summary @> '{"is_scanned": true}'
+    scan_keys = scanned_pdf_keys(scan_detection)
+    if scan_keys:
+        document.coverage_summary = {**(document.coverage_summary or {}), **scan_keys}
 
     document.status = "parsed"
 
@@ -622,7 +655,20 @@ async def _augment_duplicate_image_evidence(
 
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+# Markdown 素材（2026-10-23，AI编标 material 上传放开）：正文直读，不做格式转换
+_MARKDOWN_SUFFIXES = {".md", ".markdown"}
 _rapidocr_engine = None  # 进程级缓存（celery prefork 各进程独立加载一次）
+
+
+def _read_markdown_text(file_path: Path) -> str:
+    """读 Markdown 素材正文：优先 UTF-8，失败回退 GBK（Windows 用户机常见编码）。
+
+    纯函数（只依赖文件系统），便于单测编码回退。
+    """
+    try:
+        return file_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return file_path.read_text(encoding="gbk", errors="replace")
 
 
 def _image_material_markdown(filename: str, ocr_text: str, provider_label: str) -> str:
@@ -743,6 +789,23 @@ async def _parse_document_internal(document: Document, file_path: Path, settings
             f"md_length={len(parsed_data.get('text', ''))}, "
             f"images={len(parsed_data.get('images', []))}"
         )
+    elif suffix in _MARKDOWN_SUFFIXES:
+        # Markdown 素材（2026-10-23）：正文即解析产物，无图片抽取；直读落盘 <stem>_parsed.md
+        text = await asyncio.to_thread(_read_markdown_text, file_path)
+        if not text.strip():
+            raise RuntimeError("Markdown 文件内容为空，无法建立素材索引")
+        parsed_data = {
+            "text": text,
+            "images": [],
+            "page_count": 1,
+            "parser_name": "markdown",
+            "parser_version": "1",
+        }
+        elapsed = time_module.time() - start_time
+        logger.info(
+            f"[PARSE] MD done: document_id={document.id}, elapsed={elapsed:.1f}s, "
+            f"md_length={len(text)}"
+        )
     else:
         # DOCX/DOC parsing with mammoth progress callback
         last_published_time = 0
@@ -854,6 +917,10 @@ def parse_document(self, document_id: str) -> dict:
                             project_id=document.project_id,
                             task_id=None,
                             todo_id=None,
+                            # 素材图的印章小节会写进 parsed.md 供 E001 审查消费；
+                            # 解析时不知道下游是否勾选 E001，保持开启（量有界：
+                            # 每张素材图一次；task_id=None 不做收敛）
+                            seal_required=True,
                         )
                     )
             except Exception:
@@ -1120,6 +1187,7 @@ async def _parse_pdf_with_markitdown(file_path: Path, document_id: str = "") -> 
         f"{len(result.images)} images, pages={result.page_count}"
     )
 
+    # 扫描件判定（backend.parsers.scan_detection）：检测在转换器里做，这里只透传
     return {
         "text": result.markdown_content,
         "images": [{"filename": img.filename, "data": img.data} for img in result.images],
@@ -1127,6 +1195,7 @@ async def _parse_pdf_with_markitdown(file_path: Path, document_id: str = "") -> 
         "parser_name": "markitdown",
         "parser_version": "pymupdf-markdown",
         "parsed_page_count": result.page_count,
+        "scan_detection": getattr(result, "scan_detection", None),
     }
 
 
@@ -1206,7 +1275,10 @@ async def _parse_docx(file_path: Path, progress_callback=None, document_id: str 
         # contract instead of leaking a mock/provider-specific value.
         "page_count": None,
         "parser_name": "markitdown",
-        "parser_version": "mammoth-direct-images/v2",
+        "parser_version": "mammoth-direct-images/v3-blindspots",
+        # 解析质量信号（无盲区/无修复时为空 dict 语义上的 None）：巡检与运营经
+        # documents.source_metadata.parse_quality 可查；不进 md、不影响审查链路。
+        "parse_quality": getattr(result, "parse_quality", None),
     }
 
 

@@ -21,13 +21,16 @@ from typing import Optional
 import httpx
 
 from backend.agent.tools.base import ToolResult
+from backend.services.image_annotation import get_annotation_display
 from backend.services.ocr_image_normalizer import normalize_image_for_ocr
+from backend.utils.markdown_images import IMAGE_REF_RE
 from mini_agent.tools.base import Tool as BaseTool
 
 logger = logging.getLogger(__name__)
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
-_IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+# src 允许一层成对括号：文件名带 "(1)" 后缀时旧 [^)]+ 会截断取图路径
+_IMAGE_REF_RE = IMAGE_REF_RE
 OCR_MAX_RETRIES = 3
 OCR_RETRY_BASE_DELAY_SECONDS = 1.0
 RETRYABLE_HTTP_STATUS_CODES = {408, 429, 500, 502, 503, 504}
@@ -529,7 +532,10 @@ class SectionImagesTool(BaseTool):
                     source = f" [{name}]" if len(targets) > 1 else ""
                     result_lines.append(f"{doc_label}{source}章节 [{section_id}] 下有 {len(images)} 张图片：")
                     for img in images:
-                        result_lines.append(f"  * [{img['image_id']}] {img['filename']}")
+                        # doc 25 号：附预识别类型标签（如「— 会计师事务所营业执照（北京衡川…）」）
+                        ann = get_annotation_display(name, img["filename"])
+                        ann_part = f" — {ann}" if ann else ""
+                        result_lines.append(f"  * [{img['image_id']}] {img['filename']}{ann_part}")
                         if len(targets) > 1:
                             img["source_doc"] = name
                     all_images.extend(images)

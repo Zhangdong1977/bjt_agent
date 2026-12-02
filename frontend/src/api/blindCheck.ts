@@ -28,6 +28,8 @@ export interface BlindCheckTask {
   celery_task_id: string | null;
   summary: Record<string, unknown> | null;
   error_message: string | null;
+  // user / session_closed / snapshot_stale / document_switched；历史行与未取消任务为 null
+  cancel_reason?: string | null;
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
@@ -107,6 +109,11 @@ export async function createBlindCheckTask(payload: {
   scope?: BlindCheckScope;
 }) {
   const response = await apiClient.post<BlindCheckTask>("/blind-check/tasks", payload);
+  return response.data;
+}
+
+export async function getBlindCheckTask(taskId: string) {
+  const response = await apiClient.get<BlindCheckTask>(`/blind-check/tasks/${encodeURIComponent(taskId)}`);
   return response.data;
 }
 

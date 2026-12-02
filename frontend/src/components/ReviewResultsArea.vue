@@ -1,11 +1,20 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { ReviewResponse, ReviewResult, OverallReport } from '@/types'
+import type {
+  ActionChecklist,
+  ActionChecklistItem,
+  ReviewResponse,
+  ReviewResult,
+  OverallReport,
+} from '@/types'
 import { renderMarkdown } from '@/utils/markdown'
+import { buildCheckItemRows } from '@/utils/reviewChecklist'
 import { reviewApi } from '@/api/client'
 import BatchConfirmBar from '@/components/feedback/BatchConfirmBar.vue'
 import FindingsTable from '@/components/execution/FindingsTable.vue'
 import OverallReportPanel from '@/components/OverallReportPanel.vue'
+import ActionChecklistPanel from '@/components/ActionChecklistPanel.vue'
+import ScoreTablePanel from '@/components/ScoreTablePanel.vue'
 // 统计卡片背景图（自带图标）：大类 / 总数 / 风险
 import bgCategory from '@/assets/images/ui/result-card-category.png'
 import bgTotal from '@/assets/images/ui/result-card-total.png'
@@ -195,7 +204,7 @@ async function fetchOverallReport() {
 function scheduleOverallPolling() {
   overallGenerating.value = true
   if (overallPollTimer !== null) return
-  const deadline = Date.now() + 3 * 60 * 1000
+  const deadline = Date.now() + OVERALL_POLL_MS
   overallPollTimer = window.setInterval(async () => {
     if (Date.now() > deadline) {
       stopOverallPolling()
@@ -238,10 +247,61 @@ const showOverallPanel = computed(
     canRegenerateOverall.value,
 )
 
+// 等待总体报告的轮询上限：汇总层（原子化 + 归组 + 评分表）最坏约 4.5 分钟
+const OVERALL_POLL_MS = 6 * 60 * 1000
+
+// ---- 页签：修改清单 / 预估评分表 / 分大类明细 ----
+type ResultsTab = 'checklist' | 'score' | 'detail'
+
+const activeTab = ref<ResultsTab>('checklist')
+// 清单与评分表互相跳转时要高亮的行键
+const highlightKey = ref<string | null>(null)
+const scoreHighlightKey = ref<string | null>(null)
+
+// 报告里有（schema_version≥2）用它的；旧任务按 P0 粒度在本地拼（一个不合规明细一行）
+const actionChecklist = computed<ActionChecklist | null>(() => {
+  const v2 = overallReport.value?.action_checklist
+  if (v2 && Array.isArray(v2.items)) return v2
+  if (!findings.value.length) return null
+  return buildCheckItemRows(findings.value, props.todos)
+})
+
+const hasScoreTable = computed(() => !!overallReport.value?.score_table)
+
+// 清单"来源"→ 分大类明细并选中该大类（组键 = todo.id，兜底为 rule_doc_name）
+function openSource(item: ActionChecklistItem) {
+  const todo = props.todos.find(
+    (t: any) => (t.rule_doc_name || '').replace('.md', '') === item.rule_name,
+  )
+  const fallback = subAgentGroups.value.find(
+    (g) => g.label === item.rule_name || g.ruleDocName === item.rule_name,
+  )
+  const key = todo?.id ?? fallback?.key
+  activeTab.value = 'detail'
+  highlightKey.value = null
+  if (key) selectGroup(key)
+}
+
+// 清单"关联评分项" → 评分表并高亮
+function openScore(key: string | null) {
+  if (!hasScoreTable.value) return
+  scoreHighlightKey.value = key
+  activeTab.value = 'score'
+}
+
+// 评分表"相关清单行" → 清单并高亮
+function openChecklist(key: string | null) {
+  highlightKey.value = key
+  activeTab.value = 'checklist'
+}
+
 watch(() => props.taskId, () => {
   stopOverallPolling()
   overallRegenerating.value = false
   overallReport.value = props.initialOverallReport ?? null
+  activeTab.value = 'checklist'
+  highlightKey.value = null
+  scoreHighlightKey.value = null
   fetchOverallReport()
 })
 
@@ -285,69 +345,121 @@ onBeforeUnmount(stopOverallPolling)
       @regenerate="regenerateOverallReport"
     />
 
-    <!-- 左右分栏 -->
-    <div v-if="hasFindings" class="split-panel">
-      <!-- 左面板：检查项清单 -->
-      <div class="left-panel">
-        <div class="panel-header">
-          <span>检查项清单</span>
-          <span class="count-badge">{{ subAgentGroups.length }}</span>
-        </div>
-        <div class="group-list">
-          <div
-            v-for="group in subAgentGroups"
-            :key="group.key"
-            :class="['group-item', { selected: selectedKey === group.key }]"
-            @click="selectGroup(group.key)"
-          >
-            <div class="group-item-left">
-              <span :class="['severity-dot', getSeverityColorClass(group.topSeverity)]"></span>
-              <span class="group-label">{{ group.label }}</span>
-            </div>
-            <div class="group-item-right">
-              <span v-if="group.isCompliant" class="group-count pass">✓</span>
-              <span v-else class="group-count risk">!</span>
-            </div>
-          </div>
-        </div>
+    <!-- 页签：修改清单（默认）/ 预估评分表 / 分大类明细 -->
+    <div v-if="hasFindings" class="results-tabs">
+      <div class="tab-bar" role="tablist">
+        <button
+          class="tab-btn"
+          :class="{ active: activeTab === 'checklist' }"
+          role="tab"
+          :aria-selected="activeTab === 'checklist'"
+          @click="activeTab = 'checklist'"
+        >
+          修改清单
+          <span class="tab-count">{{ actionChecklist?.stats.total ?? 0 }}</span>
+        </button>
+        <button
+          v-if="overallReport?.score_table"
+          class="tab-btn"
+          :class="{ active: activeTab === 'score' }"
+          role="tab"
+          :aria-selected="activeTab === 'score'"
+          @click="activeTab = 'score'"
+        >
+          预估评分表
+        </button>
+        <button
+          class="tab-btn"
+          :class="{ active: activeTab === 'detail' }"
+          role="tab"
+          :aria-selected="activeTab === 'detail'"
+          @click="activeTab = 'detail'"
+        >
+          分大类明细
+        </button>
       </div>
 
-      <!-- 右面板：报告内容 -->
-      <div class="right-panel">
-        <template v-if="selectedGroup">
-          <div class="detail-header">
-            <h3 class="detail-title">{{ selectedGroup.label }}</h3>
-            <div class="detail-stats">
-              <span :class="['status-tag', selectedGroup.isCompliant ? 'compliant' : 'risk']">
-                {{ selectedGroup.isCompliant ? '全部合规' : `风险项 ${selectedGroup.nonCompliantCount}` }}
-              </span>
-              <BatchConfirmBar
-                v-if="!selectedGroup.isCompliant && !readOnly"
-                :project-id="projectId"
-                :task-id="taskId"
-                :rule-doc-name="selectedGroup.ruleDocName"
-                :finding-count="selectedGroup.nonCompliantCount"
-                @batch-confirmed="() => {}"
-              />
+      <ActionChecklistPanel
+        v-if="actionChecklist"
+        v-show="activeTab === 'checklist'"
+        :checklist="actionChecklist"
+        :highlight-key="highlightKey"
+        @open-source="openSource"
+        @open-score="openScore"
+      />
+
+      <ScoreTablePanel
+        v-if="overallReport?.score_table"
+        v-show="activeTab === 'score'"
+        :table="overallReport.score_table"
+        :highlight-key="scoreHighlightKey"
+        @open-checklist="openChecklist"
+      />
+
+      <!-- 分大类明细：左右分栏 -->
+        <div v-show="activeTab === 'detail'" class="split-panel">
+        <!-- 左面板：检查项清单 -->
+        <div class="left-panel">
+          <div class="panel-header">
+            <span>检查项清单</span>
+            <span class="count-badge">{{ subAgentGroups.length }}</span>
+          </div>
+          <div class="group-list">
+            <div
+              v-for="group in subAgentGroups"
+              :key="group.key"
+              :class="['group-item', { selected: selectedKey === group.key }]"
+              @click="selectGroup(group.key)"
+            >
+              <div class="group-item-left">
+                <span :class="['severity-dot', getSeverityColorClass(group.topSeverity)]"></span>
+                <span class="group-label">{{ group.label }}</span>
+              </div>
+              <div class="group-item-right">
+                <span v-if="group.isCompliant" class="group-count pass">✓</span>
+                <span v-else class="group-count risk">!</span>
+              </div>
             </div>
           </div>
-          <div class="report-content">
-            <div v-if="reportLoading" class="report-loading">加载中...</div>
-            <div v-else class="markdown-body" v-html="renderMarkdown(reportContent)"></div>
-            <!-- Findings detail table with feedback -->
-            <FindingsTable
-              v-if="selectedGroup.allFindings.length > 0"
-              :findings="selectedGroup.allFindings"
-              :project-id="projectId"
-              :read-only="readOnly"
-            />
+        </div>
+
+        <!-- 右面板：报告内容 -->
+        <div class="right-panel">
+          <template v-if="selectedGroup">
+            <div class="detail-header">
+              <h3 class="detail-title">{{ selectedGroup.label }}</h3>
+              <div class="detail-stats">
+                <span :class="['status-tag', selectedGroup.isCompliant ? 'compliant' : 'risk']">
+                  {{ selectedGroup.isCompliant ? '全部合规' : `风险项 ${selectedGroup.nonCompliantCount}` }}
+                </span>
+                <BatchConfirmBar
+                  v-if="!selectedGroup.isCompliant && !readOnly"
+                  :project-id="projectId"
+                  :task-id="taskId"
+                  :rule-doc-name="selectedGroup.ruleDocName"
+                  :finding-count="selectedGroup.nonCompliantCount"
+                  @batch-confirmed="() => {}"
+                />
+              </div>
+            </div>
+            <div class="report-content">
+              <div v-if="reportLoading" class="report-loading">加载中...</div>
+              <div v-else class="markdown-body" v-html="renderMarkdown(reportContent)"></div>
+              <!-- Findings detail table with feedback -->
+              <FindingsTable
+                v-if="selectedGroup.allFindings.length > 0"
+                :findings="selectedGroup.allFindings"
+                :project-id="projectId"
+                :read-only="readOnly"
+              />
+            </div>
+          </template>
+          <div v-else class="detail-placeholder">
+            ← 选择左侧检查项查看报告
           </div>
-        </template>
-        <div v-else class="detail-placeholder">
-          ← 选择左侧检查项查看报告
         </div>
       </div>
-    </div>
+      </div>
 
     <!-- 空状态 -->
     <div v-if="!hasFindings" class="no-results">
@@ -410,6 +522,48 @@ onBeforeUnmount(stopOverallPolling)
   color: #888;
   margin-top: 6px;
   letter-spacing: 0.02em;
+}
+
+/* 页签容器 */
+.tab-bar {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--sub, #666);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 8px 14px;
+  margin-bottom: -1px;
+  cursor: pointer;
+  transition: color 0.12s;
+}
+
+.tab-btn:hover {
+  color: var(--text);
+}
+
+.tab-btn.active {
+  color: var(--red);
+  font-weight: 600;
+  border-bottom-color: var(--red);
+}
+
+.tab-count {
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 10px;
+  background: var(--red-dim);
+  color: var(--red);
 }
 
 /* 左右分栏 */

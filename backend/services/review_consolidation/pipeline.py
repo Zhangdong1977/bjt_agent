@@ -1,0 +1,559 @@
+"""汇总层编排：A 原子化 ∥ C1 台账 →（B 归组 ∥ C2 对账 ∥ 总体报告 LLM）→ 收尾.
+
+被 report_agent.generate_overall_report 调用，分三步：
+
+1. run_stage1(ctx)          A 原子化与 C1 评分台账并行，共用一个阶段预算；
+2. run_stage2(ctx)          B 归组与 C2 对账（调用方把它和总体报告 LLM 放在一起并行）；
+3. finish(ctx, report)      回填涉废标标记与关联评分项，排序、统计，产出清单与评分表。
+
+各部件独立降级；本模块任何未预料的异常都由调用方兜住（清单退回 P0 粒度），
+绝不阻塞报告生成。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional
+
+from backend.services.review_consolidation.atomize import atomize_all, load_report_sections
+from backend.services.review_consolidation.common import (
+    assign_keys,
+    check_item_row,
+    finalize_checklist,
+    get,
+    index_check_item_packs,
+    rule_doc_code,
+)
+from backend.services.review_consolidation.grouping import group_items
+from backend.services.review_consolidation.llm import CallBudget, ConsolidationLlm
+from backend.services.review_consolidation.scoring import (
+    _round_scores,
+    build_evidence_text,
+    build_ledger,
+    build_score_evidence,
+    category_table,
+    locate_ledger,
+    make_score_table,
+    reconcile_scores,
+    write_back_score_refs,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ConsolidationOptions:
+    """开关与预算（来自 Settings；测试可直接构造）."""
+
+    consolidation_enabled: bool = True
+    grouping_enabled: bool = True
+    score_table_enabled: bool = True
+    budget_seconds: float = 90.0
+    call_timeout: float = 60.0
+    concurrency: int = 6
+
+
+def options_from_settings() -> ConsolidationOptions:
+    from backend.config import get_settings
+
+    s = get_settings()
+    return ConsolidationOptions(
+        consolidation_enabled=bool(s.review_consolidation_enabled),
+        grouping_enabled=bool(s.review_grouping_enabled),
+        score_table_enabled=bool(s.review_score_table_enabled),
+        budget_seconds=float(s.review_consolidation_budget_seconds),
+        call_timeout=float(s.review_consolidation_call_timeout),
+        concurrency=int(s.review_consolidation_concurrency),
+    )
+
+
+@dataclass
+class ConsolidationContext:
+    """一个任务的汇总层上下文（输入、中间产物、统计）."""
+
+    task_id: str
+    todos: list
+    findings: list
+    options: ConsolidationOptions
+    # [(document_id, 文件名, parsed_markdown_path)]：项目下已解析的招标文件
+    tender_docs: list = field(default_factory=list)
+    # 该任务投标文档的页数上限（多份取最大；docx / 无可靠 page_count 时为 None，不做越界判断）
+    page_limit: Optional[int] = None
+    llm_client: Any = None
+    meter_usage: bool = False
+    # 台账复用查找：(招标文件 id 列表) -> 同项目最近任务记下的台账（没有为 None）
+    reuse_lookup: Optional[Callable[[list[str]], Awaitable[Optional[dict]]]] = None
+
+    # 中间产物
+    rows: list = field(default_factory=list)          # 已分配行键的清单行
+    degraded: list = field(default_factory=list)
+    llm: Optional[ConsolidationLlm] = None
+    budget: Optional[CallBudget] = None
+    ledger: Optional[dict] = None                     # {stated_total, groups, items, balanced, ...}
+    ledger_status: str = "not_found"                  # ok | incomplete | not_found | reused
+    ledger_source: list = field(default_factory=list)
+    score_table: Optional[dict] = None                # 对账成功后的评分表
+    score_failed: bool = False                        # 对账调用失败 → 收尾时退回大类级
+    # 总体报告 LLM 调用前按清单预判的废标风险等级（写进了提示词）；收尾时与最终等级比对
+    prompt_level: Optional[str] = None
+    # 各子代理的工具调用记录 {规则编码: [{name, arguments, result}…]}（agent_steps），图片取证门禁用；
+    # 拿不到（老任务 / 查询失败）时为空字典，门禁不生效
+    tool_calls_by_rule: dict = field(default_factory=dict)
+    # 统计（日志用）
+    stats: dict = field(default_factory=dict)
+    started_at: float = field(default_factory=time.monotonic)
+
+
+# ---------------------------------------------------------------------------
+# 第 1 步：A 原子化 ∥ C1 台账
+# ---------------------------------------------------------------------------
+
+def p0_rows(ctx: ConsolidationContext) -> list:
+    """P0 粒度的清单行（一个不合规明细一行），已分配行键."""
+    rows: list[dict] = []
+    for pack in index_check_item_packs(ctx.findings, ctx.todos):
+        for f in pack.findings:
+            rows.append(check_item_row(pack, f))
+    assign_keys(rows)
+    return rows
+
+
+def _make_llm(ctx: ConsolidationContext) -> ConsolidationLlm:
+    if ctx.llm_client is None:
+        from backend.services.llm_factory import create_llm_client
+
+        # 汇总层是结构化整理（拆分 / 归组 / 台账 / 对账），输出是短 JSON：关掉思考模式。
+        # 开着思考时单次调用十几到几十秒，12–17 个大类在 90 秒预算里跑不完。
+        ctx.llm_client = create_llm_client(timeout=ctx.options.call_timeout, thinking=False)
+    return ConsolidationLlm(
+        ctx.llm_client,
+        meter_usage=ctx.meter_usage,
+        call_timeout=ctx.options.call_timeout,
+        concurrency=ctx.options.concurrency,
+    )
+
+
+async def _atomize(ctx: ConsolidationContext) -> None:
+    packs = index_check_item_packs(ctx.findings, ctx.todos)
+    md_by_rule: dict[str, list] = {}
+    for pack in packs:
+        todo = pack.todo
+        report_path = get(get(todo, "result"), "report_path") if todo is not None else None
+        if report_path and pack.rule_name not in md_by_rule:
+            md_by_rule[pack.rule_name] = await asyncio.to_thread(load_report_sections, report_path)
+    result = await atomize_all(packs, llm=ctx.llm, budget=ctx.budget, md_by_rule=md_by_rule)
+    assign_keys(result.rows)
+    ctx.rows = result.rows
+    ctx.degraded.extend(result.degraded)
+    ctx.stats["dropped"] = result.dropped
+    ctx.stats["parent_page_dropped"] = result.parent_page_dropped
+
+
+async def _build_ledger(ctx: ConsolidationContext) -> None:
+    location = await asyncio.to_thread(locate_ledger, ctx.tender_docs)
+    if not location.text:
+        return
+    ctx.ledger_source = location.sources
+    if ctx.reuse_lookup is not None:
+        try:
+            reused = await ctx.reuse_lookup(list(location.tender_doc_ids))
+        except Exception:  # noqa: BLE001 — 复用查找失败只是多一次调用
+            logger.exception("[Consolidation] ledger reuse lookup failed")
+            reused = None
+        if isinstance(reused, dict) and reused.get("items"):
+            ctx.ledger = dict(reused)
+            ctx.ledger_status = "reused"
+            return
+    ledger, status = await build_ledger(location, llm=ctx.llm, budget=ctx.budget)
+    if ledger:
+        ledger["tender_doc_ids"] = list(location.tender_doc_ids)
+        ledger["tender_source"] = list(location.sources)
+    ctx.ledger, ctx.ledger_status = ledger, status
+
+
+PART_LABELS = {"atomize": "原子化", "ledger": "评分台账", "grouping": "归组", "scoring": "评分对账"}
+
+
+async def _run_parts(parts: list[tuple[str, Any]], ctx: ConsolidationContext) -> None:
+    """并行跑各部件并等全部结束；单个部件抛异常只记日志，不影响其它部件."""
+    results = await asyncio.gather(*(coro for _, coro in parts), return_exceptions=True)
+    for (name, _), result in zip(parts, results):
+        if isinstance(result, BaseException):
+            logger.error("[Consolidation] %s crashed", name, exc_info=result)
+            if name == "scoring":
+                ctx.score_failed = True       # 收尾时退回大类级并在 degraded 里说明
+            else:
+                ctx.degraded.append(f"{PART_LABELS.get(name, name)}阶段异常，已降级")
+
+
+async def run_stage1(ctx: ConsolidationContext) -> None:
+    """A 原子化与 C1 评分台账并行（共用阶段预算）；各自失败互不影响."""
+    ctx.started_at = time.monotonic()
+    score_on = ctx.options.score_table_enabled
+    atomize_on = ctx.options.consolidation_enabled
+    if not score_on and not atomize_on:
+        ctx.rows = p0_rows(ctx)
+        return
+    try:
+        ctx.llm, ctx.budget = _make_llm(ctx), CallBudget(ctx.options.budget_seconds)
+    except Exception:  # noqa: BLE001 — 连 LLM 客户端都建不出来：全部走兜底
+        logger.exception("[Consolidation] create LLM client failed")
+        ctx.rows = p0_rows(ctx)
+        ctx.degraded.append("汇总层 LLM 客户端创建失败，清单按检查项粒度给出")
+        return
+
+    parts: list[tuple[str, Any]] = []
+    if score_on:
+        parts.append(("ledger", _build_ledger(ctx)))
+    if atomize_on:
+        parts.append(("atomize", _atomize(ctx)))
+    await _run_parts(parts, ctx)
+    if not ctx.rows:
+        ctx.rows = p0_rows(ctx)
+
+
+# ---------------------------------------------------------------------------
+# 第 2 步：B 归组 ∥ C2 对账
+# ---------------------------------------------------------------------------
+
+async def _group(ctx: ConsolidationContext) -> None:
+    ctx.stats["groups"] = await group_items(ctx.rows, llm=ctx.llm)
+
+
+async def _score(ctx: ConsolidationContext) -> None:
+    ledger = ctx.ledger or {}
+    ledger_items = ledger.get("items") or []
+    if not ledger_items:
+        return                                  # 没有台账：收尾时退回大类级
+    pack = build_score_evidence(ctx.todos, ctx.findings, ctx.rows)
+    ctx.stats["evidence_chars"] = len(build_evidence_text(pack))
+    rows = await reconcile_scores(
+        ledger_items, pack, {r["key"]: r for r in ctx.rows}, llm=ctx.llm,
+    )
+    if rows is None:
+        ctx.score_failed = True
+        return
+    ctx.score_table = make_score_table(
+        _round_scores(rows),
+        ledger_status=ctx.ledger_status,
+        stated_total=ledger.get("stated_total"),
+        tender_source=list(ctx.ledger_source),
+        groups=[dict(g) for g in (ledger.get("groups") or [])],
+        ledger={
+            "tender_doc_ids": list(ledger.get("tender_doc_ids") or []),
+            "groups": [dict(g) for g in (ledger.get("groups") or [])],
+            "items": [dict(i) for i in ledger_items],
+            "balanced": ledger.get("balanced"),
+        },
+    )
+
+
+async def run_stage2(ctx: ConsolidationContext) -> None:
+    """B 归组与 C2 对账各自独立降级；任一失败不影响另一个。之后跑 D 矛盾调和（零 LLM）."""
+    parts: list[tuple[str, Any]] = []
+    if ctx.rows:
+        if ctx.options.consolidation_enabled and ctx.options.grouping_enabled:
+            parts.append(("grouping", _group(ctx)))
+        if ctx.options.score_table_enabled:
+            parts.append(("scoring", _score(ctx)))
+    await _run_parts(parts, ctx)
+    reconcile_step(ctx)
+
+
+# ---------------------------------------------------------------------------
+# D 跨子代理矛盾调和（挂在 B 之后；零 LLM）
+# ---------------------------------------------------------------------------
+
+def collect_tool_calls(steps: list, todos: list) -> dict[str, list[dict]]:
+    """把 agent_steps 的行整理成 {规则编码: [按调用顺序的工具记录]}.
+
+    agent_steps 的行只带 todo_id，规则名从 todos（todo.id → rule_doc_name）对出来。
+    子代理每个 LLM 步在 agent_steps 里一行：tool_args.tool_calls 是这一步发起的调用
+    （name / arguments），tool_result.tool_results 是对应的结果（name / result.content）。
+    两边按出现顺序对齐（Mini-Agent 逐个执行同一轮的 tool_calls）。对不出规则的行跳过。
+    """
+    rule_by_todo: dict[str, str] = {}
+    for todo in todos or []:
+        todo_id = get(todo, "id")
+        code = rule_doc_code(get(todo, "rule_doc_name"))
+        if todo_id and code:
+            rule_by_todo[str(todo_id)] = code
+    by_rule: dict[str, list[dict]] = {}
+    for step in steps or []:
+        rule = rule_by_todo.get(str(get(step, "todo_id") or ""))
+        if not rule:
+            continue
+        calls = get(get(step, "tool_args"), "tool_calls") or []
+        results = get(get(step, "tool_result"), "tool_results") or []
+        for i, call in enumerate(calls):
+            if not isinstance(call, dict):
+                continue
+            result = results[i] if i < len(results) and isinstance(results[i], dict) else {}
+            content = result.get("result") if isinstance(result.get("result"), dict) else {}
+            by_rule.setdefault(rule, []).append({
+                "name": str(call.get("name") or result.get("name") or ""),
+                "arguments": call.get("arguments") or call.get("args") or {},
+                "result": content.get("content") if isinstance(content, dict) else None,
+            })
+    return by_rule
+
+
+def _row_text(row: dict) -> str:
+    """判定用文本：标题 + 问题 + 引用."""
+    return "\n".join(str(row.get(k) or "") for k in ("title", "problem", "source_quote"))
+
+
+def apply_severity_table(rows: list, *, enabled: bool = True, only_new: bool = False) -> dict:
+    """按严重度判定表重写清单行的等级（doc 33 的 3.3）；返回统计.
+
+    - 表命中：severity 用表的值，severity_source="table"；needs_confirmation 表示"看不清、要核对原件"；
+    - 该检查项有表、措辞没对上任何 symptom：needs_confirmation=True，且不许以 critical 出现
+      （降为 major），severity_source="table_unmatched"；
+    - 该检查项有表、措辞没对上、而且这一行只是在说明「…未发现不符合项」：不是修改事项——
+      按 minor 列出、不标待确认，severity_source="compliant_statement"（2026-11-29 预发布任务 B：
+      「已全部响应，未发现不符合项…无遗漏」被关键词"遗漏"判成 critical）；
+    - 该规则没有表：不动，severity_source 按 "llm" / "inherited" 标注现状。
+    等级被改写的行保留 severity_before_table。任何异常都由调用方兜住（只是不重写等级）。
+
+    only_new：只处理还没有 severity_source 的行（已处理过的不重复改写——矛盾调和可能已经
+    降过级，再按表重写会把降下来的 critical 升回去）。
+    """
+    from backend.services.review_consolidation.severity_tables import (
+        CRITICAL,
+        MAJOR,
+        MINOR,
+        resolve_severity,
+        table_for,
+    )
+
+    stats = {"table": 0, "table_unmatched": 0, "compliant_statement": 0, "changed": 0, "capped": 0, "confirm": 0, "llm": 0, "inherited": 0, "skipped": 0}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if only_new and row.get("severity_source"):
+            stats["skipped"] += 1
+            continue
+        if not enabled:
+            row["severity_source"] = "inherited" if row.get("severity_inherited") else "llm"
+            stats[row["severity_source"]] += 1
+            continue
+        try:
+            table = table_for(row.get("rule_code"), row.get("check_item"))
+            r = (
+                resolve_severity(
+                    row.get("rule_code"), row.get("check_item"), _row_text(row),
+                    title=row.get("title"), problem=row.get("problem"), source_quote=row.get("source_quote"),
+                )
+                if table else None
+            )
+        except Exception:  # noqa: BLE001 — 单行判定失败只跳过这一行
+            logger.exception("[Consolidation] severity table lookup failed: %s", row.get("key"))
+            continue
+        if r is None or r["source"] is None:
+            row["severity_source"] = "inherited" if row.get("severity_inherited") else "llm"
+            stats[row["severity_source"]] += 1
+            continue
+        stats[r["source"]] = stats.get(r["source"], 0) + 1
+        row["severity_source"] = r["source"]
+        before = row.get("severity")
+
+        # 1) 表定了等级就用表的；keep = 严重度不动
+        if r["level"] in (CRITICAL, MAJOR, MINOR):
+            row["severity"] = r["level"]
+            row["severity_inherited"] = False
+        if r["source"] == "compliant_statement":
+            # 合规说明行：只是信息，不是待办；把上一次（若有）留下的待确认标记也撤掉
+            row["compliant_note"] = True
+            row["needs_confirmation"] = False
+            row["confirm_reason"] = None
+        # 2) 表外：措辞不在判定表里，无论这个检查项的上限是多少都不许以 critical 出现
+        if r["source"] == "table_unmatched" and row.get("severity") == CRITICAL:
+            row["severity"] = MAJOR
+            stats["capped"] += 1
+        # 3) 检查项的严重度上限（"只能人工确认"的检查项封顶在 major）
+        capped = table.cap(row.get("severity"))
+        if capped != row.get("severity"):
+            row["severity"] = capped
+            stats["capped"] += 1
+        if row.get("severity") != before:
+            row["severity_before_table"] = before
+            stats["changed"] += 1
+        # 3) 待确认：表里说要核对原件 / 表外
+        if r["confirm"]:
+            row["needs_confirmation"] = True
+            if r["source"] == "table_unmatched":
+                row["confirm_reason"] = (
+                    f"该问题不在「{row.get('check_item') or ''}」的严重度判定表里，已按待确认给出；"
+                    f"请人工核对其性质"
+                )
+            elif not row.get("confirm_reason"):
+                row["confirm_reason"] = "问题性质需要人工核对原件才能定性（如印章模糊、无法辨认）"
+            stats["confirm"] += 1
+    return stats
+
+
+def _severity_table_step(rows: list, *, only_new: bool = False) -> dict:
+    """跑严重度判定表；开关与任何异常都在这里兜住（失败只是不重写等级）."""
+    try:
+        from backend.config import get_settings
+
+        enabled = bool(getattr(get_settings(), "review_severity_table_enabled", True))
+        return apply_severity_table(rows, enabled=enabled, only_new=only_new)
+    except Exception:  # noqa: BLE001 — 判定表失败只是不重写等级
+        logger.exception("[Consolidation] severity table failed")
+        return {}
+
+
+def _image_gate_enabled() -> bool:
+    try:
+        from backend.config import get_settings
+
+        return bool(getattr(get_settings(), "review_image_evidence_gate_enabled", True))
+    except Exception:  # noqa: BLE001 — 读不到配置按开启处理（门禁只会加待确认，不会升级）
+        return True
+
+
+def reconcile_step(ctx: ConsolidationContext) -> None:
+    """D：确定性预检 + 图片取证门禁。任何失败都只是不调和，绝不阻塞报告.
+
+    - 预检：指控行 vs 其它大类的肯定性结论（同一主体 + 同一属性）→ 降为 major + 待确认；
+    - 门禁：指控行所属子代理的取证里，章节图片清单有列出了却没识别的图 → 只能判待确认
+      （等级不动，只加待确认；取证不全与"结论相反"是两回事）。
+    """
+    if not ctx.rows:
+        return
+    try:
+        # 顺序要紧：先按判定表定级，再做矛盾调和——反过来会把调和刚降下来的 critical 升回去
+        ctx.stats["severity_table"] = _severity_table_step(ctx.rows)
+        from backend.services.review_consolidation.conflicts import (
+            check_image_evidence,
+            evidence_from_task,
+            image_gate_reason,
+            needs_image_gate,
+            reconcile,
+        )
+
+        verdict = reconcile(ctx.rows, evidence_from_task(ctx.findings, ctx.todos))
+        if verdict.conflicts:
+            ctx.degraded.extend(verdict.notes())
+        ctx.stats["conflicts"] = len(verdict.conflicts)
+
+        gated = 0
+        gate_rows = ctx.rows if _image_gate_enabled() else []
+        for row in gate_rows:
+            if not needs_image_gate(_row_text(row)) or row.get("conflicts_with"):
+                continue
+            calls = ctx.tool_calls_by_rule.get(row.get("rule_code") or "")
+            if not calls:
+                continue
+            v = check_image_evidence(calls)
+            if not v.complete:
+                row["needs_confirmation"] = True
+                row["image_evidence"] = {"listed": v.listed, "recognized": v.recognized, "missing": v.missing}
+                row["confirm_reason"] = row.get("confirm_reason") or image_gate_reason(v)
+                gated += 1
+        if gated:
+            ctx.degraded.append(f"{gated} 条证照一致性结论的图片取证不完整，已标为待确认")
+            ctx.stats["image_gated"] = gated
+    except Exception:  # noqa: BLE001 — 调和失败只意味着不降级
+        logger.exception("[Consolidation] conflict reconcile failed")
+
+
+# ---------------------------------------------------------------------------
+# 第 3 步：收尾
+# ---------------------------------------------------------------------------
+
+def _finalize_rejection_risk(ctx: ConsolidationContext, report: dict, rows: list) -> None:
+    """涉废标回填之后，按最终的清单行重算废标风险等级（doc 33 的 3.4）.
+
+    报告组装时只有"规则直接涉废标"的行带了标记，其余大类要等总体报告的判定回填，
+    所以最终等级在这里定。预判等级（写进了提示词）与最终等级不一致时，模型那句理由
+    是对着另一个等级写的——改用代码给出的说明，保证等级与理由说的是同一件事。
+    任何失败都保留报告里已有的评级，不阻塞报告。
+    """
+    try:
+        from backend.agent.report_agent import rejection_level_from_items
+
+        final = rejection_level_from_items(rows)
+        if final is None:
+            return                                   # 清单行没带标记：沿用按风险条目的旧规则
+        level, fallback_reason, basis = final
+        risk = report.setdefault("rejection_risk", {"level": level, "reason": fallback_reason})
+        if ctx.prompt_level is not None and ctx.prompt_level != level:
+            logger.info(
+                "[Consolidation] rejection level changed after backfill: prompt=%s final=%s "
+                "(reason rewritten by code)", ctx.prompt_level, level,
+            )
+            risk["reason"] = fallback_reason
+        risk["level"] = level
+        risk["level_source"] = "code"
+        risk["level_basis"] = basis
+        ctx.stats["rejection_level"] = f"{level}/{basis}"
+    except Exception:  # noqa: BLE001 — 评级失败只保留组装时的结果
+        logger.exception("[Consolidation] finalize rejection risk failed")
+
+
+def finish(ctx: ConsolidationContext, report: dict) -> dict:
+    """回填涉废标标记与关联评分项 → 排序统计 → 把清单与评分表挂到报告上.
+
+    返回 action_checklist；同时就地更新 report（schema_version=2）。
+    """
+    rows = ctx.rows or p0_rows(ctx)
+
+    # 严重度判定表（doc 33 的 3.3）：原子化 / 规则切分的行已在 reconcile_step 里按表定过级；
+    # 这里只补兜底生成的行（stage1 失败时 ctx.rows 为空，P0 行是上面这一句才生成的）
+    stats = _severity_table_step(rows, only_new=True)
+    if stats:
+        ctx.stats["severity_table"] = stats
+
+    # 涉废标回填：规则编码之外的行，按所属检查项是否被总体报告判"涉及废标条款"
+    judged: set[str] = set()
+    for entry in (report.get("risk_sections") or {}).get("critical") or []:
+        if entry.get("rejection_related"):
+            judged.update(entry.get("item_keys") or [])
+    for row in rows:
+        if row["key"] in judged:
+            row["rejection_related"] = True
+
+    _finalize_rejection_risk(ctx, report, rows)
+
+    if ctx.options.score_table_enabled:
+        table = ctx.score_table
+        if table is None:
+            # 台账找不到 / 对账调用失败：退回 3 行大类级，行来自现有的 score_items
+            if ctx.score_failed:
+                ctx.degraded.append("评分对账未完成，评分表退回按检查大类给出")
+            table = category_table(report.get("score_items") or [], ledger_status=ctx.ledger_status)
+        write_back_score_refs(rows, table["rows"])
+        report["score_table"] = table
+
+    checklist = finalize_checklist(
+        rows, degraded=list(dict.fromkeys(ctx.degraded)), page_limit=ctx.page_limit,
+    )
+    report["action_checklist"] = checklist
+    report["schema_version"] = 2
+    return checklist
+
+
+def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
+    """每个任务一行汇总日志（上线后按它跟踪 mode / degraded / 评分表分布）."""
+    stats = checklist.get("stats") or {}
+    if not ctx.options.score_table_enabled:
+        score = "off"
+    elif ctx.score_failed or ctx.score_table is None:
+        score = "category"
+    else:
+        score = str(ctx.score_table.get("mode"))
+    llm_stats = getattr(ctx.llm, "stats", None)
+    return (
+        f"task={ctx.task_id} mode={checklist.get('mode')} items={stats.get('total')} "
+        f"rule_modes={checklist.get('rule_modes')} dropped={ctx.stats.get('dropped', 0)} "
+        f"parent_page_unknown={ctx.stats.get('parent_page_dropped', 0)} "
+        f"groups={ctx.stats.get('groups', 0)} ledger={ctx.ledger_status} score={score} "
+        f"degraded={len(checklist.get('degraded') or [])} llm={llm_stats} "
+        f"risk={ctx.stats.get('rejection_level', '-')} page_limit={ctx.page_limit or '-'} "
+        f"elapsed={time.monotonic() - ctx.started_at:.1f}s"
+    )

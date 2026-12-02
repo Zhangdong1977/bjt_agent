@@ -228,7 +228,7 @@ async def _submit_open_task(
 ) -> ReviewTask:
     """Authorize billing with the per-key quota, then create + dispatch a task."""
 
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.quota_client import resolve_sub_agent_concurrency
     from backend.services.task_lifecycle import (
         add_task_dispatch,
@@ -256,6 +256,7 @@ async def _submit_open_task(
         # 私有云模式统一覆盖为 private_cloud_sub_agent_concurrency（公有云不变）
         max_concurrency=resolve_sub_agent_concurrency(None),
         billing_multiplier=multiplier_for_task(sales_config, task_type),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
         client_channel="api",
     )

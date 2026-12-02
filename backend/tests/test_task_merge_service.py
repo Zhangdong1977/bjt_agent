@@ -3,13 +3,24 @@ import pytest
 import sys
 from unittest.mock import MagicMock
 
-# Mock mini_agent before import
+# 2026-11-28 之前这里是进程级永久替换 `sys.modules['mini_agent'] = MagicMock()`（不还原）。
+# TaskMergeService 是 05-13 起的死代码，本模块只测它的入参校验，所以 mock 只在导入的
+# 那一刻生效，导入完立刻还原，并把绑定到 mock 的 task_merge_service 从缓存弹掉，
+# 免得别的测试拿到绑定了 MagicMock 的版本。
 mock_schema = MagicMock()
 mock_schema.Message = MagicMock()
-sys.modules['mini_agent'] = MagicMock()
-sys.modules['mini_agent.schema'] = mock_schema
-
-from backend.services.task_merge_service import TaskMergeService
+_saved = {name: sys.modules.get(name) for name in ("mini_agent", "mini_agent.schema")}
+sys.modules["mini_agent"] = MagicMock()
+sys.modules["mini_agent.schema"] = mock_schema
+try:
+    from backend.services.task_merge_service import TaskMergeService
+finally:
+    for name, mod in _saved.items():
+        if mod is not None:
+            sys.modules[name] = mod
+        else:
+            sys.modules.pop(name, None)
+    sys.modules.pop("backend.services.task_merge_service", None)
 
 
 class TestTaskMergeServiceValidation:

@@ -44,6 +44,25 @@ export function legacyXlsWarning(filename: string): string {
   return `「${filename}」是 .xls（Excel 97-2003）旧版格式，暂不支持解析。请用 Excel「另存为 .xlsx」后重新上传。`
 }
 
+/** 批量上传前的拆分：旧版 .doc/.xls 出队并生成提示文案，accepted 继续走上传流程。
+ *  2026-11-03 标书向导接入，与后端 SUPPORTED_EXTENSIONS 移除 doc 同批。 */
+export function partitionLegacyFiles(files: File[]): { accepted: File[]; warnings: string[] } {
+  const accepted: File[] = []
+  const warnings: string[] = []
+  for (const file of files) {
+    if (isLegacyDocFile(file)) warnings.push(legacyDocWarning(file.name))
+    else if (isLegacyXlsFile(file)) warnings.push(legacyXlsWarning(file.name))
+    else accepted.push(file)
+  }
+  return { accepted, warnings }
+}
+
+/** 文件名/路径（字符串）形态的旧格式判断：客户端素材桥只给文件名，没有 File 对象。 */
+export function isLegacyOfficeFilename(filename: string): boolean {
+  const ext = getFileExtension(filename)
+  return ext === 'doc' || ext === 'xls'
+}
+
 /** 超过 1 GiB 时返回友好提示；大小合法时返回 null。 */
 export function uploadSizeWarning(file: File): string | null {
   if (file.size <= MAX_UPLOAD_SIZE_BYTES) return null
@@ -82,4 +101,21 @@ export function uploadFilenameWarning(filename: string): string | null {
 /** 审查/查重文档上传前的完整客户端校验，顺序与后端保持一致。 */
 export function uploadDocumentWarning(file: File): string | null {
   return uploadSizeWarning(file) ?? uploadFilenameWarning(file.name)
+}
+
+/**
+ * 与后端 REJECTED_UPLOAD_PARSE_ERROR_PREFIX 保持一致。后端在 documents.parse_error 前加这个
+ * 前缀，是为了让「上传即被文件头判型拒收」与「解析期失败」在 SQL 巡检里可区分；它是给
+ * 巡检看的标记，不该原样显示在文档卡片的失败原因里。
+ */
+const REJECTED_UPLOAD_PARSE_ERROR_PREFIX = '[上传被拒:文件头与扩展名不符] '
+
+/** 文档卡片显示的解析失败原因：去掉巡检用的方括号前缀。
+ *  只负责去前缀——空值返回空串，兜底文案由调用点自己的 `|| '…'` 决定（各页兜底不同）。 */
+export function parseErrorText(parseError: string | null | undefined): string {
+  const text = (parseError ?? '').trim()
+  if (text.startsWith(REJECTED_UPLOAD_PARSE_ERROR_PREFIX)) {
+    return text.slice(REJECTED_UPLOAD_PARSE_ERROR_PREFIX.length).trim()
+  }
+  return text
 }

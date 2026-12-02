@@ -65,6 +65,11 @@ export interface RechargePackage {
   loyalty_deduction_limit?: number | null;
 }
 
+export interface PromoBanner {
+  /** 充值弹窗顶部活动横幅文案；空串 = 不显示（运营端已下架） */
+  promo_text: string;
+}
+
 export interface Coupon {
   id: number;
   code?: string | null;
@@ -602,6 +607,8 @@ export interface OverallRiskSectionEntry {
   count: number;
   summary: string;
   rejection_related?: boolean; // 仅 critical 节：是否涉及废标条款
+  action_count?: number; // 该大类该等级的修改清单行数（schema_version≥2；原 count = 检查项数）
+  item_keys?: string[]; // 该风险组包含的清单行键
 }
 
 export interface OverallScoreItem {
@@ -610,6 +617,115 @@ export interface OverallScoreItem {
   full_score: number | null;
   estimated_score: number | null;
   note: string;
+}
+
+// ---- 修改清单 / 预估评分表（汇总层，结构对应后端 review_consolidation） ----
+
+export type ChecklistSeverity = "critical" | "major" | "minor";
+
+// 行的来源：atomic = 模型拆分；rule_split = 按顶层问题行切分；check_item = 检查项一行
+export type ChecklistOrigin = "atomic" | "rule_split" | "check_item";
+
+export interface ActionChecklistLocation {
+  doc: string; // 材料或章节名
+  pages: number[]; // 页码；未知为空数组
+  location_text: string; // 报告页码段原文
+}
+
+export interface ActionChecklistItem {
+  key: string; // 行键：规则-检查项序号两位-行序两位
+  seq: number | null; // 主行序号；同组其余行为 null
+  origin: ChecklistOrigin;
+  severity: ChecklistSeverity;
+  severity_inherited: boolean; // true = 报告未逐条标等级，取了所属检查项的等级
+  rejection_related: boolean;
+  needs_confirmation: boolean;
+  confirm_reason: string | null;
+  title: string;
+  problem: string;
+  fix: string;
+  fix_derived: boolean; // true = 报告没有对应建议，由模型补写
+  basis: string;
+  location: ActionChecklistLocation;
+  rule_code: string;
+  rule_name: string;
+  check_item: string;
+  check_no: number;
+  source_finding_id: string | null;
+  source_quote: string; // 审计用：说明原文片段
+  score_refs: string[]; // 关联的评分表行键
+  group_id: string | null; // 跨大类重复报出的归组
+  group_primary: boolean; // 组内主行
+  group_size: number;
+  parent_suggestion?: string | null; // 规则切分行没有逐条建议时的所属检查项建议
+}
+
+export interface ActionChecklistStats {
+  total: number; // 只数组的主行
+  critical: number;
+  major: number;
+  minor: number;
+  rejection_related: number;
+  needs_confirmation: number;
+  grouped_duplicates: number; // 同组的其余行
+}
+
+export interface ActionChecklist {
+  mode: "atomic" | "mixed" | "check_item"; // mixed = 部分大类走了兜底
+  rule_modes: Record<string, ChecklistOrigin>;
+  degraded: string[]; // 降级说明
+  stats: ActionChecklistStats;
+  items: ActionChecklistItem[];
+}
+
+export type ScoreRowStatus =
+  | "estimated" // 证据明确
+  | "risk" // 评委裁量或口径不确定，给区间
+  | "unquantified" // 有不符合但分值无法量化
+  | "unassessed" // 招标文件有此项但本工具没检查
+  | "not_applicable"; // 招标文件未设此项或满分 0
+
+export interface ScoreTableRow {
+  key: string; // 台账条目键 S01…；mode=category 时为规则编码
+  group: string; // 评分大类
+  no: string;
+  title: string;
+  full_score: number | null;
+  criteria: string; // 评分标准摘要
+  status: ScoreRowStatus;
+  estimated: number | null;
+  low: number | null;
+  high: number | null;
+  recoverable: number | null; // 整改后可挽回的分值
+  reason: string;
+  checked_by: string[]; // 覆盖它的规则编码
+  evidence: string; // 证据包原文片段
+  checklist_keys: string[]; // 导致失分的清单行
+}
+
+export interface ScoreTableTotals {
+  evaluated_full: number;
+  estimated_low: number;
+  estimated_high: number;
+  unquantified_full: number;
+  unassessed_full: number;
+  total_full: number;
+}
+
+export interface ScoreTable {
+  mode: "ledger" | "category"; // category = 兜底的 3 行大类级
+  ledger_status: "ok" | "incomplete" | "not_found" | "reused";
+  stated_total: number | null; // 招标文件写明的总分
+  tender_source: Array<{ doc: string; section: string }>;
+  groups: Array<{ name: string; full_score: number | null }>;
+  ledger: {
+    tender_doc_ids: string[];
+    groups: Array<{ name: string; full_score: number | null }>;
+    items: Array<Record<string, unknown>>;
+    balanced?: boolean;
+  };
+  rows: ScoreTableRow[];
+  totals: ScoreTableTotals;
 }
 
 export interface OverallReport {
@@ -630,6 +746,9 @@ export interface OverallReport {
     minor: OverallRiskSectionEntry[];
   };
   score_items: OverallScoreItem[];
+  // schema_version≥2 才有；旧任务缺省，前端按 P0 粒度兜底
+  action_checklist?: ActionChecklist;
+  score_table?: ScoreTable;
 }
 
 export interface OverallReportResponse {

@@ -832,6 +832,80 @@ async def _run_agent_review(
                 logger.error(f"Incremental save failed: {e}")
                 await cb_db.rollback()
 
+    # doc 25 号方案一：图片预识别——任务启动前对项目全部已解析图片批量 OCR
+    # 打类型标签（跨任务缓存，仅识别增量），标签由 get_section_images /
+    # doc_search 输出时附在图片名后，子 agent 按内容选图而非按文件名盲选。
+    # 2026-11-28（doc 32 号复盘 / 33 号方案 1.5、4.1.1、4.3）：
+    #   - 按用户勾选的规则决定是否预识别（全部纯文本规则 → 整轮跳过）；
+    #   - 预识别途中响应取消、按张上报进度（"正在识别第 N/总 张图片"）；
+    #   - 失败从 WARNING 提到 ERROR 并发事件——这是 25 号「未附证明材料」
+    #     误报的同一风险面（标签没入库，子 agent 又回到按文件名盲选），必须可见。
+    # 失败不阻塞审查：工具输出回退无标签形态，由「无法确认」门禁兜底。
+    from backend.services.image_annotation import (
+        clear_annotation_store,
+        preannotate_project_documents,
+    )
+
+    def _preannotate_cancelled() -> bool:
+        """预识别阶段的取消判定：与审查主流程同口径（Redis 标志或 cancel_event）。"""
+        try:
+            if is_task_cancelled(task_id):
+                return True
+        except Exception as cancel_err:  # Redis 故障不阻塞取消判定
+            logger.warning(f"[run_review] cancel flag check failed for {task_id}: {cancel_err}")
+        return cancel_event.is_set()
+
+    async def _on_preannotate_progress(done: int, total: int) -> None:
+        # 同时发两种事件：progress（现有 SSE 通道的通用进度，带文案）与结构化的
+        # image_preannotation_progress（done/total，供前端做进度条）。两者都刷新
+        # 进度看门狗的时间戳——预识别确实在进展。
+        message = f"正在识别第 {done}/{total} 张图片"
+        event_cb("progress", {"message": message, "done": done, "total": total})
+        event_cb("image_preannotation_progress", {
+            "message": message, "done": done, "total": total,
+        })
+
+    try:
+        async with session_factory() as ann_db:
+            stats = await preannotate_project_documents(
+                ann_db, project_id, user_id, task_id,
+                rule_docs=selected_rule_docs,
+                should_cancel=_preannotate_cancelled,
+                on_progress=_on_preannotate_progress,
+            )
+        if stats.get("cancelled"):
+            logger.warning(
+                f"[run_review] image preannotation cancelled for {task_id}: {stats}"
+            )
+            event_cb("image_preannotation_cancelled", {"stats": stats})
+        else:
+            if stats.get("new"):
+                event_cb("image_preannotation_done", {"stats": stats})
+            if stats.get("docs_failed"):
+                # 部分文档中途失败：这些文档的图片本次没有标签（其余文档照常），
+                # 同属 25 号风险面——记 ERROR 并发事件，让"图片类核对可能不完整"可见。
+                logger.error(
+                    f"[run_review] image preannotation partially failed for {task_id}: "
+                    f"{stats.get('docs_failed')} doc(s) failed, stats={stats}"
+                )
+                event_cb("image_preannotation_failed", {
+                    "message": "部分文档的图片预识别失败，本次检查的图片类证明材料核对可能不完整",
+                    "stats": stats,
+                })
+    except Exception as ann_err:
+        logger.error(
+            f"[run_review] image preannotation FAILED for {task_id}: {ann_err}",
+            exc_info=True,
+        )
+        # 失败可见：子 agent 本次拿不到预识别标签，回到按文件名盲选（25 号风险面）
+        try:
+            event_cb("image_preannotation_failed", {
+                "message": "图片预识别失败，本次检查的图片类证明材料核对可能不完整",
+                "error": str(ann_err)[:300],
+            })
+        except Exception as evt_err:
+            logger.error(f"[run_review] publish preannotation failure event failed: {evt_err}")
+
     master = MasterAgent(
         project_id=project_id,
         rule_library_path=rule_library_path,
@@ -868,6 +942,10 @@ async def _run_agent_review(
             raise TimeoutError(
                 f"任务执行超时（超过 {total_timeout // 60} 分钟），已强制终止"
             )
+        finally:
+            # master.run 结束（含超时/取消）后清理任务内标注 store——
+            # 后续报告/落库逻辑不再访问工具，残留映射会污染 worker 的下一个任务。
+            clear_annotation_store()
 
         if result.get("success"):
             # 总体报告生成（尽力而为）：在任务标记 completed 前汇总各子 agent 输出。

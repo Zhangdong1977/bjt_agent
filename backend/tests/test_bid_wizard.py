@@ -104,7 +104,7 @@ def test_estimate_index_points_positive_and_monotonic():
 def test_bound_suggested_materials_shape_and_bounds():
     items = _bound_suggested_materials(
         [
-            {"name": "类似业绩合同", "reason": "资格要求近三年类似业绩不少于 2 项"},
+            {"name": "项目班子人员职称证书清单", "reason": "评分办法要求提供拟投入人员资格证书"},
             {"name": "", "reason": "空名丢弃"},
             "not-a-dict",
             *[
@@ -114,10 +114,62 @@ def test_bound_suggested_materials_shape_and_bounds():
         ]
     )
     assert len(items) == 8
-    assert items[0] == {"name": "类似业绩合同", "reason": "资格要求近三年类似业绩不少于 2 项"}
+    assert items[0] == {"name": "项目班子人员职称证书清单", "reason": "评分办法要求提供拟投入人员资格证书"}
     assert all(len(item["reason"]) <= 200 for item in items)
     assert _bound_suggested_materials(None) == []
     assert _bound_suggested_materials(["x"]) == []
+
+
+def test_bound_suggested_materials_filters_business_entries():
+    """2026-10-23 商务屏蔽：素材建议只面向技术标，商务证明类材料名称硬过滤丢弃。"""
+    items = _bound_suggested_materials(
+        [
+            {"name": "检测报告", "reason": "技术参数要求"},
+            {"name": "类似业绩合同", "reason": "资格要求近三年类似业绩不少于 2 项"},
+            {"name": "营业执照副本", "reason": "资格审验"},
+            {"name": "近三年财务审计报告", "reason": "资格审查"},
+            {"name": "纳税及社保证明", "reason": "资格审查"},
+            {"name": "报价一览表", "reason": "商务评分"},
+            {"name": "商务条款响应/偏离表", "reason": "商务响应"},
+            {"name": "厂家技术授权书", "reason": "技术响应"},  # 技术类，保留
+        ]
+    )
+    assert [item["name"] for item in items] == ["检测报告", "厂家技术授权书"]
+
+
+def test_wizard_response_strips_stored_business_questions():
+    """2026-10-23 商务屏蔽：存量问卷里已落库的商务问题在出参时一并过滤（历史数据兜底）。"""
+    from datetime import datetime
+
+    from backend.schemas.bid_wizard import WizardResponse
+
+    now = datetime(2026, 10, 23, 12, 0, 0)
+    payload = dict(
+        id="w1",
+        project_id="p1",
+        stage="requirement",
+        status="idle",
+        analysis=None,
+        questionnaire={
+            "questions": [
+                {"id": "q1", "topic": "商务", "question": "报价策略？"},
+                {"id": "q2", "topic": "业绩", "question": "近年类似项目业绩清单？"},
+                {"id": "q3", "topic": "交付", "question": "交付周期多长？"},
+                {"id": "q4", "topic": "资质", "question": "ISO9001 证书编号与有效期？"},
+            ]
+        },
+        requirements=None,
+        spec=None,
+        spec_previous=None,
+        spec_confirmed_at=None,
+        requirements_stale=False,
+        spec_stale=False,
+        error_message=None,
+        created_at=now,
+        updated_at=now,
+    )
+    body = WizardResponse(**payload)
+    assert [q["id"] for q in body.questionnaire["questions"]] == ["q3", "q4"]
 
 
 # ------------------------------------------------------------------ 问卷与需求
@@ -139,11 +191,34 @@ def test_normalize_questionnaire_ids_and_bounds():
     assert normalize_questionnaire({"questions": []}) == {"questions": []}
 
 
+def test_normalize_questionnaire_filters_business_questions():
+    # 2026-10-23 商务屏蔽：prompt 之外的第二道防线——商务问题在 normalize 即被丢弃，
+    # 带「技术/人员/体系」语境的资质/业绩提问（技术标信息）不误杀。
+    questionnaire = normalize_questionnaire(
+        {"questions": [
+            {"question": "请提供营业执照与财务审计报告", "topic": "资质"},
+            {"question": "近年类似项目业绩清单？", "topic": "业绩"},
+            {"question": "报价与商务条款响应怎么写？", "topic": "商务"},
+            {"question": "公司资质证书等级？", "topic": "资质"},
+            {"question": "项目班子人员的技术职称与业绩？", "topic": "人员"},
+            {"question": "技术偏离表如何响应？", "topic": "技术"},
+            {"question": "ISO9001 证书编号与有效期？", "topic": "资质"},
+            {"question": "交付周期多长？", "topic": "交付"},
+        ]}
+    )
+    assert [q["question"] for q in questionnaire["questions"]] == [
+        "项目班子人员的技术职称与业绩？",
+        "技术偏离表如何响应？",
+        "ISO9001 证书编号与有效期？",
+        "交付周期多长？",
+    ]
+
+
 def test_merge_questionnaire_answers_actions():
     questionnaire = normalize_questionnaire(
         {"questions": [
             {"question": "交付周期？", "suggested_answer": "45 天", "inferred": False},
-            {"question": "报价策略？", "suggested_answer": "按成本加成 8%", "inferred": True},
+            {"question": "培训计划？", "suggested_answer": "上线后集中培训两天", "inferred": True},
             {"question": "项目经理？", "suggested_answer": "张三", "inferred": True},
         ]}
     )
@@ -158,7 +233,7 @@ def test_merge_questionnaire_answers_actions():
     )
     questions = merged["questions"]
     assert questions[0]["effective_answer"] == "50 天"
-    assert questions[1]["effective_answer"] == "按成本加成 8%"
+    assert questions[1]["effective_answer"] == "上线后集中培训两天"
     assert questions[2]["effective_answer"] is None
 
 
@@ -166,6 +241,8 @@ def test_build_requirements_text_skips_unanswered_and_flags_inferred():
     requirements = {
         "questions": [
             {"topic": "交付", "question": "交付周期？", "effective_answer": "50 天", "inferred": False, "action": "answered"},
+            {"topic": "培训", "question": "培训计划？", "effective_answer": "上线后集中培训两天", "inferred": True, "action": "adopted"},
+            # 2026-10-23 商务屏蔽：存量 requirements 里已答的商务问答不再进入下游 prompt
             {"topic": "商务", "question": "报价策略？", "effective_answer": "按成本加成 8%", "inferred": True, "action": "adopted"},
             {"topic": "人员", "question": "项目经理？", "effective_answer": None, "action": "skipped"},
         ]
@@ -173,6 +250,7 @@ def test_build_requirements_text_skips_unanswered_and_flags_inferred():
     text = build_requirements_text(requirements)
     assert "50 天" in text
     assert "AI 推断，请确认" in text  # adopted + inferred 标记
+    assert "按成本加成" not in text  # 商务问答被过滤
     assert "项目经理" not in text  # skipped 不进下游
     assert build_requirements_text(None) == "无"
 
@@ -211,7 +289,43 @@ def test_build_chart_plan_text():
                     {"type": "mermaid", "title": "进度横道图", "points": None}]}
     )
     assert "[表格] 开标一览表：报价构成" in text
-    assert "[mermaid 图] 进度横道图" in text
+    assert "[mermaid 图（存量）] 进度横道图" in text
+
+
+def test_build_chart_plan_text_bidfig_vocab():
+    """2026-10-24 图表词汇与 bidfig 原语对齐：pie/bar/arch/flow/seq/gantt 各得标签。"""
+    text = build_chart_plan_text({"charts": [
+        {"type": "pie", "title": "人员结构"},
+        {"type": "bar", "title": "指标对比"},
+        {"type": "arch", "title": "架构"},
+        {"type": "flow", "title": "流程"},
+        {"type": "seq", "title": "时序"},
+        {"type": "gantt", "title": "进度"},
+        {"type": "unknown-kind", "title": "未知"},
+    ]})
+    assert "[占比图（bidfig pie）]" in text
+    assert "[柱状对比图（bidfig bar）]" in text
+    assert "[架构图（bidfig arch）]" in text
+    assert "[流程图（bidfig flow）]" in text
+    assert "[时序图（bidfig seq）]" in text
+    assert "[横道图（bidfig gantt）]" in text
+    assert "[图] 未知" in text  # 未知类型回落通用图标签
+
+
+def test_bound_charts_accepts_bidfig_types():
+    """spec 规范化不再把新图型钳成 table（2026-10-24 前的唯一词表是 table|mermaid）。"""
+    from backend.agent.bid_wizard_agent import _bound_charts
+    charts = _bound_charts([
+        {"type": "pie", "title": "a"}, {"type": "bar", "title": "b"},
+        {"type": "gantt", "title": "c"}, {"type": "seq", "title": "d"},
+        {"type": "谁都不认识", "title": "e"},
+    ])
+    assert [c["type"] for c in charts] == ["pie", "bar", "gantt", "seq", "table"]
+
+
+def test_spec_prompt_chart_vocab_matches_primitives():
+    from backend.agent.bid_wizard_agent import SPEC_USER_TEMPLATE
+    assert "table|pie|bar|arch|flow|seq|gantt" in SPEC_USER_TEMPLATE
 
 
 # ------------------------------------------------------------------ 素材检索 refs
@@ -403,6 +517,106 @@ class TestWizardLifecycleApi:
         assert removed.status_code == 200
         assert removed.json()["analysis"] is None
 
+    @pytest.fixture(autouse=True)
+    def _stub_billing_gates(self, monkeypatch):
+        """素材上传走计费闸门（authorize_billable_task_start/dispatch_task_outbox）；
+        本类只验证白名单与落库，闸门短路为通过。"""
+        from decimal import Decimal
+
+        from backend.services import sales as sales_svc
+        from backend.services import task_lifecycle as task_lifecycle_svc
+
+        async def _fake_authorize(*args, **kwargs):
+            return None
+
+        async def _fake_dispatch(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(sales_svc, "multiplier_for_task", lambda config, kind: Decimal("1"))
+        monkeypatch.setattr(task_lifecycle_svc, "authorize_billable_task_start", _fake_authorize)
+        monkeypatch.setattr(task_lifecycle_svc, "dispatch_task_outbox", _fake_dispatch)
+
+    async def test_upload_material_accepts_markdown_rejects_txt(self, client, auth_headers):
+        """2026-10-23 需求②：素材上传支持 md（.md/.markdown）；txt 等仍拒；招标文件不放开 md。"""
+        wizard = await self._create_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+
+        md = await client.post(
+            f"{base}/materials",
+            files={"file": ("技术方案要点.md", "# 技术方案\n\n微服务架构。".encode("utf-8"), "text/markdown")},
+            headers=auth_headers,
+        )
+        assert md.status_code == 201, md.text
+        assert md.json()["index_status"] == "pending"
+
+        markdown_long = await client.post(
+            f"{base}/materials",
+            files={"file": ("notes.markdown", b"# notes\n\nbody", "text/markdown")},
+            headers=auth_headers,
+        )
+        assert markdown_long.status_code == 201, markdown_long.text
+
+        txt = await client.post(
+            f"{base}/materials",
+            files={"file": ("notes.txt", b"plain", "text/plain")},
+            headers=auth_headers,
+        )
+        assert txt.status_code == 400
+        assert "MD" in txt.json()["detail"]
+
+        # 招标文件上传不放开 md：仍走 SUPPORTED_EXTENSIONS（pdf/docx/xlsx）
+        tender_md = await client.post(
+            f"{base}/tender",
+            files={"file": ("tender.md", b"# tender", "text/markdown")},
+            headers=auth_headers,
+        )
+        assert tender_md.status_code == 400
+
+    async def test_upload_rejects_legacy_doc_and_xls(self, client, auth_headers):
+        """2026-11-03：doc/xls 从上传白名单移除（mammoth/openpyxl 只认 OOXML，落盘解析必败
+        且素材索引已计费）；tender 与 material 双端点上传即 400 并提示另存为。"""
+        wizard = await self._create_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+
+        for name, mime in (
+            ("旧版招标文件.doc", "application/msword"),
+            ("清单.xls", "application/vnd.ms-excel"),
+        ):
+            tender = await client.post(
+                f"{base}/tender",
+                files={"file": (name, b"ole2-binary-bytes", mime)},
+                headers=auth_headers,
+            )
+            assert tender.status_code == 400, tender.text
+            assert "另存为" in tender.json()["detail"]
+
+            material = await client.post(
+                f"{base}/materials",
+                files={"file": (name, b"ole2-binary-bytes", mime)},
+                headers=auth_headers,
+            )
+            assert material.status_code == 400, material.text
+            assert "另存为" in material.json()["detail"]
+
+    async def test_stored_analysis_business_suggestions_filtered_on_read(self, client, auth_headers):
+        """2026-10-23 商务屏蔽：存量解读里已落库的商务素材建议出参时过滤，技术类保留。"""
+        wizard = await self._create_wizard(client, auth_headers)
+        await self._set_analysis(
+            wizard["id"],
+            {
+                "basic": {"project_name": "回归测试"},
+                "suggested_materials": [
+                    {"name": "检测报告", "reason": "技术参数"},
+                    {"name": "类似业绩合同", "reason": "资格要求"},
+                ],
+            },
+        )
+        detail = (
+            await client.get(f"/api/bid-wizard/wizards/{wizard['id']}", headers=auth_headers)
+        ).json()
+        names = [item["name"] for item in detail["analysis"]["suggested_materials"]]
+        assert names == ["检测报告"]
+
     async def test_archive_then_active_returns_new_wizard(self, client, auth_headers):
         wizard_a = await self._create_wizard(client, auth_headers)
 
@@ -586,7 +800,9 @@ class TestSectionsResetAndLatestApi:
         monkeypatch.setattr(get_settings(), "bid_wizard_access_mode", "enabled")
 
     @staticmethod
-    async def _seed_task(wizard: dict, status: str, sections: list[dict]):
+    async def _seed_task(
+        wizard: dict, status: str, sections: list[dict], summary: dict | None = None
+    ) -> dict:
         from backend.models import BidWritingTask, async_session_factory, engine
 
         async with async_session_factory() as session:
@@ -599,6 +815,8 @@ class TestSectionsResetAndLatestApi:
                 billing_multiplier=Decimal("1"),
                 billing_status="pending",
             )
+            if summary is not None:
+                task.summary = summary
             if task.user_id is None:
                 from backend.models import BidWizard
 
@@ -619,7 +837,9 @@ class TestSectionsResetAndLatestApi:
                     )
                 )
             await session.commit()
+            task_id = str(task.id)
         await engine.dispose()
+        return {"id": task_id}
 
     async def test_reset_written_and_latest(self, client, auth_headers):
         from backend.utils.time_utils import utc_now
@@ -680,12 +900,20 @@ def test_build_requirements_text_includes_supplementals():
         {
             "questions": [
                 {
-                    "topic": "公司",
-                    "question": "公司资质？",
+                    "topic": "质量",
+                    "question": "质量保障体系？",
                     "effective_answer": "ISO9001",
                     "action": "adopted",
                     "inferred": False,
-                }
+                },
+                # 2026-10-23 商务屏蔽：商务问答不进下游 prompt（素材名口径的硬关键词）
+                {
+                    "topic": "资质",
+                    "question": "公司资质？",
+                    "effective_answer": "建筑工程施工总承包一级",
+                    "action": "adopted",
+                    "inferred": False,
+                },
             ],
             "supplementals": [
                 {"question": "业绩怎么突出", "answer": "引用两个千万级合同"},
@@ -694,6 +922,7 @@ def test_build_requirements_text_includes_supplementals():
         }
     )
     assert "ISO9001" in text
+    assert "总承包一级" not in text  # 商务问答被过滤
     assert "[补充说明] 业绩怎么突出：引用两个千万级合同" in text
     assert "无效条目" not in text
 
@@ -1413,18 +1642,109 @@ def test_normalize_generation_options_bounds_and_defaults():
 
     assert normalize_generation_options(None) is None
     assert normalize_generation_options("x") is None
+    # 2026-10-23 商务屏蔽：parts 一律收敛为 ["technical"]（含存量 business 数据）
     options = normalize_generation_options(
         {"parts": ["technical", "technical", "bogus", "business"], "word_count": "50000", "charts": False}
     )
-    assert options == {"parts": ["technical", "business"], "word_count": 50000, "charts": False}
+    assert options == {
+        "parts": ["technical"],
+        "word_count": 50000,
+        "charts": False,
+        "fig_mode": "bidfig",
+        "outline_depth": 4,
+    }
+    assert normalize_generation_options({"parts": ["business"]})["parts"] == ["technical"]
     # 空 parts → 默认仅技术；字数越界 → None（草稿态）；charts 缺省 True
     assert normalize_generation_options({"parts": [], "word_count": 500}) == {
         "parts": ["technical"],
         "word_count": None,
         "charts": True,
+        "fig_mode": "bidfig",
+        "outline_depth": 4,
     }
     assert normalize_generation_options({"word_count": 2_000_000})["word_count"] is None
     assert normalize_generation_options({"word_count": True})["word_count"] is None
+    # fig_mode（23 号 O8）：2026-10-24 废弃 mermaid——合法值透传，非法值/存量 mermaid 一律归一 bidfig
+    assert normalize_generation_options({"fig_mode": "bidfig"})["fig_mode"] == "bidfig"
+    assert normalize_generation_options({"fig_mode": "svg"})["fig_mode"] == "bidfig"
+    assert normalize_generation_options({"fig_mode": "mermaid"})["fig_mode"] == "bidfig"
+    # 目录层数（2026-11-19）：合法值透传；缺省/非法/越界一律回默认 4（存量行为不变）
+    assert normalize_generation_options({"outline_depth": 2})["outline_depth"] == 2
+    assert normalize_generation_options({"outline_depth": 6})["outline_depth"] == 6
+    assert normalize_generation_options({})["outline_depth"] == 4
+    assert normalize_generation_options({"outline_depth": 1})["outline_depth"] == 4
+    assert normalize_generation_options({"outline_depth": 9})["outline_depth"] == 4
+    assert normalize_generation_options({"outline_depth": "三"})["outline_depth"] == 4
+    assert normalize_generation_options({"outline_depth": True})["outline_depth"] == 4
+
+
+def test_outline_depth_constraints_and_apply():
+    """目录层数（2026-11-19）：constraints 注入目标层级指令（用户实测"上限语义"导致选 5 出 2，改为目标语义）；apply 把超深节点夹回设定深度。"""
+    from backend.agent.bid_wizard_agent import (
+        apply_generation_options_to_spec,
+        build_generation_constraints_text,
+    )
+
+    text = build_generation_constraints_text({"parts": ["technical"], "outline_depth": 3})
+    assert "目录层数：3 级（一级大章 → 二级小节 → 三级条款，level 1-3）" in text
+    assert "目标深度而非上限" in text and "逐级细分到第 3 级" in text and "不得超过 3" in text
+    # 缺省 → 默认 4；选项未设置（存量）时整块保持"无约束"文案不变
+    assert "目录层数：4 级" in build_generation_constraints_text({"parts": ["technical"]})
+    assert build_generation_constraints_text(None) == "无（按招标要素与编写需求自行规划）"
+
+    spec = [
+        {"title": "大章", "level": 1, "charts": []},
+        {"title": "小节", "level": 2, "charts": []},
+        {"title": "超深", "level": 5, "charts": []},
+        {"title": "更超深", "level": 7, "charts": []},
+    ]
+    clamped = apply_generation_options_to_spec(spec, {"charts": True, "outline_depth": 3})
+    assert [node["level"] for node in clamped] == [1, 2, 3, 3]
+    # 配图=否仍与层级收口叠加生效（决策 41 不回归）
+    no_charts = apply_generation_options_to_spec(spec, {"charts": False, "outline_depth": 4})
+    assert all(node["charts"] is None for node in no_charts)
+    assert [node["level"] for node in no_charts] == [1, 2, 4, 4]
+    # 无选项 → 原样返回
+    assert apply_generation_options_to_spec(spec, None) == spec
+
+
+def test_generation_options_schema_collapses_business():
+    """商务屏蔽（2026-10-23）：schema 入参校验层即收敛，老客户端传 business 只剩 technical。"""
+    from backend.schemas.bid_wizard import GenerationOptions
+
+    collapsed = GenerationOptions(parts=["business", "technical"], word_count=50_000)
+    assert collapsed.model_dump()["parts"] == ["technical"]
+    assert GenerationOptions(parts=["business"]).model_dump()["parts"] == ["technical"]
+    assert collapsed.model_dump()["fig_mode"] == "bidfig"
+    assert GenerationOptions(fig_mode="bidfig").model_dump()["fig_mode"] == "bidfig"
+    # 2026-10-24 废弃 mermaid：老客户端载荷在 schema 层即收敛
+    assert GenerationOptions(fig_mode="mermaid").model_dump()["fig_mode"] == "bidfig"
+    # 目录层数（2026-11-19）：默认 4；越界在 schema 层拒绝
+    assert GenerationOptions().model_dump()["outline_depth"] == 4
+    assert GenerationOptions(outline_depth=5).model_dump()["outline_depth"] == 5
+
+
+def test_spec_update_schema_accepts_bidfig_chart_types():
+    """2026-10-24 422 事故：规划词汇扩类后保存大纲 422——保存接口 schema 必须放行全部 bidfig 类型。"""
+    from pydantic import ValidationError
+
+    from backend.schemas.bid_wizard import SpecChartPlan, SpecUpdate
+
+    for chart_type in ("table", "mermaid", "pie", "bar", "arch", "flow", "seq", "gantt"):
+        SpecUpdate(spec=[{
+            "title": "项目实施方案", "level": 1,
+            "charts": [{"type": chart_type, "title": "人员结构"}],
+        }])
+    with pytest.raises(ValidationError):
+        SpecChartPlan(type="topo", title="网络拓扑")
+
+
+def test_review_revise_prompt_preserves_caption_numbers():
+    """2026-10-25 复盘：修订随手重排题注编号导致跨章撞号/跳号——prompt 层先封口。"""
+    from backend.agent.bid_wizard_agent import REVIEW_REVISE_SYSTEM_PROMPT
+
+    assert "不得自行改排" in REVIEW_REVISE_SYSTEM_PROMPT
+    assert "编号由系统统一编排" in REVIEW_REVISE_SYSTEM_PROMPT
 
 
 def test_build_generation_constraints_text_variants():
@@ -1444,10 +1764,16 @@ def test_build_generation_constraints_text_variants():
 
 
 def test_build_questionnaire_scope_text_variants():
-    """2026-10-07 需求①：未要求生成商务资料时，检查材料不检查商务材料。"""
+    """2026-10-07 需求①：未要求生成商务资料时，检查材料不检查商务材料。
+
+    2026-10-23 商务屏蔽后收紧：未保存生成选项（options=None）同样按仅技术标检查，
+    否则首轮问卷仍会问商务问题、建议商务素材。
+    """
     from backend.agent.bid_wizard_agent import build_questionnaire_scope_text
 
-    assert "全面检查" in build_questionnaire_scope_text(None)  # 未设置：存量向导不限范围
+    # 未设置：按默认仅技术部分检查（不再"全面检查"）
+    assert "仅技术部分" in build_questionnaire_scope_text(None)
+    assert "严禁提出或追问商务部分相关内容" in build_questionnaire_scope_text(None)
     technical = build_questionnaire_scope_text({"parts": ["technical"], "charts": True})
     assert "仅技术部分" in technical and "严禁提出或追问商务部分相关内容" in technical
     assert "不要建议用户补充该类素材" in technical
@@ -1495,14 +1821,24 @@ def test_build_requirements_text_leads_with_generation_options():
 
 
 def test_section_prompts_switch_to_no_chart_mode():
-    from backend.agent.bid_wizard_agent import WIZARD_SECTION_SYSTEM_PROMPT, section_system_prompt
+    from backend.agent.bid_wizard_agent import (
+        _WIZARD_SECTION_CHART_RULES,
+        _WIZARD_SECTION_SYSTEM_PROMPT_BASE,
+        _WIZARD_WORDING_RULES,
+        section_system_prompt,
+    )
 
     node = {"charts": [{"type": "mermaid", "title": "流程图", "points": "步骤"}]}
     assert "mermaid 图" in build_chart_plan_text(node)
     assert "不配图" in build_chart_plan_text(node, charts_enabled=False)
-    assert section_system_prompt(charts_enabled=True) == WIZARD_SECTION_SYSTEM_PROMPT
+    # 措辞铁律（2026-10-24）在两种图表模式上都注入
+    assert (
+        section_system_prompt(charts_enabled=True)
+        == _WIZARD_SECTION_SYSTEM_PROMPT_BASE + _WIZARD_WORDING_RULES + _WIZARD_SECTION_CHART_RULES
+    )
     no_chart = section_system_prompt(charts_enabled=False)
     assert "不得输出任何 Markdown 表格" in no_chart and "优先用 Markdown 表格" not in no_chart
+    assert "措辞铁律" in no_chart
 
 
 def test_spec_prompts_demand_multilevel_outline():
@@ -1537,9 +1873,12 @@ def _flat_spec_payload(count: int) -> list[dict]:
     return [{"title": f"章节{index}", "level": 1, "article_count": 1, "text_count": 400} for index in range(count)]
 
 
+# 注意：2026-11-19 起生成链路会脱「独生章节」（merge_single_child_spec），测试夹具
+# 必须是每个父级下 ≥2 个子级（或无子级）的合规树，链式夹具会被折叠。
 _TREE_SPEC_PAYLOAD = [
     {"title": "技术方案", "level": 1, "article_count": 1, "text_count": 400},
     {"title": "总体架构", "level": 2, "article_count": 2, "text_count": 400},
+    {"title": "网络架构", "level": 2, "article_count": 1, "text_count": 400},
     {"title": "实施方案", "level": 1, "article_count": 1, "text_count": 400},
 ]
 
@@ -1576,8 +1915,8 @@ def test_generate_spec_retries_flat_outline_once():
     assert "上一次输出不合格" not in llm.prompts[0]
     assert "上一次输出不合格" in llm.prompts[1] and "全部 20 个章节" in llm.prompts[1]
     assert llm.prompts[1].startswith(llm.prompts[0])  # 纠正指令是追加，不改原上下文
-    assert [node["level"] for node in spec] == [1, 2, 1]
-    assert [node["node_id"] for node in spec] == ["1", "1.1", "2"]
+    assert [node["level"] for node in spec] == [1, 2, 2, 1]
+    assert [node["node_id"] for node in spec] == ["1", "1.1", "1.2", "2"]
 
     llm = _ScriptedLLM([_flat_spec_payload(20), _flat_spec_payload(15)])  # 重试仍平级 → 保留首轮
     assert len(run(llm)) == 20 and len(llm.prompts) == 2
@@ -1589,7 +1928,109 @@ def test_generate_spec_retries_flat_outline_once():
     assert len(run(llm)) == 5 and len(llm.prompts) == 1
 
     llm = _ScriptedLLM([_TREE_SPEC_PAYLOAD, _flat_spec_payload(20)])  # 首轮已是多级不重试
-    assert len(run(llm)) == 3 and len(llm.prompts) == 1
+    assert len(run(llm)) == 4 and len(llm.prompts) == 1
+
+
+def test_generate_spec_retries_shallow_outline_for_deep_target():
+    """目录深度纠偏（2026-11-19 用户实测：选 5 级生成 2-3 级）：目标 ≥5 且差两级以上 →
+    点名层级要求重试一次；更深才替换；默认 4 级不触发（沿用历史行为，防全民双倍调用）。
+    夹具必须是合规树（每个父级 ≥2 子级）——生成链路现在会脱「独生章节」。"""
+    import asyncio
+
+    from backend.agent.bid_wizard_agent import generate_spec, spec_max_level
+
+    def node(title, level):
+        return {"title": title, "level": level, "article_count": 1, "text_count": 400}
+
+    shallow = [  # max 3 级、无独生
+        node("技术方案", 1), node("方案架构", 2), node("网络架构", 3), node("数据架构", 3),
+        node("安全设计", 2),
+        node("实施方案", 1), node("实施计划", 2), node("培训方案", 2),
+    ]
+    deep4 = [  # max 4 级（差一级，可接受）
+        node("技术方案", 1), node("方案架构", 2), node("网络架构", 3),
+        node("组网设计", 4), node("协议适配", 4),
+        node("数据架构", 3),
+        node("安全设计", 2),
+        node("实施方案", 1), node("实施计划", 2), node("培训方案", 2),
+    ]
+    deep5 = [  # max 5 级
+        node("技术方案", 1), node("方案架构", 2), node("网络架构", 3),
+        node("组网设计", 4), node("拓扑规划", 5), node("带宽规划", 5),
+        node("协议适配", 4),
+        node("数据架构", 3),
+        node("安全设计", 2),
+        node("实施方案", 1), node("实施计划", 2), node("培训方案", 2),
+    ]
+    options5 = {"parts": ["technical"], "charts": True, "outline_depth": 5}
+
+    def run(llm):
+        return asyncio.run(
+            generate_spec(
+                llm,
+                analysis={},
+                requirements_text="",
+                material_index_text="",
+                generation_options=options5,
+                time_budget_seconds=300,
+            )
+        )
+
+    llm = _ScriptedLLM([shallow, deep5])
+    spec = run(llm)
+    assert len(llm.prompts) == 2 and llm.prompts[1].startswith(llm.prompts[0])
+    assert "上一次输出层级不足" in llm.prompts[1] and "逐级细分到第 5 级" in llm.prompts[1]
+    assert spec_max_level(spec) == 5  # 更深 → 替换
+
+    llm = _ScriptedLLM([shallow, shallow])  # 重试仍 3 级 → 保留首轮
+    assert spec_max_level(run(llm)) == 3 and len(llm.prompts) == 2
+
+    llm = _ScriptedLLM([shallow, RuntimeError("模型输出不是合法 JSON，请重试")])  # 重试失败不丢首轮
+    assert spec_max_level(run(llm)) == 3 and len(llm.prompts) == 2
+
+    # 默认 4 级（未选深度）：同样浅的大纲不触发纠偏（历史行为）
+    llm = _ScriptedLLM([shallow])
+    spec = asyncio.run(
+        generate_spec(llm, analysis={}, requirements_text="", material_index_text="", time_budget_seconds=300)
+    )
+    assert len(llm.prompts) == 1 and spec_max_level(spec) == 3
+
+    # 选 5 但已到 4 级（差一级，可接受）→ 不重试
+    llm = _ScriptedLLM([deep4])
+    spec = run(llm)
+    assert len(llm.prompts) == 1 and spec_max_level(spec) == 4
+
+
+def test_merge_single_child_spec_variants():
+    """脱「独生章节」（2026-11-19 用户反馈：某层级只有自己一个节点不符合标书目录要求）：
+    独生中间节点 → 子树上提一级；独生叶子链 → 逐级吸收进父级；合规树原样返回。"""
+    from backend.agent.bid_wizard_agent import merge_single_child_spec, normalize_spec
+
+    def node(title, level, summary="", text_count=400):
+        return {"title": title, "level": level, "article_count": 1, "text_count": text_count, "summary": summary}
+
+    # ①独生中间节点：网络架构是技术方案的独生子、自己有两个孩子 → 删除网络架构、孩子上提
+    spec = normalize_spec(
+        [node("技术方案", 1), node("网络架构", 2), node("组网设计", 3), node("协议适配", 3)]
+    )
+    merged = merge_single_child_spec(spec)
+    assert [(n["title"], n["node_id"], n["level"]) for n in merged] == [
+        ("技术方案", "1", 1), ("组网设计", "1.1", 2), ("协议适配", "1.2", 2),
+    ]
+
+    # ②独生叶子链：网络架构(独生子、叶) 被技术方案吸收（摘要/篇幅继承）
+    spec = normalize_spec(
+        [node("技术方案", 1, summary="总体设计"), node("网络架构", 2, summary="组网要点", text_count=600)]
+    )
+    merged = merge_single_child_spec(spec)
+    assert [(n["title"], n["node_id"]) for n in merged] == [("技术方案", "1")]
+    assert "组网要点" in merged[0]["summary"] and merged[0]["text_count"] == 600
+
+    # ③合规树（父级下均 ≥2 子级）→ 原样返回（同一对象，不触发重编号）
+    spec = normalize_spec(
+        [node("技术方案", 1), node("网络架构", 2), node("数据架构", 2), node("实施方案", 1)]
+    )
+    assert merge_single_child_spec(spec) is spec
 
 
 def test_generate_spec_skips_retry_when_time_budget_exhausted(monkeypatch):
@@ -1616,7 +2057,7 @@ def test_generate_spec_skips_retry_when_time_budget_exhausted(monkeypatch):
     spec = asyncio.run(
         bid_wizard_agent.generate_spec(llm, analysis={}, requirements_text="", material_index_text="")
     )
-    assert len(llm.prompts) == 2 and len(spec) == 3
+    assert len(llm.prompts) == 2 and len(spec) == 4
 
 
 # ------------------------------------------------------------------ JSON 交互容错（2026-09-15 首轮问卷不是合法 JSON）
@@ -1832,6 +2273,8 @@ class TestGenerationOptionsApi:
             "parts": ["technical"],
             "word_count": 50000,
             "charts": False,
+            "fig_mode": "bidfig",
+            "outline_depth": 4,  # 缺省目录层数=4（2026-11-19）
         }
         # 不带 generation_options 再保存（老客户端 / 只改作答）→ 沿用已保存值
         again = await client.put(
@@ -1985,6 +2428,207 @@ class TestGenerationOptionsApi:
         assert "修订后的大纲仍须满足" in seen["prompt"] and "不配图" in seen["prompt"]
         assert revised.json()["spec"][0]["charts"] is None
 
+    _UNSET = object()
+
+    @classmethod
+    async def _set_wizard_state(cls, wizard_id: str, *, analysis=_UNSET, spec=_UNSET) -> None:
+        """直接改向导行的 analysis / spec（只改传入的字段）。"""
+        from backend.models import BidWizard, async_session_factory, engine
+
+        async with async_session_factory() as session:
+            row = (
+                await session.execute(select(BidWizard).where(BidWizard.id == wizard_id))
+            ).scalar_one()
+            if analysis is not cls._UNSET:
+                row.analysis = analysis
+            if spec is not cls._UNSET:
+                row.spec = spec
+            await session.commit()
+        await engine.dispose()
+
+    async def test_save_spec_over_limit_gets_readable_422(self, client, auth_headers):
+        """2026-11-25 生产工单：满额大纲再加章节，Pydantic 默认报错把整份大纲回显成 30KB 数组，
+        页面只能显示「请求失败（422）」。超上限改给可读文案；其余字段校验仍是标准数组形态。"""
+        from backend.agent.bid_draft_agent import OUTLINE_MAX_NODES
+
+        wizard = await self._prepare_wizard(client, auth_headers)
+        url = f"/api/bid-wizard/wizards/{wizard['id']}/spec"
+
+        def payload(count, **overrides):
+            node = {"title": "技术方案", "level": 1, "summary": "总体", "article_count": 2, "text_count": 400}
+            node.update(overrides)
+            return {"spec": [dict(node) for _ in range(count)]}
+
+        full = await client.put(url, json=payload(OUTLINE_MAX_NODES), headers=auth_headers)
+        assert full.status_code == 200 and len(full.json()["spec"]) == OUTLINE_MAX_NODES
+        assert full.json()["spec_notice"] is None  # 手工保存不做取舍
+
+        over = await client.put(url, json=payload(OUTLINE_MAX_NODES + 1), headers=auth_headers)
+        assert over.status_code == 422
+        assert over.json()["detail"] == (
+            "大纲最多 %d 个章节（含子章节），当前 %d 个——请先删除或合并 1 个章节再保存"
+            % (OUTLINE_MAX_NODES, OUTLINE_MAX_NODES + 1)
+        )
+
+        bad = await client.put(url, json=payload(1, title=""), headers=auth_headers)
+        assert bad.status_code == 422 and isinstance(bad.json()["detail"], list)
+
+    async def test_confirm_gate_message_names_items_and_way_out(self, client, auth_headers):
+        """确认门禁文案：点名漏项、讲清「标题/摘要原样写出评分项名称」的判定口径；
+        大纲满额时指引改为「先删减再添加」，不再把用户引向保存 422。"""
+        wizard = await self._prepare_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+        from backend.agent.bid_draft_agent import OUTLINE_MAX_NODES
+
+        analysis = {"scoring_items": [{"title": "维保期承诺", "weight": "2分", "criteria": "承诺延长维保期得2分"}]}
+        # 覆盖判定按 node_id 取祖先链——落库的 spec 都经 normalize_spec 带 node_id
+        node = {"node_id": "1", "title": "技术方案", "level": 1, "summary": "总体", "article_count": 1, "text_count": 400}
+
+        await self._set_wizard_state(
+            wizard["id"],
+            analysis=analysis,
+            spec=[dict(node, node_id=str(index + 1)) for index in range(OUTLINE_MAX_NODES)],
+        )
+        blocked = await client.post(f"{base}/spec/confirm", headers=auth_headers)
+        assert blocked.status_code == 422
+        detail = blocked.json()["detail"]
+        assert "「维保期承诺」2分" in detail and "原样写出评分项名称" in detail
+        assert f"大纲已达 {OUTLINE_MAX_NODES} 个章节上限" in detail and "「AI 修改」" not in detail
+
+        await self._set_wizard_state(
+            wizard["id"], spec=[dict(node, node_id=str(index + 1)) for index in range(3)]
+        )
+        detail = (await client.post(f"{base}/spec/confirm", headers=auth_headers)).json()["detail"]
+        assert "「维保期承诺」2分" in detail and "「AI 修改」" in detail and "上限" not in detail
+
+        covered = dict(node, summary="延长维保期，响应得分点：维保期承诺")
+        await self._set_wizard_state(wizard["id"], spec=[covered, dict(node, node_id="2")])
+        passed = await client.post(f"{base}/spec/confirm", headers=auth_headers)
+        assert passed.status_code == 200 and passed.json()["spec_confirmed_at"]
+
+    async def test_spec_generate_and_revise_tell_user_about_dropped_chapters(
+        self, client, auth_headers, monkeypatch
+    ):
+        """超上限取舍的说明随生成/AI 修改的响应下发（spec_notice 只随响应、不落库）。"""
+        from decimal import Decimal
+
+        import backend.services.sales as sales_service
+        from backend.agent import bid_draft_agent, bid_wizard_agent
+
+        # 本类其余用例只桩 multiplier_for_task；走 _run_qa_task 的生成/修订还需 OCR 倍率桩
+        monkeypatch.setattr(sales_service, "ocr_multiplier_for_task", lambda config: Decimal("1"))
+
+        def node(title, level, summary="小节摘要"):
+            return {"title": title, "level": level, "summary": summary, "article_count": 1, "text_count": 400}
+
+        chapters = bid_draft_agent.OUTLINE_MAX_NODES // 3  # 满额大纲：一级章各带两个二级小节
+        last = chapters - 1
+
+        def wide_outline(prefix):
+            outline = []
+            for index in range(chapters):
+                outline += [node(f"{prefix}{index}", 1, "章摘要"), node(f"{prefix}{index}甲", 2), node(f"{prefix}{index}乙", 2)]
+            return outline + [
+                node("维保期承诺", 1, "延长维保期，响应得分点：维保期承诺"),
+                node("响应文件制作", 1, "目录与索引编排，响应得分点：响应文件制作"),
+                node("供应商后评估配合", 1, "配合采购人后评估"),
+            ]
+
+        outputs = [wide_outline("章"), wide_outline("改")]
+
+        class FakeLLM:
+            def __init__(self, timeout=None):
+                pass
+
+            async def generate_json(self, system_prompt, user_prompt):
+                return outputs.pop(0)
+
+        monkeypatch.setattr(bid_wizard_agent, "WizardLLM", FakeLLM)
+        wizard = await self._prepare_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+        await self._set_wizard_state(
+            wizard["id"],
+            analysis={"scoring_items": [
+                {"title": "维保期承诺", "weight": "2分", "criteria": "承诺延长维保期得2分"},
+                {"title": "响应文件制作", "weight": "1分", "criteria": "目录索引编排清楚得满分"},
+            ]},
+        )
+        await client.put(
+            f"{base}/requirements",
+            json={
+                "answers": self._answers(),
+                "generation_options": {"parts": ["technical"], "word_count": 50000, "charts": False},
+            },
+            headers=auth_headers,
+        )
+
+        generated = await client.post(f"{base}/spec", headers=auth_headers)
+        assert generated.status_code == 200
+        assert len(generated.json()["spec"]) == bid_draft_agent.OUTLINE_MAX_NODES
+        notice = generated.json()["spec_notice"]
+        assert "比上限多 3 个" in notice and f"「章{last}乙」" in notice and "维保期承诺" not in notice
+
+        revised = await client.post(
+            f"{base}/spec/revise", json={"instruction": "再补充一些章节"}, headers=auth_headers
+        )
+        assert revised.status_code == 200
+        assert f"「改{last}乙」" in revised.json()["spec_notice"]
+        assert revised.json()["spec_previous"] == generated.json()["spec"]
+
+        rolled_back = await client.post(f"{base}/spec/rollback", headers=auth_headers)
+        assert rolled_back.status_code == 200 and rolled_back.json()["spec_notice"] is None
+
+    async def test_spec_revise_budget_scales_with_outline_size(self, client, auth_headers, monkeypatch):
+        """AI 修改是整份重写：预算随大纲章数放宽（60 章 180s、满额 120 章封顶 300s），
+        小大纲不低于 120s。模型客户端与同步微任务用同一个预算。"""
+        from decimal import Decimal
+
+        import backend.services.sales as sales_service
+        from backend.agent import bid_draft_agent, bid_wizard_agent
+        from backend.api import bid_wizard as api
+
+        monkeypatch.setattr(sales_service, "ocr_multiplier_for_task", lambda config: Decimal("1"))
+        limit = bid_draft_agent.OUTLINE_MAX_NODES
+        assert api._spec_revise_timeout_seconds(1) == api._QA_TIMEOUT_SECONDS
+        assert api._spec_revise_timeout_seconds(60) == 180
+        assert api._spec_revise_timeout_seconds(limit) == api._QA_HEAVY_TIMEOUT_SECONDS
+        assert api._spec_revise_timeout_seconds(limit * 10) == api._QA_HEAVY_TIMEOUT_SECONDS  # 封顶
+        budgets = [api._spec_revise_timeout_seconds(size) for size in range(0, 400, 7)]
+        assert budgets == sorted(budgets)  # 大纲越大预算只增不减
+
+        seen: dict[str, object] = {}
+
+        class FakeLLM:
+            def __init__(self, *, timeout):
+                seen["llm_timeout"] = timeout
+
+            async def generate_json(self, system_prompt, user_prompt):
+                return [{"title": "总体方案", "level": 1, "summary": "总体", "article_count": 1, "text_count": 400}]
+
+        original_run = api._run_qa_task
+
+        async def spy_run(db, wizard, current_user, *, action, runner, timeout_seconds=api._QA_TIMEOUT_SECONDS):
+            seen["task_timeout"] = timeout_seconds
+            return await original_run(
+                db, wizard, current_user, action=action, runner=runner, timeout_seconds=timeout_seconds
+            )
+
+        monkeypatch.setattr(bid_wizard_agent, "WizardLLM", FakeLLM)
+        monkeypatch.setattr(api, "_run_qa_task", spy_run)
+        wizard = await self._prepare_wizard(client, auth_headers)
+        base = f"/api/bid-wizard/wizards/{wizard['id']}"
+        node = {"title": "技术方案", "level": 1, "summary": "总体", "article_count": 1, "text_count": 400}
+
+        await self._set_wizard_state(wizard["id"], spec=[dict(node) for _ in range(limit)])
+        revised = await client.post(f"{base}/spec/revise", json={"instruction": "改一下"}, headers=auth_headers)
+        assert revised.status_code == 200
+        assert seen == {"llm_timeout": 300, "task_timeout": 300}
+
+        await self._set_wizard_state(wizard["id"], spec=[dict(node) for _ in range(20)])
+        revised = await client.post(f"{base}/spec/revise", json={"instruction": "改一下"}, headers=auth_headers)
+        assert revised.status_code == 200
+        assert seen == {"llm_timeout": 120, "task_timeout": 120}
+
     async def test_questionnaire_generation_scoped_by_generation_options(
         self, client, auth_headers, monkeypatch
     ):
@@ -2018,10 +2662,12 @@ class TestGenerationOptionsApi:
         assert "仅技术部分" in seen["prompt"]
         assert "严禁提出或追问商务部分相关内容" in seen["prompt"]
 
-        # 不带载荷且无已保存生成要求：不限范围（存量向导兼容，决策 42）
+        # 不带载荷且无已保存生成要求：同样按仅技术部分检查
+        # （2026-10-23 商务屏蔽后收紧；旧口径"全面检查"已废弃——否则首轮问卷仍会问商务问题）
         plain = await client.post(f"{base}/questionnaire", headers=auth_headers)
         assert plain.status_code == 200
-        assert "全面检查" in seen["prompt"]
+        assert "仅技术部分" in seen["prompt"]
+        assert "严禁提出或追问商务部分相关内容" in seen["prompt"]
 
     async def test_questionnaire_round_scoped_by_saved_generation_options(
         self, client, auth_headers, monkeypatch
@@ -2113,3 +2759,576 @@ class TestGenerationOptionsApi:
         capped = (await client.get(base, headers=auth_headers)).json()["qa_history"]
         assert len(capped) == 50
         assert capped[0]["question"] == "旧问题 1" and capped[-1]["question"] == "第 51 问"
+
+
+# ------------------------------------------------- 父章节导语化（2026-10-22 生产重复缺陷）
+
+
+def test_chapter_intro_plan_marks_parents_with_selected_children():
+    from backend.agent.bid_wizard_agent import chapter_intro_plan
+
+    spec_scope = [
+        {"node_id": "1", "title": "商务报价方案", "level": 1},
+        {"node_id": "1.1", "title": "报价总体策略", "level": 2},
+        {"node_id": "2", "title": "无子节同批的章", "level": 1},
+        {"node_id": "10", "title": "父章", "level": 1},
+        {"node_id": "10.4", "title": "父节", "level": 2},
+        {"node_id": "10.4.1", "title": "叶子小节", "level": 3},
+    ]
+    plan = chapter_intro_plan(spec_scope)
+    # 同批含子节的父节点逐层进 plan："10" 有同批子节 "10.4"（写导语），"10.4" 又有
+    # "10.4.1"（也只写导语）；"2" 无子节同批、叶子节点不进
+    assert plan == {"1": ["报价总体策略"], "10": ["父节"], "10.4": ["叶子小节"]}
+
+
+def test_chapter_intro_plan_childless_and_empty():
+    from backend.agent.bid_wizard_agent import chapter_intro_plan
+
+    assert chapter_intro_plan([]) == {}
+    assert chapter_intro_plan([{"node_id": "3", "title": "整章单独生成", "level": 1}]) == {}
+
+
+def test_sanitize_chapter_intro_truncates_at_first_heading():
+    from backend.agent.bid_wizard_agent import sanitize_chapter_intro
+
+    body = "导语段落一。\n\n导语段落二。\n\n### 2.1 越界小节\n\n小节正文。\n"
+    assert sanitize_chapter_intro(body) == "导语段落一。\n\n导语段落二。"
+
+
+def test_sanitize_chapter_intro_leading_heading_falls_back_to_first_para():
+    from backend.agent.bid_wizard_agent import sanitize_chapter_intro
+
+    body = "### 2.1 小节\n小节内首段。\n\n后续段落。\n"
+    assert sanitize_chapter_intro(body) == "小节内首段。"
+
+
+def test_sanitize_chapter_intro_plain_body_passthrough():
+    from backend.agent.bid_wizard_agent import sanitize_chapter_intro
+
+    assert sanitize_chapter_intro("  只有一段导语。 ") == "只有一段导语。"
+
+
+async def test_generate_section_intro_only_uses_intro_prompt(tmp_path, monkeypatch):
+    from backend.agent import bid_wizard_agent
+
+    agent = bid_wizard_agent.BidWizardWriteAgent(
+        task_id="t-intro", workspace_dir=tmp_path, session_factory=None
+    )
+    monkeypatch.setattr(agent, "_publish", lambda *args, **kwargs: None)
+
+    async def noop_set_status(node_id, **fields):
+        return None
+
+    monkeypatch.setattr(agent, "_set_section_status", noop_set_status)
+    monkeypatch.setattr(bid_wizard_agent, "read_material_chunks_text", lambda *args, **kwargs: "素材")
+
+    class FakeLLM:
+        def __init__(self):
+            self.calls = []
+
+        async def generate(self, system_prompt, user_prompt):
+            self.calls.append((system_prompt, user_prompt))
+            return "本章导语总起段。\n\n### 2.1 越界小节\n\n小节正文。"
+
+    fake = FakeLLM()
+    agent.llm = fake
+    node = {"node_id": "2", "title": "商务报价方案", "level": 1, "article_count": 4, "text_count": 800}
+    await agent._generate_section(
+        node,
+        analysis={},
+        requirements_text="",
+        spec=[node, {"node_id": "2.1", "title": "报价总体策略", "level": 2}],
+        material_refs=[],
+        prev_sections=[],
+        intro_children=["报价总体策略"],
+    )
+    system_prompt, user_prompt = fake.calls[0]
+    assert "章首导语" in system_prompt
+    assert "报价总体策略" in user_prompt  # 子节标题只作预告
+    content = (tmp_path / "sections" / "2.md").read_text(encoding="utf-8")
+    assert content.startswith("# 商务报价方案")
+    assert "越界小节" not in content and "###" not in content
+    assert "本章导语总起段" in content
+
+
+# ------------------------------------------------------------------ 评分台账 / 图表引擎（23 号 O2/O8，2026-10-23）
+
+
+def test_bound_analysis_normalizes_scoring_items():
+    """评分台账（O2）：_bound_analysis 白名单补 scoring_items——title 必填、weight/criteria 缺省空串。"""
+    from backend.agent.bid_draft_agent import _bound_analysis
+
+    analysis = _bound_analysis(
+        {
+            "scoring_items": [
+                {"title": "总体建设方案", "weight": "9分", "criteria": "方案完整性"},
+                {"weight": "3分"},  # 无 title 丢弃
+                "not-a-dict",
+                {"title": "  项目经理答辩  ", "criteria": "讲解与答辩能力"},
+            ]
+        }
+    )
+    assert analysis["scoring_items"] == [
+        {"title": "总体建设方案", "weight": "9分", "criteria": "方案完整性"},
+        {"title": "项目经理答辩", "weight": "", "criteria": "讲解与答辩能力"},
+    ]
+    # 旧向导/无评分办法：空列表（全链路判空跳过）
+    assert _bound_analysis({})["scoring_items"] == []
+    assert _bound_analysis({"scoring_items": "bad"})["scoring_items"] == []
+
+
+def test_scoring_items_of_and_render_text():
+    from backend.agent.bid_wizard_agent import render_score_items_text, scoring_items_of
+
+    assert scoring_items_of(None) == []
+    assert scoring_items_of({"scoring_items": [{"title": "技术方案", "weight": "12分"}]}) == [
+        {
+            "title": "技术方案",
+            "weight": "12分",
+            "criteria": "",
+            "is_business": False,
+            # 33 号 §5.1/§5.2：得分依据是否投标人既有事实（持证人数/行驶证/过往经验…）
+            "needs_bidder_facts": False,
+        }
+    ]
+    text = render_score_items_text([{"title": "技术方案", "weight": "12分", "criteria": "完整可行"}])
+    assert "技术方案" in text and "12分" in text and "完整可行" in text
+    empty = render_score_items_text([])
+    assert "无直接对应" in empty
+
+
+def test_score_items_for_node_matches_via_ancestor_chain():
+    """节点自身/祖先的标题或摘要命中评分项标题即算响应（spec 规则 7 的回查口径）。"""
+    from backend.agent.bid_wizard_agent import score_items_for_node
+
+    spec = [
+        {"node_id": "5", "title": "总体建设方案", "summary": "响应得分点：总体建设方案（9分）"},
+        {"node_id": "5.3", "title": "系统架构", "summary": ""},
+        {"node_id": "6", "title": "售后服务", "summary": "响应得分点：售后服务方案"},
+    ]
+    items = [{"title": "总体建设方案", "weight": "9分", "criteria": ""}]
+    hits = score_items_for_node(spec, spec[1], items)
+    assert [h["title"] for h in hits] == ["总体建设方案"]  # 5.3 经祖先 5 命中
+    assert score_items_for_node(spec, spec[2], items) == []
+
+
+def test_score_coverage_matrix_flags_uncovered_items():
+    from backend.agent.bid_wizard_agent import score_coverage_matrix
+
+    spec = [{"node_id": "5", "title": "总体建设方案", "summary": ""}]
+    items = [
+        {"title": "总体建设方案", "weight": "9分", "criteria": ""},
+        {"title": "项目经理", "weight": "3分", "criteria": ""},
+    ]
+    matrix = score_coverage_matrix(spec, ["5"], items)
+    assert matrix[0]["covered_by"] == ["5"]
+    assert matrix[1]["covered_by"] == []
+    assert score_coverage_matrix(spec, ["5"], []) == []
+
+
+def test_section_system_prompt_switches_fig_mode():
+    from backend.agent.bid_draft_agent import SECTION_SYSTEM_PROMPT_BIDFIG
+    from backend.agent.bid_wizard_agent import (
+        _WIZARD_SECTION_CHART_RULES,
+        _WIZARD_SECTION_SYSTEM_PROMPT_BASE,
+        _WIZARD_WORDING_RULES,
+        section_system_prompt,
+    )
+
+    assert section_system_prompt(charts_enabled=True) == (
+        _WIZARD_SECTION_SYSTEM_PROMPT_BASE + _WIZARD_WORDING_RULES + _WIZARD_SECTION_CHART_RULES
+    )
+    # bidfig 引擎：切 V1 bidfig 系统 prompt；不配图时以 charts_enabled 为准（无图就无引擎）
+    # 措辞铁律（2026-10-24）bidfig 版同样注入（其复自旧 draft prompt，自身无措辞约束）
+    assert section_system_prompt(charts_enabled=True, fig_mode="bidfig") == (
+        SECTION_SYSTEM_PROMPT_BIDFIG + _WIZARD_WORDING_RULES
+    )
+    assert "不得输出任何 Markdown 表格" in section_system_prompt(charts_enabled=False, fig_mode="bidfig")
+
+
+# ------------------------------------------------------------------ 批次五 E2E 加固（2026-10-23）
+
+
+def test_section_system_prompt_bidfig_forbids_mermaid():
+    """E1：bidfig 模式系统 prompt 明令禁止 mermaid——撰写 E2E 实测混出 29%（16/56）。"""
+    from backend.agent.bid_draft_agent import SECTION_SYSTEM_PROMPT_BIDFIG
+
+    assert "严禁输出任何 mermaid 代码块" in SECTION_SYSTEM_PROMPT_BIDFIG
+    assert "仍用 mermaid" not in SECTION_SYSTEM_PROMPT_BIDFIG
+    assert "一律改用 Markdown 表格表达" in SECTION_SYSTEM_PROMPT_BIDFIG  # 占比类改表格
+
+
+def test_bidfig_fence_payloads_and_validate():
+    """E2 基础：validate_bidfig_payload 带具体报错（供回炉反馈），bidfig_fence_payloads 定位失败块。"""
+    import json
+
+    from backend.agent.bidfig import bidfig_fence_payloads, validate_bidfig_payload
+
+    ok = json.dumps(
+        {"kind": "gantt", "title": "进度", "tasks": [{"name": "部署", "phase": 0, "start": "2026-11-01", "end": "2026-12-10"}]}
+    )
+    bad = json.dumps(
+        {
+            "kind": "flow",
+            "title": "实施流程",
+            "phases": [{"name": "P%d" % i} for i in range(6)],
+            "steps": [{"name": "调研"}],
+        }
+    )
+    assert validate_bidfig_payload(ok) == ""
+    assert "phases 最多 5 个阶段列" in validate_bidfig_payload(bad)
+    assert "JSON 解析失败" in validate_bidfig_payload("{not-json")
+
+    md = "前文\n\n```bidfig\n%s\n```\n\n```bidfig\n%s\n```\n" % (ok, bad)
+    fences = bidfig_fence_payloads(md)
+    assert [fence["error"] == "" for fence in fences] == [True, False]
+
+
+def test_tighten_bidfig_fences_repairs_degrades_and_skips_valid():
+    """E2 收紧重渲：失败块带报错回炉一次——修好换 JSON；回炉无效/块数对不上降级占位；全好零调用。"""
+    import asyncio
+    import json
+
+    from backend.agent.bid_wizard_agent import tighten_bidfig_fences
+    from backend.agent.bidfig import INVALID_PLACEHOLDER, validate_bidfig_payload
+
+    bad = json.dumps(
+        {
+            "kind": "flow",
+            "title": "实施流程",
+            "phases": [{"name": "P%d" % i} for i in range(6)],
+            "steps": [{"name": "调研"}],
+        }
+    )
+    good = json.dumps(
+        {
+            "kind": "flow",
+            "title": "实施流程",
+            "phases": [{"name": "准备", "steps": [{"name": "调研"}]}, {"name": "实施", "steps": [{"name": "部署"}]}],
+        }
+    )
+    body = "说明文字\n\n```bidfig\n%s\n```\n\n收尾段落" % bad
+
+    class RepairLLM:
+        async def generate(self, system_prompt, user_prompt):
+            assert "phases 最多 5 个阶段列" in user_prompt  # 具体报错原样喂回 LLM
+            return "```bidfig\n%s\n```" % good
+
+    fixed, stats = asyncio.run(tighten_bidfig_fences(RepairLLM(), body))
+    assert stats == {"repaired": 1, "degraded": 0}
+    assert good in fixed and bad not in fixed
+    assert validate_bidfig_payload(fixed.split("```bidfig\n")[1].split("\n```")[0]) == ""
+
+    class GarbageLLM:
+        async def generate(self, system_prompt, user_prompt):
+            return "抱歉，我无法修正。"
+
+    degraded, stats2 = asyncio.run(tighten_bidfig_fences(GarbageLLM(), body))
+    assert stats2 == {"repaired": 0, "degraded": 1}
+    assert INVALID_PLACEHOLDER in degraded and bad not in degraded
+
+    class WrongCountLLM:
+        async def generate(self, system_prompt, user_prompt):
+            return "```bidfig\n%s\n```\n```bidfig\n%s\n```" % (good, good)  # 失败 1 块却回 2 块
+
+    mismatch, stats3 = asyncio.run(tighten_bidfig_fences(WrongCountLLM(), body))
+    assert stats3 == {"repaired": 0, "degraded": 1}
+    assert INVALID_PLACEHOLDER in mismatch and good not in mismatch  # 宁降级不误替
+
+    class BoomLLM:
+        async def generate(self, system_prompt, user_prompt):
+            raise AssertionError("valid body must not trigger repair call")
+
+    ok_body = "```bidfig\n%s\n```" % good
+    same, stats4 = asyncio.run(tighten_bidfig_fences(BoomLLM(), ok_body))
+    assert same == ok_body and stats4 == {"repaired": 0, "degraded": 0}
+
+
+def test_fig_stats_of_counts_fences_and_degradations():
+    """E1 观察：summary.fig_stats 统计全稿 mermaid/bidfig/降级块与命中章节。"""
+    import json
+
+    from backend.agent.bid_wizard_agent import fig_stats_of
+    from backend.agent.bidfig import INVALID_PLACEHOLDER
+
+    good = json.dumps(
+        {"kind": "flow", "title": "流程", "phases": [{"name": "准备"}], "steps": [{"name": "调研"}]}
+    )
+    done = [
+        {"node_id": "5", "content": "# 5\n\n```bidfig\n%s\n```\n" % good},
+        {"node_id": "6", "content": "# 6\n\n```mermaid\nflowchart TD\nA-->B\n```\n\n%s\n" % INVALID_PLACEHOLDER},
+        {"node_id": "7", "content": "# 7\n纯文字\n"},
+    ]
+    stats = fig_stats_of(done, "bidfig")
+    assert stats["fig_mode"] == "bidfig"
+    assert (stats["bidfig"], stats["mermaid"], stats["degraded"]) == (1, 1, 1)
+    assert stats["nodes"] == {"5": {"mermaid": 0, "bidfig": 1, "degraded": 0},
+                              "6": {"mermaid": 1, "bidfig": 0, "degraded": 1}}
+
+
+def test_is_business_scoring_item_and_matrix_claim_rules():
+    """E3：商务/报价类得分点——不注入技术章 prompt、覆盖矩阵不认领（covered_by 恒空）。"""
+    from backend.agent.bid_wizard_agent import (
+        is_business_scoring_item,
+        score_coverage_matrix,
+        score_items_for_node,
+        scoring_items_of,
+    )
+
+    assert is_business_scoring_item("报价", "投标报价得分") is True
+    assert is_business_scoring_item("商务部分响应") is True
+    assert is_business_scoring_item("总体建设方案", "方案完整性") is False
+    assert is_business_scoring_item("项目班子人员资质") is False  # 宽泛词 + 技术语境豁免
+
+    items = scoring_items_of(
+        {
+            "scoring_items": [
+                {"title": "报价", "weight": "60分", "criteria": "最低价得分"},
+                {"title": "技术方案", "weight": "9分", "criteria": ""},
+            ]
+        }
+    )
+    assert [item["is_business"] for item in items] == [True, False]
+
+    spec = [
+        {"node_id": "2", "title": "商务标生成模块设计", "summary": "响应得分点：报价（60分）"},
+        {"node_id": "5", "title": "技术方案", "summary": "响应得分点：技术方案"},
+    ]
+    # 商务项不注入章节 prompt（E2E 实测曾出现"报价 60 分"被产品商务标模块设计章认领）
+    assert [h["title"] for h in score_items_for_node(spec, spec[0], items)] == []
+    assert [h["title"] for h in score_items_for_node(spec, spec[1], items)] == ["技术方案"]
+    # 矩阵：商务项即便被章节点名也不认领，行上带 is_business 供前端标"商务人工准备"
+    matrix = score_coverage_matrix(spec, ["2", "5"], items)
+    by_title = {row["title"]: row for row in matrix}
+    assert by_title["报价"]["is_business"] is True and by_title["报价"]["covered_by"] == []
+    assert by_title["技术方案"]["is_business"] is False and by_title["技术方案"]["covered_by"] == ["5"]
+
+
+def test_rejection_items_structured_upgrade_backcompat():
+    """E4：rejection_items 升级 {title, requirement}——存量平铺字符串兼容读取，key 名不变。"""
+    from backend.agent.bid_draft_agent import ANALYSIS_USER_TEMPLATE, _bound_analysis, normalize_rejection_items
+
+    assert normalize_rejection_items(
+        [{"title": "保证金", "requirement": "足额缴纳，否则否决"}, "未按要求盖章签字", {"requirement": "无标题丢弃"}, 42]
+    ) == [
+        {"title": "保证金", "requirement": "足额缴纳，否则否决"},
+        {"title": "未按要求盖章签字", "requirement": ""},
+        {"title": "42", "requirement": ""},  # 非字符串照旧口径 str 化保留（与 _strings 行为一致）
+    ]
+    assert normalize_rejection_items("bad") == []
+    assert normalize_rejection_items(None) == []
+    assert _bound_analysis({"rejection_items": [{"title": "保证金", "requirement": "x"}]})["rejection_items"] == [
+        {"title": "保证金", "requirement": "x"}
+    ]
+    # 分析 prompt 同步结构化（key 只增不改口径：名字不变、形状升级并声明兼容）
+    assert '"rejection_items": [{"title"' in ANALYSIS_USER_TEMPLATE
+
+
+def test_wizard_response_analysis_egress_normalizes_rejection():
+    """E4：存量平铺 rejection_items 经 WizardResponse 出参归一为 {title, requirement}（前端统一两行展示）。"""
+    from datetime import datetime, timezone
+
+    from backend.schemas.bid_wizard import WizardResponse
+
+    wizard = WizardResponse.model_validate(
+        {
+            "id": "w1",
+            "project_id": "p1",
+            "stage": "material",
+            "status": "active",
+            "analysis": {"rejection_items": ["未按要求盖章签字"]},
+            "questionnaire": None,
+            "requirements": None,
+            "spec": None,
+            "spec_previous": None,
+            "spec_confirmed_at": None,
+            "requirements_stale": False,
+            "spec_stale": False,
+            "error_message": None,
+            "created_at": datetime(2026, 10, 23, tzinfo=timezone.utc),
+            "updated_at": datetime(2026, 10, 23, tzinfo=timezone.utc),
+        }
+    )
+    assert wizard.analysis["rejection_items"] == [{"title": "未按要求盖章签字", "requirement": ""}]
+
+
+# ------------------------------------------------------------------ 审读修订选章与继续修订
+# 2026-11-19 生产工单（用户 13581858001，向导 2cc65be3）：60 章成稿、AI 审读优化后页面
+# 显示 20 章——本轮修订清单被误读成全稿章数；且修订按大纲序截断，11 个含 high 问题的
+# 章被静默跳过。落地三件套：severity 优先选章 / 继续修订分段（用户决定）/ UI 全稿口径。
+
+
+def _rev_finding(node_id: str, severity: str) -> dict[str, str]:
+    return {"node_id": node_id, "severity": severity, "where": "", "issue": "问题描述"}
+
+
+def _rev_chapters(*node_ids: str) -> list[dict]:
+    return [{"node_id": node_id, "title": node_id, "content": "正文"} for node_id in node_ids]
+
+
+def test_prioritize_review_revisions_orders_high_first():
+    """生产工单回归：大纲序前部仅 medium、后部含 high 时，high 章必须先进修订集。"""
+    from backend.agent.bid_wizard_agent import prioritize_review_revisions
+
+    chapters = _rev_chapters(*[str(i) for i in range(1, 31)])
+    findings = [_rev_finding(str(i), "medium") for i in range(1, 11)] + [
+        _rev_finding(str(i), "high") for i in range(11, 26)
+    ]
+    actionable, pending = prioritize_review_revisions(chapters, findings, limit=20)
+    high_nodes = {str(i) for i in range(11, 26)}
+    # 15 个 high 章全部入选（旧实现按大纲序会把后部 high 挤出）、medium 前 5 章补位
+    assert high_nodes.issubset(set(actionable))
+    assert len(actionable) == 20
+    assert all(item["top_severity"] == "medium" for item in pending)
+    assert len(pending) == 5
+    assert [item["node_id"] for item in pending] == [str(i) for i in range(6, 11)]
+
+
+def test_prioritize_review_revisions_tie_by_outline_order():
+    from backend.agent.bid_wizard_agent import prioritize_review_revisions
+
+    chapters = _rev_chapters("1", "1.1", "2", "2.1")
+    findings = [_rev_finding("2", "high"), _rev_finding("1", "high"), _rev_finding("1.1", "medium")]
+    actionable, pending = prioritize_review_revisions(chapters, findings, limit=2)
+    assert actionable == ["1", "2"]  # 同级按大纲序
+    assert pending == [{"node_id": "1.1", "top_severity": "medium"}]
+
+
+def test_prioritize_review_revisions_continue_round_uses_candidates():
+    """续修轮：candidates 限定上轮 pending 清单——非候选章的 high 发现不挤占本轮名额。"""
+    from backend.agent.bid_wizard_agent import prioritize_review_revisions
+
+    chapters = _rev_chapters("1", "2", "3", "4")
+    findings = [_rev_finding("1", "high"), _rev_finding("3", "high"), _rev_finding("4", "medium")]
+    actionable, pending = prioritize_review_revisions(
+        chapters, findings, limit=1, candidates=["3", "4"]
+    )
+    assert actionable == ["3"]
+    assert pending == [{"node_id": "4", "top_severity": "medium"}]
+
+
+def test_prioritize_review_revisions_no_high_medium_findings():
+    from backend.agent.bid_wizard_agent import prioritize_review_revisions
+
+    actionable, pending = prioritize_review_revisions(
+        _rev_chapters("1", "2"), [_rev_finding("1", "low")]
+    )
+    assert actionable == []
+    assert pending == []
+
+
+def test_estimate_review_continue_usage_scales_with_pending_words():
+    """续修预估口径：无读全稿项（0 字仍含固定上下文开销），completion 按整章重写假设。"""
+    from backend.agent.bid_wizard_agent import estimate_review_continue_usage
+
+    prompt, completion = estimate_review_continue_usage(20_000)
+    assert prompt > 4_000
+    assert completion > 0
+    zero_prompt, zero_completion = estimate_review_continue_usage(0)
+    assert zero_prompt == 4_000
+    assert zero_completion == 0
+
+
+class TestReviewContinueApi:
+    """继续修订守卫（HTTP 层；创建 happy path 走 E2E——POST 会触发 outbox 派发）。"""
+
+    @pytest.fixture(autouse=True)
+    def _enable_access(self, monkeypatch):
+        from backend.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "bid_wizard_access_mode", "enabled")
+
+    async def _make_wizard(self, client, auth_headers) -> dict:
+        return (
+            await client.post(
+                "/api/bid-wizard/wizards", json={"project_name": "续修守卫测试"}, headers=auth_headers
+            )
+        ).json()
+
+    async def test_continue_rejected_for_non_review_task(self, client, auth_headers):
+        from backend.tests.test_bid_wizard import TestSectionsResetAndLatestApi
+
+        wizard = await self._make_wizard(client, auth_headers)
+        task = await TestSectionsResetAndLatestApi._seed_task(
+            wizard,
+            status="completed",
+            sections=[{"node_id": "1", "status": "written"}],
+        )
+        resp = await client.get(
+            f"/api/bid-wizard/writing-tasks/{task['id']}/review-continue-estimate",
+            headers=auth_headers,
+        )
+        assert resp.status_code == 400
+        resp = await client.post(
+            f"/api/bid-wizard/writing-tasks/{task['id']}/review-continue", headers=auth_headers
+        )
+        assert resp.status_code == 400
+
+    async def test_continue_rejected_without_pending_or_not_completed(self, client, auth_headers):
+        from backend.tests.test_bid_wizard import TestSectionsResetAndLatestApi
+
+        wizard = await self._make_wizard(client, auth_headers)
+        # 已完成但无剩余待修订章
+        done = await TestSectionsResetAndLatestApi._seed_task(
+            wizard,
+            status="completed",
+            sections=[{"node_id": "1", "status": "written"}],
+            summary={"action": "review", "revision_pending": []},
+        )
+        resp = await client.get(
+            f"/api/bid-wizard/writing-tasks/{done['id']}/review-continue-estimate",
+            headers=auth_headers,
+        )
+        assert resp.status_code == 400
+        # 有待修订章但任务未完成（running）→ 拒绝
+        running = await TestSectionsResetAndLatestApi._seed_task(
+            wizard,
+            status="running",
+            sections=[{"node_id": "1", "status": "written"}],
+            summary={
+                "action": "review",
+                "revision_pending": [{"node_id": "2", "top_severity": "high"}],
+            },
+        )
+        resp = await client.get(
+            f"/api/bid-wizard/writing-tasks/{running['id']}/review-continue-estimate",
+            headers=auth_headers,
+        )
+        assert resp.status_code == 400
+        # completed + pending 非空 → 可预估（chapters 只计待修订章）
+        ready = await TestSectionsResetAndLatestApi._seed_task(
+            wizard,
+            status="completed",
+            sections=[{"node_id": "1", "status": "written"}, {"node_id": "2", "status": "generated"}],
+            summary={
+                "action": "review",
+                "chapters_total": 2,
+                "revision_pending": [{"node_id": "2", "top_severity": "high"}],
+            },
+        )
+        resp = await client.get(
+            f"/api/bid-wizard/writing-tasks/{ready['id']}/review-continue-estimate",
+            headers=auth_headers,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["chapters"] == 1  # 只算待修订章，不是全稿章数
+
+    async def test_full_review_capped_after_review_task(self, client, auth_headers):
+        """一轮封顶：对审读任务再发完整审读 → 400（继续走 review-continue）。"""
+        from backend.tests.test_bid_wizard import TestSectionsResetAndLatestApi
+
+        wizard = await self._make_wizard(client, auth_headers)
+        review = await TestSectionsResetAndLatestApi._seed_task(
+            wizard,
+            status="completed",
+            sections=[{"node_id": "1", "status": "written"}],
+            summary={
+                "action": "review",
+                "revision_pending": [{"node_id": "2", "top_severity": "high"}],
+            },
+        )
+        resp = await client.post(
+            f"/api/bid-wizard/writing-tasks/{review['id']}/review", headers=auth_headers
+        )
+        assert resp.status_code == 400

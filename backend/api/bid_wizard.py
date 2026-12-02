@@ -15,12 +15,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
+from backend.agent.bid_draft_agent import OUTLINE_MAX_NODES
 from backend.api.bid_draft import _node_sort_key
 from backend.api.deps import CurrentUser, DBSession
+from backend.agent.bidfig import render_bidfig_fences
 from backend.config import get_settings
 from backend.models import (
     BidWizard,
@@ -35,11 +37,14 @@ from backend.models import (
     Project,
 )
 from backend.schemas.bid_wizard import (
+    CapabilityUpdate,
     QuestionnaireAnswer,
     QuestionnaireGenerateRequest,
     RequirementsUpdate,
+    ReviewEstimateResponse,
     SectionWrittenResponse,
     SectionsResetWrittenResponse,
+    SpecGenerateRequest,
     SpecRevise,
     SpecUpdate,
     WizardAccessResponse,
@@ -70,10 +75,15 @@ router = APIRouter(prefix="/bid-wizard", tags=["Bid Wizard"])
 
 _STAGE_ORDER = {"material": 0, "requirement": 1, "outline": 2, "writing": 3}
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
-_QA_TIMEOUT_SECONDS = 120  # 轻交互（AI 修订 / 追问 / 反问）
+_QA_TIMEOUT_SECONDS = 120  # 轻交互（追问 / 反问）
 # 重交互（解读 / 问卷 / Spec 生成）：2026-09-09 联调实测，9 份素材索引 + 11k 解读
 # 的问卷生成在 TokenHub 上 >120s，被一刀切超时打成「AI 处理超时」——按动作分级放宽。
 _QA_HEAVY_TIMEOUT_SECONDS = 300
+# AI 修改是整份重写：输出时长随大纲章数增长，思考长度另算（真实模型实测：60 章 49~90s、
+# 118 章 58s；思考长的时候 60 章也会冲破 120s——2026-11-25 生产工单里就有一次 504）。
+# 章节上限调到 120 后按当前大纲章数给预算，封顶取重交互预算。
+_SPEC_REVISE_BASE_SECONDS = 60
+_SPEC_REVISE_SECONDS_PER_NODE = 2.0
 # 「额外的需求」问答历史上限（决策 43）：超出丢最旧，防向导行 JSON 无界膨胀
 _QA_HISTORY_MAX = 50
 # 默认项目名「标书生成 YYYY-MM-DD」（决策 26：仍是默认名时，传招标文件后自动改用文件名）。
@@ -82,6 +92,12 @@ _DEFAULT_PROJECT_NAME_RE = re.compile(r"^(?:标书生成|AI编标) \d{4}-\d{2}-\
 
 
 # ------------------------------------------------------------------ helpers
+
+
+def _spec_revise_timeout_seconds(spec_size: int) -> int:
+    """AI 修改的时间预算（秒）：随当前大纲章数线性放宽，下限轻交互预算、上限重交互预算。"""
+    scaled = _SPEC_REVISE_BASE_SECONDS + _SPEC_REVISE_SECONDS_PER_NODE * max(0, spec_size)
+    return int(max(_QA_TIMEOUT_SECONDS, min(_QA_HEAVY_TIMEOUT_SECONDS, scaled)))
 
 
 async def _effective_access_mode(db: DBSession) -> str:
@@ -214,6 +230,7 @@ async def _store_wizard_document(
     """Store the upload under workspace/<user>/<project>/<doc_type>/（不提交，由调用方统一 commit）."""
     from backend.api.documents import (
         IMAGE_EXTENSIONS,
+        MARKDOWN_EXTENSIONS,
         SUPPORTED_EXTENSIONS,
         _decode_rfc2047_filename,
         _save_upload_file,
@@ -223,11 +240,12 @@ async def _store_wizard_document(
     # 客户端素材经 VSTO 插件（.NET Framework）转发上传，中文名到这里是 RFC 2047 编码串
     file.filename = _decode_rfc2047_filename(file.filename)
     if doc_type == "material":
-        # 素材放开图片（反馈⑩）：组织架构图/证书扫描件等，解析任务对整图走 OCR
+        # 素材放开图片（反馈⑩）与 Markdown（2026-10-23）：
+        # 组织架构图/证书扫描件等整图走 OCR；md 正文直读为 parsed.md
         _validate_upload_file(
             file,
-            SUPPORTED_EXTENSIONS | IMAGE_EXTENSIONS,
-            "PDF、DOCX、DOC、XLSX 或图片（PNG/JPG/JPEG/BMP/WEBP）",
+            SUPPORTED_EXTENSIONS | IMAGE_EXTENSIONS | MARKDOWN_EXTENSIONS,
+            "PDF、DOCX、XLSX、MD 或图片（PNG/JPG/JPEG/BMP/WEBP）",
         )
     else:
         _validate_upload_file(file)
@@ -273,14 +291,17 @@ async def _run_qa_task(
     timeout_seconds: int = _QA_TIMEOUT_SECONDS,
 ) -> Any:
     """Synchronous micro task: authorize → row → UsageContext → LLM → finalize（结束即结算）."""
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.task_lifecycle import (
-        authorize_billable_task_start,
+        authorize_wizard_qa_start,
         finalize_task_usage,
     )
 
-    sales_config = await authorize_billable_task_start(
-        db, user_id=current_user.id, operation_name="标书生成问答"
+    # 2026-11-29 用户决策：可用余额 ≤ 0 的用户，「解读 / 问卷 / 追问」免费试用，生成大纲起才需要点数。
+    # 是否免费在这里（发起时）一次落定并写进任务行的 free_trial 列；结算只认这一列，不读钱包现值。
+    # 归类与文案见 services/bid_wizard_free_trial.py；没归过类的 action 一律付费。
+    sales_config, free_trial = await authorize_wizard_qa_start(
+        db, user_id=current_user.id, action=action
     )
     # 任务行去重（§5.4 失败重试幂等）：同向导同类 QA 任务进行中时拒绝重复发起，
     # 防双击/网络重试造成并行双计费。
@@ -303,6 +324,8 @@ async def _run_qa_task(
         action=action,
         status="running",
         billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_qa"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
+        free_trial=free_trial,
         billing_status="pending",
         started_at=utc_now(),
     )
@@ -791,7 +814,7 @@ async def upload_material(
     wizard = await _owned_wizard(wizard_id, current_user, db)
     await _require_access(db, current_user)
 
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.task_lifecycle import (
         add_task_dispatch,
         authorize_billable_task_start,
@@ -833,6 +856,7 @@ async def upload_material(
         user_id=current_user.id,
         status="pending",
         billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_index"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
     )
     db.add(index_task)
@@ -981,7 +1005,7 @@ async def reindex_material(
     if document is None or document.status != "parsed":
         raise HTTPException(status_code=409, detail="素材尚未解析完成，请稍候")
 
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.task_lifecycle import (
         add_task_dispatch,
         authorize_billable_task_start,
@@ -1002,6 +1026,7 @@ async def reindex_material(
         user_id=current_user.id,
         status="pending",
         billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_index"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
     )
     db.add(index_task)
@@ -1283,10 +1308,15 @@ async def save_requirements(
     merged = merge_questionnaire_answers(
         wizard.questionnaire, [answer.model_dump() for answer in body.answers]
     )
-    # 追问侧栏采纳对（supplementals）跨保存保留：重答问卷不丢补充说明
+    # 追问侧栏采纳对（supplementals）跨保存保留：重答问卷不丢补充说明；
+    # 应答口径/口径卡（23 号 O3/O4）同样跨保存保留——merge 基于问卷重建会整列丢失
     previous = wizard.requirements if isinstance(wizard.requirements, dict) else {}
-    for key in ("supplementals",):
-        if isinstance(previous.get(key), list):
+    for key in ("supplementals", "capability_map", "style_card"):
+        if key == "capability_map" and isinstance(previous.get(key), list):
+            merged[key] = previous[key]
+        elif key == "style_card" and isinstance(previous.get(key), dict):
+            merged[key] = previous[key]
+        elif isinstance(previous.get(key), list):
             merged[key] = previous[key]
     # 生成要求（决策 38）：载荷带则整体覆盖，不带则沿用已保存值（老客户端 / 只改作答不丢）
     if body.generation_options is not None:
@@ -1407,16 +1437,164 @@ async def adopt_sidebar_answer(
     return wizard
 
 
+# ------------------------------------------------------------------ 应答口径（23 号 O3/O4）
+
+
+@router.post("/wizards/{wizard_id}/capability", response_model=WizardResponse)
+async def generate_capability(wizard_id: str, db: DBSession, current_user: CurrentUser) -> BidWizard:
+    """同步微任务（O3）：基于招标要求+素材索引逐项给出三态口径建议，顺带产出口径卡（O4）。
+
+    建议以未确认态（confirmed=False）存入 requirements.capability_map——用户逐条
+    确认/改判后经 PUT 保存才注入下游 prompt（拍板语义，S3）；重新生成会整批覆盖
+    旧建议与口径卡（含未保存的用户改动，前端按钮带确认提示）。
+    """
+    wizard = await _owned_wizard(wizard_id, current_user, db)
+    await _require_access(db, current_user)
+    if not isinstance(wizard.analysis, dict) or not wizard.analysis:
+        raise HTTPException(status_code=400, detail="请先完成招标解读（开始检查）后再生成应答口径建议")
+    await _guard_writing_idle(db, wizard)
+
+    wizard_ref = wizard
+
+    async def runner() -> dict[str, Any]:
+        from backend.agent.bid_wizard_agent import (
+            WizardLLM,
+            _load_material_index_rows,
+            build_material_index_text,
+            generate_capability_map,
+        )
+
+        llm = WizardLLM(timeout=_QA_HEAVY_TIMEOUT_SECONDS)
+        material_entries = await _load_material_index_rows(db, wizard_ref.id)
+        return await generate_capability_map(
+            llm,
+            analysis=wizard_ref.analysis,
+            material_index_text=build_material_index_text(material_entries),
+        )
+
+    payload = await _run_qa_task(
+        db,
+        wizard,
+        current_user,
+        action="capability",
+        runner=runner,
+        timeout_seconds=_QA_HEAVY_TIMEOUT_SECONDS,
+    )
+    requirements = dict(wizard.requirements) if isinstance(wizard.requirements, dict) else {}
+    # 建议以未确认态落库（confirmed=False）——save 端点保存时才置 True（拍板语义）
+    from backend.agent.bid_wizard_agent import normalize_capability_map
+
+    requirements["capability_map"] = normalize_capability_map(payload["capability_map"])
+    if payload.get("style_card"):
+        requirements["style_card"] = payload["style_card"]
+    wizard.requirements = requirements
+    await db.commit()
+    await db.refresh(wizard)
+    return wizard
+
+
+@router.put("/wizards/{wizard_id}/capability", response_model=WizardResponse)
+async def save_capability(
+    wizard_id: str, body: CapabilityUpdate, db: DBSession, current_user: CurrentUser
+) -> BidWizard:
+    """保存应答口径（无 LLM 不计费）：逐条确认/改判 + 口径卡 → confirmed=True 注入下游。"""
+    wizard = await _owned_wizard(wizard_id, current_user, db)
+    await _guard_writing_idle(db, wizard)
+    from backend.agent.bid_wizard_agent import normalize_capability_map, normalize_style_card
+
+    requirements = dict(wizard.requirements) if isinstance(wizard.requirements, dict) else {}
+    items = [
+        {
+            "title": item.title,
+            "requirement": item.requirement,
+            "stance": item.stance,
+            "evidence": item.evidence,
+            # 口径确认项决策包随保存透传（2026-11-19）：保存丢失会让已拍板卡片退化成裸三态
+            "confidence": item.confidence,
+            "confirm_question": item.confirm_question,
+            "confirm_owner": item.confirm_owner,
+            "evidence_needed": item.evidence_needed,
+            "risk_note": item.risk_note,
+            "note": item.note,
+            "confirmed": True,
+        }
+        for item in body.items
+    ]
+    normalized = normalize_capability_map(items)
+    if not normalized:
+        raise HTTPException(status_code=422, detail="口径条目不能为空")
+    requirements["capability_map"] = normalized
+    if body.style_card is not None:
+        style_card = normalize_style_card(body.style_card.model_dump())
+        if style_card is not None:
+            requirements["style_card"] = style_card
+    wizard.requirements = requirements
+    # 口径变了 → 基于旧口径的 Spec 过期（决策 19 同口径）
+    if wizard.spec:
+        wizard.spec_stale = True
+    await db.commit()
+    await db.refresh(wizard)
+    return wizard
+
+
+async def _reject_spec_over_limit(request: Request) -> None:
+    """PUT /spec 的路由级前置校验：章节数超上限直接给可读的 422。
+
+    交给 Pydantic 报错的话，detail 是把整份大纲回显进去的错误数组（30KB），页面只能显示
+    「请求失败（422）」——2026-11-25 生产工单：用户照门禁提示加章节，2 分钟重试 30 次不知原因。
+    其余字段校验仍走 Pydantic 标准报错。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return  # 非法 JSON 交给 Pydantic 报标准校验错误
+    spec = payload.get("spec") if isinstance(payload, dict) else None
+    if isinstance(spec, list) and len(spec) > OUTLINE_MAX_NODES:
+        from backend.agent.bid_wizard_agent import outline_limit_message
+
+        raise HTTPException(status_code=422, detail=outline_limit_message(len(spec)))
+
+
+def _with_spec_notice(wizard: BidWizard, fit_report: SpecFitReport) -> WizardResponse:
+    """生成/修订的响应附上大纲取舍与合并的说明（spec_notice 只随本次响应下发、不落库）。"""
+    response = WizardResponse.model_validate(wizard)
+    response.spec_notice = "\n".join(
+        part for part in (fit_report.notice, fit_report.merged_notice) if part
+    ) or None
+    return response
+
+
 @router.post("/wizards/{wizard_id}/spec", response_model=WizardResponse)
-async def generate_spec(wizard_id: str, db: DBSession, current_user: CurrentUser) -> BidWizard:
-    """同步微任务：编写需求 + 招标要素 + 素材索引 → Spec（目录/摘要/图表规划）。"""
+async def generate_spec(
+    wizard_id: str,
+    db: DBSession,
+    current_user: CurrentUser,
+    body: SpecGenerateRequest | None = None,
+) -> WizardResponse:
+    """同步微任务：编写需求 + 招标要素 + 素材索引 → Spec（目录/摘要/图表规划）。
+
+    body.outline_depth（2026-11-19 目录层数）：步骤三生成前就地选层级，合并落库进
+    生成要求后再生成本轮大纲；不带 = 沿用已保存值（老客户端零变化）。
+    """
     wizard = await _owned_wizard(wizard_id, current_user, db)
     await _require_access(db, current_user)
     if wizard.requirements is None:
         raise HTTPException(status_code=400, detail="请先完成需求确认（保存问卷答案）")
     await _guard_writing_idle(db, wizard)
+    if body is not None and body.outline_depth is not None:
+        from backend.agent.bid_wizard_agent import normalize_generation_options
+
+        merged = dict(wizard.requirements) if isinstance(wizard.requirements, dict) else {}
+        options = dict(merged.get("generation_options") or {})
+        options["outline_depth"] = body.outline_depth
+        # 全新 dict 赋值（反馈⑱铁律：JSONB 原地改不落库）；runner 读 requirements 时即生效
+        merged["generation_options"] = normalize_generation_options(options)
+        wizard.requirements = merged
+
+    from backend.agent.bid_wizard_agent import SpecFitReport
 
     wizard_ref = wizard
+    fit_report = SpecFitReport()
 
     async def runner() -> list[dict[str, Any]]:
         from backend.agent.bid_wizard_agent import (
@@ -1424,6 +1602,7 @@ async def generate_spec(wizard_id: str, db: DBSession, current_user: CurrentUser
             _load_material_index_rows,
             build_material_index_text,
             build_requirements_text,
+            build_toc_reference_block,
             generate_spec as gen_spec,
             generation_options_of,
         )
@@ -1437,6 +1616,9 @@ async def generate_spec(wizard_id: str, db: DBSession, current_user: CurrentUser
             material_index_text=build_material_index_text(material_entries),
             generation_options=generation_options_of(wizard_ref.requirements),
             time_budget_seconds=_QA_HEAVY_TIMEOUT_SECONDS,
+            # 历史模板素材（23 号 O7）：索引里带目录结构小节时注入大纲生成参照
+            toc_reference_text=build_toc_reference_block(material_entries),
+            report=fit_report,
         )
 
     spec = await _run_qa_task(
@@ -1453,10 +1635,14 @@ async def generate_spec(wizard_id: str, db: DBSession, current_user: CurrentUser
     wizard.spec_confirmed_at = None
     await db.commit()
     await db.refresh(wizard)
-    return wizard
+    return _with_spec_notice(wizard, fit_report)
 
 
-@router.put("/wizards/{wizard_id}/spec", response_model=WizardResponse)
+@router.put(
+    "/wizards/{wizard_id}/spec",
+    response_model=WizardResponse,
+    dependencies=[Depends(_reject_spec_over_limit)],
+)
 async def save_spec(
     wizard_id: str, body: SpecUpdate, db: DBSession, current_user: CurrentUser
 ) -> BidWizard:
@@ -1497,6 +1683,16 @@ async def revise_spec(
     current_spec = wizard.spec
     instruction = body.instruction
     wizard_ref = wizard
+    from backend.agent.bid_wizard_agent import SpecFitReport, revise_spec_context
+
+    try:
+        # 修订要看到完整大纲；装不下的在建任务行、调模型之前就拦下
+        revise_spec_context(current_spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    fit_report = SpecFitReport()
+    # 大纲越大、整份重写越久：预算按章数给，否则满额大纲的 AI 修改必然超时
+    revise_timeout = _spec_revise_timeout_seconds(len(current_spec))
 
     async def runner() -> list[dict[str, Any]]:
         from backend.agent.bid_wizard_agent import (
@@ -1505,22 +1701,26 @@ async def revise_spec(
             revise_spec as rev_spec,
         )
 
-        llm = WizardLLM(timeout=_QA_TIMEOUT_SECONDS)
+        llm = WizardLLM(timeout=revise_timeout)
         return await rev_spec(
             llm,
             current_spec=current_spec,
             instruction=instruction,
             generation_options=generation_options_of(wizard_ref.requirements),
+            analysis=wizard_ref.analysis if isinstance(wizard_ref.analysis, dict) else {},
+            report=fit_report,
         )
 
-    spec = await _run_qa_task(db, wizard, current_user, action="spec_revise", runner=runner)
+    spec = await _run_qa_task(
+        db, wizard, current_user, action="spec_revise", runner=runner, timeout_seconds=revise_timeout
+    )
     wizard.spec_previous = wizard.spec
     wizard.spec = spec
     wizard.spec_stale = False
     wizard.spec_confirmed_at = None
     await db.commit()
     await db.refresh(wizard)
-    return wizard
+    return _with_spec_notice(wizard, fit_report)
 
 
 @router.post("/wizards/{wizard_id}/spec/rollback", response_model=WizardResponse)
@@ -1546,6 +1746,19 @@ async def confirm_spec(wizard_id: str, db: DBSession, current_user: CurrentUser)
         raise HTTPException(
             status_code=409,
             detail="大纲基于旧的需求/素材，请先重新生成或确认接受当前版本",
+        )
+    # 评分覆盖硬门禁（2026-10-25 真实成稿复盘：技术类最高分项 12 分零章节响应、
+    # 系统自知却放行到成稿）：未覆盖的技术类评分项（证书/资质类除外）阻断确认，
+    # 写作前拦截＝费用止损；用户可通过「AI 修改」或手工补章节后重试。
+    from backend.agent.bid_wizard_agent import gate_blocking_scoring_items, spec_coverage_gate_message
+
+    blocking = gate_blocking_scoring_items(
+        wizard.spec, wizard.analysis if isinstance(wizard.analysis, dict) else {}
+    )
+    if blocking:
+        raise HTTPException(
+            status_code=422,
+            detail=spec_coverage_gate_message(blocking, len(wizard.spec)),
         )
     wizard.spec_confirmed_at = utc_now()
     await db.commit()
@@ -1601,7 +1814,7 @@ async def create_writing_task(
     if unknown:
         raise HTTPException(status_code=400, detail=f"章节不存在于大纲中：{', '.join(unknown[:5])}")
 
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.task_lifecycle import authorize_billable_task_start
 
     sales_config = await authorize_billable_task_start(
@@ -1614,6 +1827,7 @@ async def create_writing_task(
         selected_nodes=list(dict.fromkeys(body.node_ids)),
         status="pending",
         billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_write"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
     )
     return await _dispatch_writing_task(db, task)
@@ -1679,6 +1893,9 @@ async def get_writing_section_content(
             content = _resolve_workspace_path(row.content_path).read_text(
                 encoding="utf-8", errors="replace"
             )[:200_000]
+            # fig_mode=bidfig 时章节 md 里是 ```bidfig JSON 围栏；内容出口统一渲染成 SVG
+            # （23 号 O8，照 V1 api/bid_draft 两出口模式——预览/写入/复制都经此处，单点覆盖）
+            content = render_bidfig_fences(content)
         except Exception:
             content = None
     return WizardSectionContentResponse(
@@ -1740,7 +1957,7 @@ async def regenerate_writing_section(
     if not any(isinstance(node, dict) and node.get("node_id") == node_id for node in spec):
         raise HTTPException(status_code=404, detail="章节不存在于当前大纲中")
 
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
     from backend.services.task_lifecycle import authorize_billable_task_start
 
     sales_config = await authorize_billable_task_start(
@@ -1754,9 +1971,256 @@ async def regenerate_writing_section(
         continue_of=task.id,
         status="pending",
         billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_write"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
     )
     return await _dispatch_writing_task(db, new_task)
+
+
+# ------------------------------------------------------------------ 审读-修订轮（23 号 O5）
+
+
+async def _reviewable_wizard_of_task(task: BidWritingTask, current_user, db: DBSession) -> BidWizard:
+    wizard = (
+        await db.execute(select(BidWizard).where(BidWizard.id == task.wizard_id))
+    ).scalar_one_or_none()
+    if wizard is None or wizard.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="向导不存在或无权访问")
+    return wizard
+
+
+async def _latest_writable_chapters(db: DBSession, wizard: BidWizard) -> dict[str, int]:
+    """每个 node 的最新已生成章节字数（O5 审读对象；与「重新写入 Word」权威清单同口径）。"""
+    rows = (
+        await db.execute(
+            select(BidWizardSection.node_id, BidWizardSection.word_count, BidWritingTask.created_at)
+            .join(BidWritingTask, BidWritingTask.id == BidWizardSection.task_id)
+            .where(
+                BidWritingTask.wizard_id == wizard.id,
+                BidWizardSection.status.in_(("generated", "written")),
+            )
+            .order_by(BidWritingTask.created_at.desc())
+        )
+    ).all()
+    latest: dict[str, int] = {}
+    for node_id, word_count, _created in rows:  # 最新任务先到先得
+        latest.setdefault(str(node_id), int(word_count or 0))
+    return latest
+
+
+@router.get("/writing-tasks/{task_id}/review-estimate", response_model=ReviewEstimateResponse)
+async def estimate_review_cost(
+    task_id: str, db: DBSession, current_user: CurrentUser
+) -> ReviewEstimateResponse:
+    """O5 审读轮发起前预估：章数/字数/token 量级/约点数（确认弹窗展示，实际按用量结算）。"""
+    task = await _owned_writing_task(task_id, current_user, db)
+    wizard = await _reviewable_wizard_of_task(task, current_user, db)
+    chapters = await _latest_writable_chapters(db, wizard)
+    if not chapters:
+        raise HTTPException(status_code=400, detail="没有可审读的已生成章节")
+    total_words = sum(chapters.values())
+    from backend.agent.bid_wizard_agent import estimate_review_points, estimate_review_usage
+
+    prompt_tokens, completion_tokens = estimate_review_usage(total_words)
+    from backend.services.sales import get_sales_config, multiplier_for_task
+
+    sales_config = await get_sales_config(db)
+    multiplier = multiplier_for_task(sales_config, "bid_wizard_write")
+    return ReviewEstimateResponse(
+        chapters=len(chapters),
+        total_words=total_words,
+        estimated_tokens=prompt_tokens + completion_tokens,
+        estimated_points=estimate_review_points(total_words, multiplier),
+    )
+
+
+@router.post(
+    "/writing-tasks/{task_id}/review",
+    response_model=WritingTaskResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_review_task(
+    task_id: str, db: DBSession, current_user: CurrentUser
+) -> BidWritingTask:
+    """发起一轮 AI 审读（O5，可选）：Reader 全稿找问题 → 仅 high/medium 章节自动修订。
+
+    复用 write 队列与计费 kind（零 operate-two 发版）；审读任务行 summary={"action":"review"}，
+    一轮封顶（审读系任务不能再发起完整审读——剩余问题章走「继续修订」）；修订章节走
+    「替换 Word 中本章」交互。
+    """
+    task = await _owned_writing_task(task_id, current_user, db)
+    # 一轮封顶先于终态检查：进行中的审读任务同样点不出更明确的 400（而非笼统的 409）
+    if isinstance(task.summary, dict) and task.summary.get("action") in (
+        "review",
+        "review_continue",
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="已完成过 AI 审读，不能再重复完整审读；仍有待修订章节时可用「继续修订」",
+        )
+    if task.status not in _TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail="任务尚未结束，不能发起审读")
+    wizard = await _reviewable_wizard_of_task(task, current_user, db)
+    if wizard.status != "active":
+        raise HTTPException(status_code=400, detail="向导已结束，不能发起审读")
+    await _guard_writing_idle(db, wizard)
+    chapters = await _latest_writable_chapters(db, wizard)
+    if not chapters:
+        raise HTTPException(status_code=400, detail="没有可审读的已生成章节")
+    spec = wizard.spec if isinstance(wizard.spec, list) else []
+    ordered = [
+        str(node.get("node_id"))
+        for node in spec
+        if isinstance(node, dict) and str(node.get("node_id")) in chapters
+    ]
+    node_ids = ordered or sorted(chapters)
+
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
+    from backend.services.task_lifecycle import authorize_billable_task_start
+
+    sales_config = await authorize_billable_task_start(
+        db, user_id=current_user.id, operation_name="AI 标书审读"
+    )
+    review_task = BidWritingTask(
+        wizard_id=wizard.id,
+        project_id=task.project_id,
+        user_id=current_user.id,
+        selected_nodes=node_ids,
+        continue_of=task.id,
+        summary={"action": "review", "review_of": task.id},
+        status="pending",
+        billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_write"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
+        billing_status="pending",
+    )
+    return await _dispatch_writing_task(db, review_task)
+
+
+# ---------------- 继续修订（2026-11-19 生产工单：单轮修订封顶 ≤20 章，severity 优先
+# 选章后仍可能有剩余问题章——决定权交给用户：跳过 Reader 通读、按上轮审读结论继续
+# 修订剩余章，每段 ≤20 章并各自预估确认，不破坏「预估-实扣」一致性）
+
+
+def _review_task_action(task: BidWritingTask) -> str:
+    if isinstance(task.summary, dict):
+        return str(task.summary.get("action") or "")
+    return ""
+
+
+def _pending_revision_nodes(task: BidWritingTask) -> list[str]:
+    """上轮（首轮审读或上一次继续修订）summary.revision_pending 的章清单。"""
+    pending = task.summary.get("revision_pending") if isinstance(task.summary, dict) else None
+    if not isinstance(pending, list):
+        return []
+    nodes: list[str] = []
+    for item in pending:
+        if isinstance(item, dict) and item.get("node_id"):
+            nodes.append(str(item["node_id"]))
+    return nodes
+
+
+@router.get(
+    "/writing-tasks/{task_id}/review-continue-estimate",
+    response_model=ReviewEstimateResponse,
+)
+async def estimate_review_continue_cost(
+    task_id: str, db: DBSession, current_user: CurrentUser
+) -> ReviewEstimateResponse:
+    """继续修订发起前预估：只按待修订章计费（不通读全稿，费用低于完整审读）。"""
+    task = await _owned_writing_task(task_id, current_user, db)
+    if _review_task_action(task) not in ("review", "review_continue"):
+        raise HTTPException(status_code=400, detail="只能对 AI 审读任务继续修订")
+    if task.status != "completed":
+        raise HTTPException(status_code=400, detail="审读任务尚未完成，不能继续修订")
+    pending = _pending_revision_nodes(task)
+    if not pending:
+        raise HTTPException(status_code=400, detail="没有待继续修订的章节")
+    wizard = await _reviewable_wizard_of_task(task, current_user, db)
+    chapters = await _latest_writable_chapters(db, wizard)
+    pending_set = set(pending)
+    pending_words = sum(words for node, words in chapters.items() if node in pending_set)
+    from backend.agent.bid_wizard_agent import (
+        estimate_review_continue_points,
+        estimate_review_continue_usage,
+    )
+
+    prompt_tokens, completion_tokens = estimate_review_continue_usage(pending_words)
+    from backend.services.sales import get_sales_config, multiplier_for_task
+
+    sales_config = await get_sales_config(db)
+    multiplier = multiplier_for_task(sales_config, "bid_wizard_write")
+    return ReviewEstimateResponse(
+        chapters=len(pending_set & set(chapters)),
+        total_words=pending_words,
+        estimated_tokens=prompt_tokens + completion_tokens,
+        estimated_points=estimate_review_continue_points(pending_words, multiplier),
+    )
+
+
+@router.post(
+    "/writing-tasks/{task_id}/review-continue",
+    response_model=WritingTaskResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_review_continue_task(
+    task_id: str, db: DBSession, current_user: CurrentUser
+) -> BidWritingTask:
+    """继续修订上一轮审读发现但未及自动修订的章节（用户决定、逐段预估确认）。
+
+    新任务 action=review_continue：跳过 Reader 通读，carried_findings/pending_nodes 由
+    上轮 summary 拷贝（findings 全量拷贝供全稿口径基准与报告展示）；修订循环复用
+    首轮机制（severity 优先取满 ≤20 章、auto_fix、终态机检），剩余仍记 revision_pending
+    供再续。selected_nodes 仍为全稿章（终态复算/机检需全稿视角）。
+    """
+    task = await _owned_writing_task(task_id, current_user, db)
+    if _review_task_action(task) not in ("review", "review_continue"):
+        raise HTTPException(status_code=400, detail="只能对 AI 审读任务继续修订")
+    if task.status != "completed":
+        raise HTTPException(status_code=400, detail="审读任务尚未完成，不能继续修订")
+    pending = _pending_revision_nodes(task)
+    if not pending:
+        raise HTTPException(status_code=400, detail="没有待继续修订的章节")
+    wizard = await _reviewable_wizard_of_task(task, current_user, db)
+    if wizard.status != "active":
+        raise HTTPException(status_code=400, detail="向导已结束，不能继续修订")
+    await _guard_writing_idle(db, wizard)
+    chapters = await _latest_writable_chapters(db, wizard)
+    if not chapters:
+        raise HTTPException(status_code=400, detail="没有可修订的已生成章节")
+    spec = wizard.spec if isinstance(wizard.spec, list) else []
+    ordered = [
+        str(node.get("node_id"))
+        for node in spec
+        if isinstance(node, dict) and str(node.get("node_id")) in chapters
+    ]
+    node_ids = ordered or sorted(chapters)
+    carried_findings = task.summary.get("findings") if isinstance(task.summary, dict) else None
+    carried_findings = carried_findings if isinstance(carried_findings, list) else []
+
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
+    from backend.services.task_lifecycle import authorize_billable_task_start
+
+    sales_config = await authorize_billable_task_start(
+        db, user_id=current_user.id, operation_name="AI 标书继续修订"
+    )
+    continue_task = BidWritingTask(
+        wizard_id=wizard.id,
+        project_id=task.project_id,
+        user_id=current_user.id,
+        selected_nodes=node_ids,
+        continue_of=task.id,
+        summary={
+            "action": "review_continue",
+            "review_of": task.id,
+            "pending_nodes": pending,
+            "carried_findings": carried_findings,
+        },
+        status="pending",
+        billing_multiplier=multiplier_for_task(sales_config, "bid_wizard_write"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
+        billing_status="pending",
+    )
+    return await _dispatch_writing_task(db, continue_task)
 
 
 @router.post(

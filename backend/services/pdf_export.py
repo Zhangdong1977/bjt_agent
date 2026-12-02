@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import threading
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -32,6 +33,7 @@ from reportlab.platypus import (
     BaseDocTemplate,
     Frame,
     KeepTogether,
+    LongTable,
     PageTemplate,
     Paragraph,
     Spacer,
@@ -44,19 +46,24 @@ logger = logging.getLogger(__name__)
 # Built-in CID CJK font — no font file needed. Registered once, idempotent.
 CJK_FONT = "STSong-Light"
 _font_registered = False
+# PDF 构建跑在线程池里（导出接口 run_in_threadpool），注册标志可能被多线程同时检查
+_font_lock = threading.Lock()
 
 
 def _ensure_font() -> None:
     global _font_registered
     if _font_registered:
         return
-    try:
-        pdfmetrics.registerFont(UnicodeCIDFont(CJK_FONT))
-        _font_registered = True
-    except Exception:
-        # Should not happen with a stock reportlab install, but don't crash
-        # the whole export — fall back silently (Latin/CJK may look wrong).
-        logger.exception("[pdf_export] register CJK font failed")
+    with _font_lock:
+        if _font_registered:
+            return
+        try:
+            pdfmetrics.registerFont(UnicodeCIDFont(CJK_FONT))
+            _font_registered = True
+        except Exception:
+            # Should not happen with a stock reportlab install, but don't crash
+            # the whole export — fall back silently (Latin/CJK may look wrong).
+            logger.exception("[pdf_export] register CJK font failed")
 
 
 # ---- Palette (lightweight, print-friendly) ----------------------------------
@@ -74,6 +81,9 @@ _HEX_MAJOR = "#E67E22"
 _HEX_MINOR = "#27AE60"
 _SEV_HEX = {"critical": _HEX_CRITICAL, "major": _HEX_MAJOR, "minor": _HEX_MINOR}
 _LEVEL_HEX = {"高": _HEX_CRITICAL, "中": _HEX_MAJOR, "低": _HEX_MINOR}
+
+# 总体报告三大风险节之后的章节序号
+_CHAPTER_CN = {4: "四", 5: "五", 6: "六", 7: "七"}
 
 # Promo banner shown in every page header — links to the review portal.
 _PROMO_TEXT = "点我立即开始检查："
@@ -158,6 +168,8 @@ def build_review_pdf(
     *,
     overall_report: dict | None = None,
     generated_at: datetime | None = None,
+    checklist: list[dict] | None = None,
+    score_table: dict | None = None,
 ) -> bytes:
     """Render a structured bid-review report to PDF bytes.
 
@@ -176,6 +188,11 @@ def build_review_pdf(
             per-category details become an appendix; when absent the legacy
             layout is kept.
         generated_at: Override "exported at" timestamp (UTC now by default).
+        checklist: 修改清单行（``overall_report.action_checklist.items`` 或
+            P0 兜底行，见 ``review_consolidation``）。非空时在三大风险节之后
+            渲染"修改清单"章；空/缺省则不出该章（旧任务且无不合规项）。
+        score_table: 预估评分表（``overall_report.score_table``）。存在时出
+            "预估评分表"章并取代原 3 行"评分项得分摘要"；缺省沿用旧章。
 
     Returns:
         PDF file as bytes.
@@ -387,11 +404,36 @@ def build_review_pdf(
                 story.append(Paragraph(head, normal_style))
                 story.append(Paragraph(_md_inline(e.get("summary") or "—"), normal_style))
 
-        score_items = overall_report.get("score_items") or []
-        if score_items:
+        # 三大风险节之后的章节按实际出现顺序编号（四、五、…）
+        chapter_no = 4
+        checklist_rows = [r for r in (checklist or []) if isinstance(r, dict)]
+        if checklist_rows:
+            chapter_title = f"{_CHAPTER_CN[chapter_no]}、修改清单"
             story.append(OutlineParagraph(
-                "四、评分项得分摘要", h1_style,
-                outline_title="四、评分项得分摘要", outline_level=0,
+                chapter_title, h1_style,
+                outline_title=chapter_title, outline_level=0,
+            ))
+            story.append(_checklist_table(checklist_rows, page_w, margin))
+            chapter_no += 1
+
+        score_rows = [r for r in ((score_table or {}).get("rows") or []) if isinstance(r, dict)]
+        score_items = overall_report.get("score_items") or []
+        if score_rows:
+            chapter_title = f"{_CHAPTER_CN[chapter_no]}、预估评分表"
+            story.append(OutlineParagraph(
+                chapter_title, h1_style,
+                outline_title=chapter_title, outline_level=0,
+            ))
+            for note in _score_table_notes(score_table):
+                story.append(Paragraph(note, disclaimer_style))
+            story.append(_score_table(score_table, score_rows, page_w, margin))
+            chapter_no += 1
+        elif score_items:
+            # 旧任务（schema_version=1，没有 score_table）沿用原 3 行大类级摘要
+            chapter_title = f"{_CHAPTER_CN[chapter_no]}、评分项得分摘要"
+            story.append(OutlineParagraph(
+                chapter_title, h1_style,
+                outline_title=chapter_title, outline_level=0,
             ))
             head_row = [
                 Paragraph("<b>评分项</b>", cell_value_style),
@@ -423,6 +465,7 @@ def build_review_pdf(
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ]))
             story.append(score_tbl)
+            chapter_no += 1
 
         story.append(OutlineParagraph(
             "附录：各大类检查明细", h1_style,
@@ -490,6 +533,270 @@ def _fmt_score(value: Any) -> str:
         return f"{f:g}"
     except (TypeError, ValueError):
         return _escape(value)
+
+
+def _num_or_none(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _truncate_pdf(text: Any, limit: int) -> str:
+    s = str(text or "").strip()
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _norm_cmp(text: Any) -> str:
+    return re.sub(r"[\s\*\`~_]+", "", str(text or ""))
+
+
+def _pages_text(pages: Any) -> str:
+    if not isinstance(pages, list):
+        return ""
+    nums = [str(p) for p in pages if isinstance(p, int) and not isinstance(p, bool) and p > 0]
+    return f"第 {'、'.join(nums)} 页" if nums else ""
+
+
+# ---- 修改清单 / 预估评分表（长表：repeatRows 表头逐页重复，splitInRow 防超高行） ----
+
+# 单元格文本上限：列宽固定，上限保证单行高度远小于页框（行是原子单位，超高即 LayoutError）
+_CHECKLIST_PROBLEM_MAX = 300
+_CHECKLIST_FIX_MAX = 300
+_SCORE_REASON_MAX = 160
+
+_SCORE_STATUS_LABELS = {
+    "estimated": "已评估",
+    "risk": "有风险",
+    "unquantified": "无法量化",
+    "unassessed": "未评估",
+    "not_applicable": "不适用",
+}
+
+
+def _checklist_table(items: list[dict], page_w: float, margin: float) -> LongTable:
+    """修改清单表：序号 / 等级 / 位置 / 问题 / 修改建议 / 来源.
+
+    只出主行；同组的其余行折进主行的"另 N 条同类"（归组只标记不删除，明细在附录）。
+    """
+    cell = ParagraphStyle("ChecklistCell", fontName=CJK_FONT, fontSize=8.5, leading=12)
+    cell_center = ParagraphStyle("ChecklistCellCenter", parent=cell, alignment=TA_CENTER)
+    rows: list[list[Any]] = [[
+        Paragraph(f"<b>{t}</b>", cell_center)
+        for t in ("序号", "等级", "位置", "问题", "修改建议", "来源")
+    ]]
+
+    members_by_group: dict[str, list[dict]] = {}
+    for r in items:
+        if not r.get("group_primary", True) and r.get("group_id"):
+            members_by_group.setdefault(r["group_id"], []).append(r)
+
+    for r in items:
+        if not r.get("group_primary", True):
+            continue
+        # 等级
+        sev_hex = _SEV_HEX.get(str(r.get("severity") or "").lower())
+        sev_text = _severity_label(r.get("severity"))
+        sev_para = (
+            f"<font color='{sev_hex}'><b>{sev_text}</b></font>" if sev_hex else _escape(sev_text)
+        )
+        marks = []
+        if r.get("rejection_related"):
+            marks.append("涉废标")
+        if r.get("needs_confirmation"):
+            marks.append("待确认")
+        if marks:
+            sev_para += "<br/>" + "、".join(marks)
+        # 位置
+        loc = r.get("location") or {}
+        loc_lines = [_pages_text(loc.get("pages")) or "—"]
+        doc = _truncate_pdf(loc.get("doc"), 30)
+        if doc:
+            loc_lines.append(_md_inline(doc))
+        # 问题：标题 + 说明；P0 行的标题就是说明的第一句，不重复出
+        title = str(r.get("title") or "").strip()
+        problem = _truncate_pdf(r.get("problem"), _CHECKLIST_PROBLEM_MAX)
+        title_core = title.rstrip("…")
+        title_dup = bool(title_core) and _norm_cmp(problem).startswith(_norm_cmp(title_core))
+        body = _md_inline(problem) if problem else "—"
+        if title and not title_dup:
+            body = f"<b>{_md_inline(title)}</b><br/>{body}"
+        members = members_by_group.get(r.get("group_id") or "", [])
+        if members:
+            codes = "、".join(sorted({str(m.get("rule_code") or "") for m in members}))
+            body += f"<br/><font color='#888888'>另 {len(members)} 条同类（{_escape(codes)}），见附录明细</font>"
+        # 修改建议
+        fix = _truncate_pdf(r.get("fix"), _CHECKLIST_FIX_MAX)
+        if not fix and r.get("parent_suggestion"):
+            fix = "（整项建议）" + _truncate_pdf(r.get("parent_suggestion"), _CHECKLIST_FIX_MAX - 6)
+        # 来源
+        check_no = r.get("check_no")
+        source = _escape(r.get("rule_code") or "—")
+        if isinstance(check_no, int) and 1 <= check_no < 90:
+            source += f"<br/>检查项 {check_no}"
+        rows.append([
+            Paragraph(_escape(r.get("seq") if r.get("seq") is not None else "—"), cell_center),
+            Paragraph(sev_para, cell_center),
+            Paragraph("<br/>".join(loc_lines), cell),
+            Paragraph(body, cell),
+            Paragraph(_md_inline(fix) if fix else "—", cell),
+            Paragraph(source, cell),
+        ])
+
+    content_w = page_w - 2 * margin
+    fractions = (0.06, 0.10, 0.14, 0.355, 0.24, 0.105)
+    tbl = LongTable(
+        rows, colWidths=[content_w * f for f in fractions],
+        repeatRows=1, splitByRow=1, splitInRow=1,
+    )
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), _BG_HEADER),
+        ("BOX", (0, 0), (-1, -1), 0.5, _LINE),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, _LINE),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ALIGN", (0, 0), (1, -1), "CENTER"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    return tbl
+
+
+def _score_table_notes(score_table: dict) -> list[str]:
+    notes: list[str] = []
+    status = str(score_table.get("ledger_status") or "")
+    ledger = score_table.get("ledger") or {}
+    if status == "incomplete" or (status == "reused" and ledger.get("balanced") is False):
+        notes.append("提示：评分办法提取可能不完整，合计仅供参考。")
+    if score_table.get("mode") == "category":
+        notes.append("提示：未能按招标文件评分办法逐项对账，以下为按检查大类给出的预估。")
+    totals = score_table.get("totals") or {}
+    if totals:
+        notes.append(
+            f"已评估：预估 {_fmt_score(totals.get('estimated_low'))}–"
+            f"{_fmt_score(totals.get('estimated_high'))} 分 / 满分 "
+            f"{_fmt_score(totals.get('evaluated_full'))} 分；其中 "
+            f"{_fmt_score(totals.get('unquantified_full'))} 分无法量化；未评估 "
+            f"{_fmt_score(totals.get('unassessed_full'))} 分。"
+        )
+    notes.append("预估得分由大模型依据投标文件现状估算，仅供参考，最终以评委评审为准。")
+    return notes
+
+
+def _score_band(row: dict) -> str:
+    status = row.get("status")
+    if status == "estimated":
+        return _fmt_score(row.get("estimated"))
+    if status == "risk":
+        low, high = _num_or_none(row.get("low")), _num_or_none(row.get("high"))
+        return f"{low:g}–{high:g}" if low is not None and high is not None else "—"
+    return "—"
+
+
+def _score_loss(row: dict) -> str:
+    status = row.get("status")
+    full = _num_or_none(row.get("full_score"))
+    if full is None:
+        return "—"
+    low, high = _num_or_none(row.get("low")), _num_or_none(row.get("high"))
+    if status in ("estimated", "risk") and low is not None and high is not None:
+        loss_lo, loss_hi = full - high, full - low
+        return f"{loss_lo:g}" if loss_lo == loss_hi else f"{loss_lo:g}–{loss_hi:g}"
+    if status == "unquantified":
+        return f"0–{full:g}"
+    return "—"
+
+
+def _score_table(score_table: dict, rows: list[dict], page_w: float, margin: float) -> LongTable:
+    """预估评分表：按评分大类分组、每组小计、末尾合计。"""
+    cell = ParagraphStyle("ScoreCell", fontName=CJK_FONT, fontSize=8.5, leading=12)
+    cell_center = ParagraphStyle("ScoreCellCenter", parent=cell, alignment=TA_CENTER)
+    head = [Paragraph(f"<b>{t}</b>", cell_center) for t in (
+        "评分项", "满分", "预估得分", "预估失分", "状态", "依据", "可挽回",
+    )]
+    data: list[list[Any]] = [head]
+    style: list[tuple] = [
+        ("BACKGROUND", (0, 0), (-1, 0), _BG_HEADER),
+        ("BOX", (0, 0), (-1, -1), 0.5, _LINE),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, _LINE),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ALIGN", (1, 0), (2, -1), "CENTER"),
+        ("ALIGN", (4, 0), (4, -1), "CENTER"),
+        ("ALIGN", (6, 0), (6, -1), "CENTER"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]
+
+    grouped: dict[str, list[dict]] = {}
+    for r in rows:
+        grouped.setdefault(str(r.get("group") or "未分组") or "未分组", []).append(r)
+
+    def _sum(rs: list[dict], field: str) -> float | None:
+        values = [v for v in (_num_or_none(r.get(field)) for r in rs) if v is not None]
+        return sum(values) if values else None
+
+    def _band(low: float | None, high: float | None) -> str:
+        if low is None or high is None:
+            return "—"
+        return f"{low:g}" if low == high else f"{low:g}–{high:g}"
+
+    for group_name, rs in grouped.items():
+        r0 = len(data)
+        head_text = (
+            f"<b>{_escape(group_name)}</b>　满分 {_fmt_score(_sum(rs, 'full_score'))}"
+        )
+        data.append([Paragraph(head_text, cell)] + [""] * 6)
+        style.append(("SPAN", (0, r0), (-1, r0)))
+        style.append(("BACKGROUND", (0, r0), (-1, r0), _BG_HEADER))
+        for r in rs:
+            checked = "、".join(r.get("checked_by") or [])
+            reason = _truncate_pdf(r.get("reason"), _SCORE_REASON_MAX)
+            basis = _md_inline(reason) if reason else "—"
+            if checked:
+                basis += f"<br/><font color='#888888'>依据检查：{_escape(checked)}</font>"
+            data.append([
+                Paragraph(f"{_escape(r.get('no') or '')} {_escape(r.get('title') or '—')}".strip(), cell),
+                Paragraph(_fmt_score(r.get("full_score")), cell_center),
+                Paragraph(_score_band(r), cell_center),
+                Paragraph(_score_loss(r), cell_center),
+                Paragraph(_SCORE_STATUS_LABELS.get(str(r.get("status") or ""), "—"), cell_center),
+                Paragraph(basis, cell),
+                Paragraph(_fmt_score(r.get("recoverable")), cell_center),
+            ])
+        r1 = len(data)
+        evaluated = [r for r in rs if r.get("status") in ("estimated", "risk")]
+        data.append([
+            Paragraph(f"<b>{_escape(group_name)} 小计</b>", cell), "",
+            Paragraph(f"<b>{_band(_sum(evaluated, 'low'), _sum(evaluated, 'high'))}</b>", cell_center),
+            "", "", "",
+        ])
+        style.append(("SPAN", (0, r1), (1, r1)))
+        style.append(("BACKGROUND", (0, r1), (-1, r1), _BG_HEADER))
+
+    totals = score_table.get("totals") or {}
+    if totals:
+        rt = len(data)
+        data.append([
+            Paragraph("<b>合计</b>", cell), "",
+            Paragraph(
+                f"<b>{_band(_num_or_none(totals.get('estimated_low')), _num_or_none(totals.get('estimated_high')))}</b>",
+                cell_center,
+            ),
+            "", "", "", "",
+        ])
+        style.append(("SPAN", (0, rt), (1, rt)))
+        style.append(("BACKGROUND", (0, rt), (-1, rt), colors.HexColor("#EEEEEE")))
+
+    content_w = page_w - 2 * margin
+    fractions = (0.26, 0.08, 0.11, 0.11, 0.10, 0.26, 0.08)
+    tbl = LongTable(
+        data, colWidths=[content_w * f for f in fractions],
+        repeatRows=1, splitByRow=1, splitInRow=1,
+    )
+    tbl.setStyle(TableStyle(style))
+    return tbl
 
 
 def _finding_card(
@@ -608,6 +915,16 @@ _MD_TABLE_CHUNK_ROWS = 12
 def _md_inline(text: str) -> str:
     """Markdown 行内标记 → reportlab 段落标记（先转义，用户内容不会注入标签）."""
     t = _escape(text)
+    # 招标表单原文常带 ____（4 连以上下划线的空格填写线），不是加粗标记；
+    # 先摘出防止被下面的 __ 规则两两配对成 <b>（2026-11-16 五虎山任务导出
+    # 500：空格线加粗跨越反引号收尾，与 <font> 交叉嵌套致 paraparser 抛错）。
+    blanks: list[str] = []
+
+    def _stash_blank(m: re.Match) -> str:
+        blanks.append(m.group(0))
+        return f"\x00{len(blanks) - 1}\x00"
+
+    t = re.sub(r"_{4,}", _stash_blank, t)
     t = re.sub(r"\*\*\*(.+?)\*\*\*", r"<b><i>\1</i></b>", t)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
     t = re.sub(r"__(.+?)__", r"<b>\1</b>", t)
@@ -623,7 +940,44 @@ def _md_inline(text: str) -> str:
     t = re.sub(r"~~(.+?)~~", r"<strike>\1</strike>", t)
     t = re.sub(r"`([^`]+)`", r'<font face="Courier">\1</font>', t)
     t = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", r"\1（\2）", t)
-    return t
+    t = re.sub(r"\x00(\d+)\x00", lambda m: blanks[int(m.group(1))], t)
+    return _balance_markup(t)
+
+
+# _md_inline 只生成这四种标签（font 带属性），配平器只需识别它们
+_INLINE_TAG_RE = re.compile(r"</?(?:b|i|strike|font)\b[^>]*>", re.IGNORECASE)
+
+
+def _balance_markup(t: str) -> str:
+    """把顺序正则替换可能产生的交叉/未闭合标签重排成合法嵌套。
+
+    各替换自身成对，但 md 标记互相跨越时整体可交叉（如 ``A **B` C**`` 生成
+    ``<font>A <b>B</font> C</b>``），reportlab paraparser 遇到直接抛
+    ValueError 使整个导出 500。策略：闭合标签比栈顶更深时先闭外层再闭目标
+    （格式可能早收一个词，可接受）；无对应开标签的闭合标签丢弃；结尾补齐。
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    pos = 0
+    for m in _INLINE_TAG_RE.finditer(t):
+        out.append(t[pos:m.start()])
+        token = m.group(0)
+        name = re.match(r"</?(\w+)", token).group(1).lower()
+        if token.startswith("</"):
+            if name in stack:
+                while stack and stack[-1] != name:
+                    out.append(f"</{stack.pop()}>")
+                stack.pop()
+                out.append(token)
+            # 没有开标签的孤儿闭合标签：丢弃
+        else:
+            stack.append(name)
+            out.append(token)
+        pos = m.end()
+    out.append(t[pos:])
+    while stack:
+        out.append(f"</{stack.pop()}>")
+    return "".join(out)
 
 
 def _md_blocks(text: str) -> list[tuple[str, Any]]:

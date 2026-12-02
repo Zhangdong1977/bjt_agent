@@ -57,6 +57,9 @@ class BlindCheckTaskResponse(BaseModel):
     celery_task_id: str | None
     summary: dict[str, Any] | None
     error_message: str | None
+    # 取消原因（批次一 1.1）：user / session_closed / snapshot_stale / document_switched；
+    # 历史行与未取消的任务为 None。前端据此区分「你取消了」与「因文档变化中止，本次不扣点」。
+    cancel_reason: str | None = None
     started_at: datetime | None
     completed_at: datetime | None
     created_at: datetime
