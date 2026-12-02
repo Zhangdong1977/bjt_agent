@@ -33,7 +33,7 @@ from backend.api import open as open_module
 from backend.config import Settings
 from backend.models import BidWizardQaTask
 from backend.services import billing as billing_module
-from backend.services import task_lifecycle
+from backend.services import quota_client, task_lifecycle
 from backend.services.bid_wizard_free_trial import (
     FREE_TRIAL_ACTIONS,
     FREE_TRIAL_LIMIT_CODE,
@@ -53,6 +53,13 @@ from backend.utils.time_utils import utc_now
 # ---------------------------------------------------------------------------
 # 假 DB / 打桩
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _pin_wallet_mode(monkeypatch):
+    """本文件验证公有云钱包口径。私有云客户线的 backend/.env 是 BILLING_MODE=private_cloud，
+    不钉住的话授权与结算都会走私有云分支；这里把计费模式钉在钱包模式（公有云检出下是空操作）。"""
+    monkeypatch.setattr(quota_client, "is_private_cloud", lambda: False)
 
 
 class _ScalarResult:
@@ -327,7 +334,8 @@ def test_paid_authorization_signature_is_untouched_and_open_api_stays_on_it():
     """开放 API 通道（open.py）与其它 7 处付费入口仍走 authorize_billable_task_start，入参没变；
     免费试用只经 authorize_wizard_qa_start 这一个入口、只服务 AI 编标。"""
     params = list(inspect.signature(task_lifecycle.authorize_billable_task_start).parameters)
-    assert params == ["db", "user_id", "operation_name", "max_active_tasks"]
+    # quota_usage：私有云线为招标文件解析独立配额池加的入参（master-agent-xajf e664d1c），公有云下无效
+    assert params == ["db", "user_id", "operation_name", "max_active_tasks", "quota_usage"]
     open_source = inspect.getsource(open_module)
     assert "authorize_billable_task_start" in open_source
     assert "authorize_wizard_qa_start" not in open_source
@@ -363,9 +371,10 @@ async def test_zero_balance_user_is_granted_a_free_trial_for_analysis_and_questi
         # 不走付费授权（那条路零余额必 402）；钱包是锁着判定的
         assert paid_calls == []
         assert lock_calls == [("user-1", True)]
-        # 免费也过了并发闸门（7 张表的未结算计数都查过；今日免费次数那一查另算）
+        # 免费也过了并发闸门（未结算计数每张表都查过；今日免费次数那一查另算）
         unsettled_queries = [text for text in db.queries if "count(" in text and "free_trial" not in text]
-        assert len(unsettled_queries) == 7
+        # 私有云线的未结算计数多一张招标文件解析表（master-agent-xajf e664d1c）
+        assert len(unsettled_queries) == 8
         assert sum(1 for text in db.queries if "free_trial" in text) == 1
 
 
