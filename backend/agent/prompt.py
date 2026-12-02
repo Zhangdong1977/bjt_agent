@@ -46,10 +46,24 @@ _IMAGE_ANALYSIS_STEPS_BAIDU_NO_SEAL = """**第一步：使用 understand_image�
 _UNDERSTAND_IMAGE_TOOL_ITEMS_VLM = """5. **understand_image** — 图片视觉理解（优先使用，能理解图片内容、布局、印章等视觉信息）。
 6. **get_image_ocr** — 提取图片中的文字内容（understand_image 失败时的后备方案）。"""
 
+_UNDERSTAND_IMAGE_TOOL_ITEMS_VLM_NO_SEAL = """5. **understand_image** — 图片视觉理解（优先使用，能理解图片内容、文字、布局等视觉信息）。
+6. **get_image_ocr** — 提取图片中的文字内容（understand_image 失败时的后备方案）。"""
+
 _IMAGE_ANALYSIS_STEPS_VLM = """**第一步：使用 understand_image（VLM 视觉理解，优先使用）**
 1. 根据文档名在上方的"图片路径映射"中找到对应目录，拼接 `image_path` 得到完整路径
 2. 调用 `understand_image(prompt="审查问题", image_source="图片完整路径")`
 3. understand_image 能理解图片内容、布局、印章等视觉信息
+4. **注意**：`understand_image` 的 prompt 中禁止使用"身份证""身份证号码""姓名""护照号码"等敏感词，使用"证件""证件编号""人员名称"等替代
+
+**第二步：understand_image 失败时使用 OCR 作为后备**
+当 understand_image 报错（如内容安全策略错误码 1026）时，使用 get_image_ocr：
+1. 调用 `get_image_ocr(doc_type, image_path)` 提取文字内容
+2. 以 OCR 结果作为备选依据继续审查"""
+
+_IMAGE_ANALYSIS_STEPS_VLM_NO_SEAL = """**第一步：使用 understand_image（VLM 视觉理解，优先使用）**
+1. 根据文档名在上方的"图片路径映射"中找到对应目录，拼接 `image_path` 得到完整路径
+2. 调用 `understand_image(prompt="审查问题", image_source="图片完整路径")`
+3. understand_image 能理解图片内容、文字、布局等视觉信息（本规则不执行印章检测，请勿对图片是否盖章或手写签字做判定）
 4. **注意**：`understand_image` 的 prompt 中禁止使用"身份证""身份证号码""姓名""护照号码"等敏感词，使用"证件""证件编号""人员名称"等替代
 
 **第二步：understand_image 失败时使用 OCR 作为后备**
@@ -156,8 +170,12 @@ def build_system_prompt_with_rule(
             tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_BAIDU_NO_SEAL
             image_steps = _IMAGE_ANALYSIS_STEPS_BAIDU_NO_SEAL
     else:
-        tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_VLM
-        image_steps = _IMAGE_ANALYSIS_STEPS_VLM
+        if seal_enabled:
+            tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_VLM
+            image_steps = _IMAGE_ANALYSIS_STEPS_VLM
+        else:
+            tool_items = _UNDERSTAND_IMAGE_TOOL_ITEMS_VLM_NO_SEAL
+            image_steps = _IMAGE_ANALYSIS_STEPS_VLM_NO_SEAL
 
     scope_constraint = "" if task_has_e001 else f"{NO_E001_SCOPE_CONSTRAINT}\n"
     return _SYSTEM_PROMPT_TEMPLATE.format(

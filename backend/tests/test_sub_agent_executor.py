@@ -136,6 +136,7 @@ class TestSubAgentExecutor:
                 cancel_event=None,
                 heartbeat_timeout=300,
                 heartbeat_session_factory=None,
+                task_has_e001=True,
             )
             mock_agent.initialize.assert_called_once()
             assert executor._agent == mock_agent
