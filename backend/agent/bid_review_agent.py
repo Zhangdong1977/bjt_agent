@@ -409,12 +409,14 @@ class BidReviewAgent(BaseAgent):
             # 数十步核实成果全丢。此处对 TimeoutError 重试 N 次，每次全新调用（新 timeout 窗口）。
             # 只对 TimeoutError 重试；其他异常（429/网络错误等）由内层 async_retry 处理，不在此重试。
             from backend.services.llm_rate_limiter import (
+                LLMRateLimitError,
                 acquire_llm_rate_limit,
                 estimate_tokens_from_messages,
             )
             timeout_max_retries = settings.llm_timeout_max_retries
             timeout_retry_delay = settings.llm_timeout_retry_delay
             llm_call_timeout = settings.llm_call_timeout
+            rate_limit_wait_timeout = settings.llm_rate_limit_wait_timeout
             # 集群级 TPM 令牌桶按本次请求的估算 token 数扣减（doc 33 号 4.2.1）；
             # messages 在本次重试循环内不变，估算一次即可。
             estimated_tokens = estimate_tokens_from_messages(messages, tools)
@@ -422,12 +424,54 @@ class BidReviewAgent(BaseAgent):
             response = None
             for timeout_attempt in range(timeout_max_retries + 1):
                 try:
-                    # Distributed rate limit across all worker processes
-                    async with acquire_llm_rate_limit(estimated_tokens=estimated_tokens):
+                    # Distributed rate limit across all worker processes (FIFO fair queue;
+                    # respects cancel_event and refreshes DB heartbeat while waiting).
+                    async with acquire_llm_rate_limit(
+                        timeout=rate_limit_wait_timeout,
+                        estimated_tokens=estimated_tokens,
+                        cancel_event=agent_ref.cancel_event,
+                        on_wait_tick=agent_ref._update_heartbeat,
+                    ):
                         async with _get_llm_semaphore():
                             async with asyncio.timeout(llm_call_timeout):
                                 response = await original_generate(*args, **kwargs)
                     break  # 成功则跳出重试循环
+                except LLMRateLimitError as e:
+                    latency_ms = int((time.perf_counter() - call_start) * 1000)
+                    logger.error(
+                        f"[LLM Interaction #{call_index}] TPM RATE LIMIT WAIT EXHAUSTED "
+                        f"after {latency_ms}ms: {e}"
+                    )
+                    _observability_logger.warning(
+                        "[LLM-RATE-LIMIT] task_id=%s todo_id=%s rule=%s estimated_tokens=%d "
+                        "wait_timeout=%ss call_index=%s: %s",
+                        getattr(agent_ref, "_task_id", None),
+                        agent_ref._sub_agent_todo_id(),
+                        getattr(agent_ref, "_rule_doc_name", None),
+                        estimated_tokens,
+                        rate_limit_wait_timeout,
+                        call_index,
+                        e,
+                    )
+                    try:
+                        from backend.services.usage_recorder import record_llm_usage
+                        record_llm_usage(
+                            latency_ms=latency_ms,
+                            status="error",
+                            error_code="tpm_rate_limit",
+                            error_message=str(e),
+                        )
+                    except Exception:
+                        pass
+                    agent_ref._interactions_log.append({
+                        "call_index": call_index,
+                        "timestamp": call_timestamp,
+                        "latency_ms": latency_ms,
+                        "status": "error",
+                        "error": str(e),
+                        "request": agent_ref._build_request_summary(messages, tools),
+                    })
+                    raise
                 except TimeoutError:
                     logger.error(
                         f"[LLM Interaction #{call_index}] TIMEOUT after {llm_call_timeout}s "
