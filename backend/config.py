@@ -350,6 +350,11 @@ class Settings(BaseSettings):
     llm_call_timeout: int = 180  # 单次 LLM 调用的 asyncio 超时秒数 (env: LLM_CALL_TIMEOUT)
     llm_timeout_max_retries: int = 2  # 超时后最多重试次数（总尝试 = 1 + 此值）(env: LLM_TIMEOUT_MAX_RETRIES)
     llm_timeout_retry_delay: float = 5.0  # 重试前固定等待秒数（给模型端恢复时间）(env: LLM_TIMEOUT_RETRY_DELAY)
+    # 子代理等待集群 TPM 令牌桶放行的最大排队秒数（2026-12-03 事故修复：原默认 90s 排队
+    # 失败会直接丢弃已跑数十步的子代理并触发全量重跑放大风暴；排队期间定期刷新心跳并响应
+    # cancel_event，单次排队保住 FIFO 队位，默认 360s 足以容纳多企业任务并发波峰）。
+    # env: LLM_RATE_LIMIT_WAIT_TIMEOUT
+    llm_rate_limit_wait_timeout: float = 360.0
 
     # Agent Progress Watchdog
     # 500 步任务下单步偶发慢（读大文档 + 长思考）需要更长容忍，避免误判卡死
