@@ -15,7 +15,8 @@ class _NonThinkingOpenAIClient(OpenAIClient):
 
     TokenHub / DeepSeek 上的 deepseek 系模型默认开启思考，不传 thinking 参数并不会关
     （实测不传时 reasoning_content 照样有几千字）。Mini-Agent 只有"开启"和"不传"
-    两种状态，这里补上"关闭"。只覆盖发请求这一步，重试与响应解析沿用父类。
+    两种状态，这里补上"关闭"。火山方舟、千帆等 OpenAI 兼容网关同样认这个参数。
+    只覆盖发请求这一步，重试与响应解析沿用父类。
     """
 
     async def _make_api_request(self, api_messages, tools=None, max_tokens=None):
@@ -58,7 +59,7 @@ def create_llm_client(timeout: float | None = None, *, thinking: bool = True) ->
     settings = get_settings()
 
     if settings.llm_provider == "volcengine":
-        return LLMClient(
+        client = LLMClient(
             api_key=settings.volcengine_api_key,
             provider=LLMProvider.OPENAI,
             api_base=settings.volcengine_api_base,
@@ -66,6 +67,11 @@ def create_llm_client(timeout: float | None = None, *, thinking: bool = True) ->
             reasoning_split=False,
             timeout=timeout,
         )
+        # 这个分支此前不看 thinking：汇总层传 thinking=False 也照样带着思考跑
+        # （37 号 P2）。网关不认 thinking 参数的部署（纯思考模型 / 老模型）把它关掉。
+        if not thinking and settings.volcengine_disable_thinking:
+            return _disable_thinking(client, api_key=settings.volcengine_api_key, timeout=timeout)
+        return client
 
     if settings.llm_provider == "deepseek":
         client = LLMClient(
