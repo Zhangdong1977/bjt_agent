@@ -1,20 +1,27 @@
-"""TPM 令牌桶单测（doc 33 号 4.2.1）。纯单测：假 Redis + 假时钟，不连真实 Redis/PG。
+"""TPM 令牌桶单测（doc 33 号 4.2.1 + 2026-12-03 FIFO 防饿死修复）。纯单测：假 Redis + 假时钟，不连真实 Redis/PG。
 
 假 Redis 用字典实现（含 ZSET），``eval`` 按脚本原文分派到等价的 Python 实现，语义与生产
-Lua 一致（脚本见 llm_rate_limiter._reserve_lua；假实现对脚本原文做相等比对，
-生产脚本一改、假实现立刻失败，防止两者悄悄分叉）。测试桩直接继承生产的 ``_TokenBucket``，
-只把 ``_get_redis`` 换成假 Redis——``try_reserve`` 走的是生产代码。
+Lua 一致（脚本见 llm_rate_limiter._reserve_lua / _cancel_waiter_lua；假实现对脚本原文做
+相等比对，生产脚本一改、假实现立刻失败，防止两者悄悄分叉）。测试桩直接继承生产的
+``_TokenBucket``，只把 ``_get_redis`` 换成假 Redis——``try_reserve`` / ``cancel_waiter``
+走的是生产代码。
 
-2026-11-29 补：除了「安全」（任意 60s 窗口放行量 ≤ 预算），还必须有「活性」——低于预算的
-稳定消费者不能被限流。第一版实现把上一分钟与本分钟的用量之和跟预算比（两分钟共用一分钟
-预算），安全性质全过，却在预发布把单个审查任务每分钟卡住 45 秒。
+覆盖维度：
+- 安全：任意 60s 窗口放行量 ≤ 预算；
+- 活性：低于预算的稳定消费者不能被限流（2026-11-29 回归）；
+- 公平与防饿死：大上下文请求在持续小请求冲击下不能被饿死（2026-12-02 线上事故回归）；
+- 租约与自愈：强杀 worker 遗留的死队首在租约过期后自动摘除，不死锁；超时/取消立即退队；
+- 上游集成：BidReviewAgent 传入长排队预算 + cancel_event + 心跳回调；MasterAgent 耗尽重试保留真实错误。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import random
-import time
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -53,7 +60,7 @@ class FakeClock:
 
 
 class FakeRedis:
-    """字典版 Redis：只实现令牌桶 / 锁用到的方法。"""
+    """字典版 Redis：只实现令牌桶 / FIFO 队列用到的方法。"""
 
     def __init__(self, clock: FakeClock):
         self.clock = clock
@@ -61,6 +68,7 @@ class FakeRedis:
         self.expires: dict[str, float] = {}
         self.fail_next = False
         self.eval_calls = 0
+        self.last_eval_args: tuple | None = None
         self.zsets: dict[str, dict[str, float]] = {}     # key -> {member: score}
 
     def _alive(self, key: str) -> bool:
@@ -86,19 +94,14 @@ class FakeRedis:
                 n += 1
             self.store.pop(key, None)
             self.expires.pop(key, None)
+            self.zsets.pop(key, None)
         return n
 
-    def incrby(self, key: str, amount: int) -> int:
-        if not self._alive(key):
-            self.store[key] = "0"
-        value = int(self.store[key]) + amount
-        self.store[key] = str(value)
-        return value
-
     def expire(self, key: str, ttl: int) -> None:
-        self.expires[key] = self.clock.time() + ttl
+        if key in self.store:
+            self.expires[key] = self.clock.time() + ttl
 
-    # ---- ZSET（滑动窗口用的那一个 key）----
+    # ---- ZSET（滑动窗口 / FIFO 队列 / 等待者心跳）----
     def _z(self, key: str) -> dict[str, float]:
         """活着的 ZSET（过期即视为空，不新建）；key 不存在时返回空 dict（调用方不要写入）。"""
         if not self._alive(key):
@@ -119,14 +122,34 @@ class FakeRedis:
         (lo_v, lo_x), (hi_v, hi_x) = bound(lo), bound(hi)
         return (score > lo_v if lo_x else score >= lo_v) and (score < hi_v if hi_x else score <= hi_v)
 
-    def zadd(self, key: str, score: float, *members: str) -> int:
+    def zadd(self, key: str, score: float, *members: str, nx: bool = False) -> int:
         if not self._alive(key):
             self.store[key] = "ZSET"
             self.expires[key] = float("inf")
             self.zsets[key] = {}
+        added = 0
         for m in members:
+            if nx and m in self.zsets[key]:
+                continue
             self.zsets[key][m] = float(score)
-        return len(members)
+            added += 1
+        return added
+
+    def zrem(self, key: str, *members: str) -> int:
+        z = self._z(key)
+        removed = 0
+        for m in members:
+            if m in z:
+                z.pop(m, None)
+                removed += 1
+        return removed
+
+    def zscore(self, key: str, member: str) -> float | None:
+        return self._z(key).get(member)
+
+    def zrangebyscore(self, key: str, lo: str, hi: str) -> list[str]:
+        items = sorted(self._z(key).items(), key=lambda kv: (kv[1], kv[0]))
+        return [m for m, s in items if self._in_score(s, lo, hi)]
 
     def zremrangebyscore(self, key: str, lo: str, hi: str) -> int:
         z = self._z(key)
@@ -142,19 +165,72 @@ class FakeRedis:
 
     def eval(self, script: str, numkeys: int, *args):
         self.eval_calls += 1
+        self.last_eval_args = args
         if "redis.call('GET', KEYS[1]) == ARGV[1]" in script:
             (key, token) = args[:2]
             return self.delete(key) if self.get(key) == token else 0
-        if script.strip() == limiter_mod._reserve_lua.strip():
-            key, need, budget, now_ms, window_ms, ttl, member = args
-            need, budget, now_ms, window_ms, ttl = (int(x) for x in (need, budget, now_ms, window_ms, ttl))
-            self.zremrangebyscore(key, "-inf", f"({now_ms - window_ms}")     # 开区间：严格早于 now-60s 的才释放
-            total = sum(int(m.rsplit(":", 1)[1]) for m in self.zrange(key, 0, -1))
-            if need <= budget and total + need > budget:
-                return 0
-            self.zadd(key, now_ms, member)
-            self.expire(key, ttl)
+        if script.strip() == limiter_mod._cancel_waiter_lua.strip():
+            queue_key, seen_key, waiter_id = args
+            self.zrem(queue_key, waiter_id)
+            self.zrem(seen_key, waiter_id)
             return 1
+        if script.strip() == limiter_mod._reserve_lua.strip():
+            (
+                win_key, queue_key, seen_key,
+                need, budget, window_ms, ttl, unique_id, waiter_id, waiter_ttl_ms, now_ms_arg,
+            ) = args
+            need, budget, window_ms, ttl, waiter_ttl_ms = (
+                int(x) for x in (need, budget, window_ms, ttl, waiter_ttl_ms)
+            )
+            if now_ms_arg not in ("", None):
+                now_ms = int(float(now_ms_arg))
+            else:
+                # 等价于 Lua 内的 redis.call('TIME')
+                now_ms = int(self.clock.time() * 1000)
+
+            self.zremrangebyscore(win_key, "-inf", f"({now_ms - window_ms}")
+            stale_cutoff = f"({now_ms - waiter_ttl_ms}"
+            stale = self.zrangebyscore(seen_key, "-inf", stale_cutoff)
+            for wid in stale:
+                self.zrem(queue_key, wid)
+            if stale:
+                self.zremrangebyscore(seen_key, "-inf", stale_cutoff)
+
+            while True:
+                head_check = self.zrange(queue_key, 0, 0)
+                if not head_check:
+                    break
+                if self.zscore(seen_key, head_check[0]) is not None:
+                    break
+                self.zrem(queue_key, head_check[0])
+
+            total = sum(int(m.rsplit(":", 1)[1]) for m in self.zrange(win_key, 0, -1))
+            if need > budget:
+                if waiter_id:
+                    self.zrem(queue_key, waiter_id)
+                    self.zrem(seen_key, waiter_id)
+                member = f"{now_ms}:{unique_id}:{need}"
+                self.zadd(win_key, now_ms, member)
+                self.expire(win_key, ttl)
+                return 1
+
+            head = self.zrange(queue_key, 0, 0)
+            can_take_turn = (len(head) == 0) or (waiter_id != "" and head[0] == waiter_id)
+            if can_take_turn and (total + need <= budget):
+                if waiter_id:
+                    self.zrem(queue_key, waiter_id)
+                    self.zrem(seen_key, waiter_id)
+                member = f"{now_ms}:{unique_id}:{need}"
+                self.zadd(win_key, now_ms, member)
+                self.expire(win_key, ttl)
+                return 1
+
+            if waiter_id:
+                self.zadd(queue_key, now_ms, waiter_id, nx=True)
+                self.zadd(seen_key, now_ms, waiter_id)
+                self.expire(queue_key, ttl)
+                self.expire(seen_key, ttl)
+            return 0
         raise AssertionError(f"unexpected lua script: {script[:60]}")
 
 
@@ -163,10 +239,20 @@ def _window_tokens(redis: FakeRedis) -> int:
     return sum(int(m.rsplit(":", 1)[1]) for m in redis.zrange(limiter_mod._window_key, 0, -1))
 
 
+def _queued_waiters(redis: FakeRedis) -> list[str]:
+    q_key, _ = limiter_mod._wait_queue_keys()
+    return redis.zrange(q_key, 0, -1)
+
+
+def _seen_waiters(redis: FakeRedis) -> list[str]:
+    _, s_key = limiter_mod._wait_queue_keys()
+    return redis.zrange(s_key, 0, -1)
+
+
 class _BucketStub(limiter_mod._TokenBucket):
     """生产的 ``_TokenBucket``，只把 ``_get_redis`` 换成假 Redis（``raise_exc`` 模拟 Redis 故障）。
 
-    ``try_reserve`` 不在这里重写——它就是生产代码。
+    ``try_reserve`` 与 ``cancel_waiter`` 不在这里重写——它们就是生产代码。
     """
 
     def __init__(self, redis: FakeRedis | None, *, raise_exc: Exception | None = None):
@@ -195,6 +281,8 @@ def env(monkeypatch):
     monkeypatch.setattr(limiter_mod, "_tpm_budget", 10_000)
     monkeypatch.setattr(limiter_mod, "_warned_redis_down", False)
     monkeypatch.setattr(limiter_mod, "_poll_seconds", (0.25, 0.5))
+    monkeypatch.setattr(limiter_mod, "_waiter_ttl_seconds", 15.0)
+    monkeypatch.setattr(limiter_mod, "_wait_tick_interval_seconds", 30.0)
     monkeypatch.setattr(limiter_mod, "_limiter", _BucketStub(redis))
     return clock, redis
 
@@ -206,8 +294,10 @@ def _completed(value):
 
 
 class _Msg:
-    def __init__(self, role: str, content, tool_calls=None):
-        self.role, self.content, self.tool_calls = role, content, tool_calls
+    def __init__(self, role: str, content, tool_calls=None, tool_call_id=None):
+        self.role, self.content, self.tool_calls, self.tool_call_id = (
+            role, content, tool_calls, tool_call_id,
+        )
 
 
 async def _settle() -> None:
@@ -260,6 +350,7 @@ class TestReserve:
             pass
         assert redis.eval_calls == 1
         assert clock.sleeps == []
+        assert _queued_waiters(redis) == []
 
     async def test_same_minute_over_budget_waits(self, env):
         clock, redis = env
@@ -270,9 +361,12 @@ class TestReserve:
         await _settle()
         assert not pending.done()
         assert clock.sleeps, "预算不足时应等待"
+        assert len(_queued_waiters(redis)) == 1
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
+        assert _queued_waiters(redis) == [], "取消后应立即退队"
+        assert _seen_waiters(redis) == []
 
     async def test_waiter_proceeds_once_window_slides(self, env):
         clock, redis = env
@@ -285,6 +379,7 @@ class TestReserve:
         clock.now += 61
         await asyncio.wait_for(waiter, timeout=5)
         assert waiter.result() == 1_000
+        assert _queued_waiters(redis) == []
 
     async def test_exhausted_minute_then_timeout(self, env):
         clock, redis = env
@@ -295,8 +390,20 @@ class TestReserve:
                 pass
         assert "timed out" in str(excinfo.value)
         assert len(clock.sleeps) >= 2, "应轮询等待而非一次睡满"
-        # 没有写入任何 token（窗口满时不扣减）
+        # 没有写入任何 token（窗口满时不扣减），且等待者已退队
         assert _window_tokens(redis) == 10_000
+        assert _queued_waiters(redis) == []
+        assert _seen_waiters(redis) == []
+
+    async def test_zero_timeout_still_cleans_waiter_immediately(self, env):
+        clock, redis = env
+        async with acquire_llm_rate_limit(estimated_tokens=10_000):
+            pass
+        with pytest.raises(LLMRateLimitError):
+            async with acquire_llm_rate_limit(estimated_tokens=500, timeout=0.0):
+                pass
+        assert _queued_waiters(redis) == []
+        assert _seen_waiters(redis) == []
 
     async def test_default_estimate_charged_when_omitted(self, env):
         clock, redis = env
@@ -364,6 +471,192 @@ class TestReserve:
         assert sum(admitted) <= limiter_mod._tpm_budget
         assert sum(admitted) == 10_000  # 恰好 20 个放行（整数倍），其余超时
         assert admitted.count(0) == 30
+        assert _queued_waiters(redis) == [], "全部超时后队列应清空"
+
+    def test_production_try_reserve_passes_empty_now_for_redis_time(self, env):
+        """不传 now 时 ARGV[8] 必须为空串，让 Lua 调用 Redis 服务端 TIME 避免多节点时钟漂移。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        assert limiter.try_reserve(500) is True
+        assert redis.last_eval_args is not None
+        assert redis.last_eval_args[-1] == ""
+
+
+# ---------------------------------------------------------------------------
+# FIFO 公平 / 防饿死 / 死队首自愈 / 取消与心跳（2026-12-02 事故回归）
+# ---------------------------------------------------------------------------
+class TestFifoFairness:
+    def test_large_request_not_starved_by_continuous_small_requests(self, env):
+        """直接复现 2026-12-02 线上事故：大请求（4k）等待窗口释放时，持续涌入的小请求（500）
+        不能插队把释放出来的额度抢光，大请求必须在 1 个窗口（≤60s）内拿到额度。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        t0 = clock.now
+        # 先在 0..54s 均匀占满 10k 窗口（每 6s 一笔 1k）
+        for i in range(10):
+            assert limiter.try_reserve(1_000, now=t0 + 6 * i) is True
+
+        # t0 + 55s：大请求（4k）到达，窗口满 → 入队成为队首
+        large_id = "waiter-large"
+        assert limiter.try_reserve(4_000, now=t0 + 55.0, waiter_id=large_id) is False
+        assert _queued_waiters(redis) == [large_id]
+
+        # t0 + 56s .. t0 + 89s：旧预留陆续滑出；同时每 1s 来一个新的小请求（500）企图抢额度
+        large_admitted_at: float | None = None
+        small_admitted_before_large = 0
+        for step in range(1, 35):
+            now = t0 + 55.0 + step * 1.0
+            small_id = f"waiter-small-{step}"
+            if limiter.try_reserve(500, now=now, waiter_id=small_id):
+                if large_admitted_at is None:
+                    small_admitted_before_large += 1
+            else:
+                limiter.cancel_waiter(small_id)
+
+            if large_admitted_at is None and limiter.try_reserve(4_000, now=now, waiter_id=large_id):
+                large_admitted_at = now
+                break
+
+        assert small_admitted_before_large == 0, "大请求在队首等待时，小请求不得插队"
+        assert large_admitted_at is not None, "大请求应顺利获得额度而非饿死"
+        # 需 4 笔 1k 滑出（t0+0,6,12,18 → t0+78.1s 释放第 4 笔），等待时间约 24s << 60s
+        assert large_admitted_at - (t0 + 55.0) <= 30.0
+
+    def test_fifo_preserves_arrival_order_among_waiters(self, env):
+        """多个等待者按首次入队顺序依次放行，不会因后续轮询重置入队时间。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        t0 = clock.now
+        # 先填满窗口
+        assert limiter.try_reserve(10_000, now=t0) is True
+
+        # w1、w2、w3 依次在 t+1, t+2, t+3 入队
+        assert limiter.try_reserve(3_000, now=t0 + 1, waiter_id="w1") is False
+        assert limiter.try_reserve(3_000, now=t0 + 2, waiter_id="w2") is False
+        assert limiter.try_reserve(3_000, now=t0 + 3, waiter_id="w3") is False
+        assert _queued_waiters(redis) == ["w1", "w2", "w3"]
+
+        # 持续轮询续租（每 10s 续一次，确保租约不超时），顺序不能变
+        for offset in (10, 20, 30, 40, 50, 58):
+            assert limiter.try_reserve(3_000, now=t0 + offset, waiter_id="w3") is False
+            assert limiter.try_reserve(3_000, now=t0 + offset, waiter_id="w2") is False
+            assert limiter.try_reserve(3_000, now=t0 + offset, waiter_id="w1") is False
+            assert _queued_waiters(redis) == ["w1", "w2", "w3"]
+
+        # t+61 窗口滑空：w2、w3 先轮询也必须让位于队首 w1
+        assert limiter.try_reserve(3_000, now=t0 + 61, waiter_id="w2") is False
+        assert limiter.try_reserve(3_000, now=t0 + 61, waiter_id="w3") is False
+        assert limiter.try_reserve(3_000, now=t0 + 61, waiter_id="w1") is True
+        # w1 放行后轮到 w2，w3 仍不能抢在 w2 前
+        assert limiter.try_reserve(3_000, now=t0 + 61.1, waiter_id="w3") is False
+        assert limiter.try_reserve(3_000, now=t0 + 61.1, waiter_id="w2") is True
+        assert limiter.try_reserve(3_000, now=t0 + 61.2, waiter_id="w3") is True
+        assert _queued_waiters(redis) == []
+
+    def test_dead_waiter_auto_evicted_after_lease_ttl(self, env):
+        """队首 worker 被强杀未调用 cancel_waiter：超过租约 TTL 后自动摘除，不死锁。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        t0 = clock.now
+        assert limiter.try_reserve(9_000, now=t0) is True
+        # 队首入队（要 4k，窗口剩 1k）后“崩溃”，不再轮询
+        assert limiter.try_reserve(4_000, now=t0 + 1, waiter_id="dead-worker") is False
+        # t+5（未过 15s 租约）：活请求被队首挡住
+        assert limiter.try_reserve(500, now=t0 + 5, waiter_id="alive-worker") is False
+        # t+17（已过 15s 租约）：dead-worker 自动摘除，alive-worker 升为队首且 9000+500<=10000 立即放行
+        assert limiter.try_reserve(500, now=t0 + 17, waiter_id="alive-worker") is True
+        assert _queued_waiters(redis) == []
+        assert _seen_waiters(redis) == []
+
+    def test_orphan_head_without_seen_entry_is_self_healed(self, env):
+        """防御性自愈：queue 中残留无对应 seen 记录的孤儿队首时自动清理。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        q_key, _ = limiter_mod._wait_queue_keys()
+        redis.zadd(q_key, clock.now * 1000, "orphan-id")
+        assert limiter.try_reserve(1_000, now=clock.now + 1, waiter_id="real-id") is True
+        assert _queued_waiters(redis) == []
+
+    async def test_cancel_event_aborts_wait_promptly_and_cleans_queue(self, env):
+        """等待期间 cancel_event 被置位 → 立即抛 CancelledError 并退队，不死等到 timeout。"""
+        clock, redis = env
+        async with acquire_llm_rate_limit(estimated_tokens=10_000):
+            pass
+
+        cancel_event = asyncio.Event()
+
+        async def _waiter():
+            async with acquire_llm_rate_limit(
+                estimated_tokens=1_000, timeout=300.0, cancel_event=cancel_event
+            ):
+                return "admitted"
+
+        task = asyncio.ensure_future(_waiter())
+        await _settle()
+        assert not task.done()
+        assert len(_queued_waiters(redis)) == 1
+
+        cancel_event.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        assert _queued_waiters(redis) == []
+        assert _seen_waiters(redis) == []
+        assert clock.now - 1_700_000_000.0 < 30.0, "应迅速退出，不能等到 300s 超时"
+
+    async def test_on_wait_tick_invoked_periodically_and_errors_swallowed(self, env, monkeypatch):
+        """长排队期间定期调用 on_wait_tick 刷新心跳，且回调偶发异常不中断排队。"""
+        clock, redis = env
+        monkeypatch.setattr(limiter_mod, "_wait_tick_interval_seconds", 10.0)
+        async with acquire_llm_rate_limit(estimated_tokens=10_000):
+            pass
+
+        ticks = 0
+
+        async def _tick():
+            nonlocal ticks
+            ticks += 1
+            if ticks == 1:
+                raise RuntimeError("transient db blip")
+
+        # 排队 65s：前 60s 窗口满，期间应至少触发 5 次心跳回调，第 61s 窗口滑出后顺利放行
+        async with acquire_llm_rate_limit(
+            estimated_tokens=2_000, timeout=120.0, on_wait_tick=_tick
+        ):
+            pass
+        assert ticks >= 5
+
+    async def test_async_concurrent_large_and_small_waiters_zero_starvation(self, env):
+        """并发混合负载端到端：2 个大请求（4k）+ 15 个小请求（500）同时争抢 10k 预算，
+        全部按 FIFO 顺利放行（0 超时、0 饿死），任意 60s 窗口不超预算，结束后队列清空。"""
+        clock, redis = env
+        admitted: list[tuple[float, int, str]] = []
+
+        # 先占满 9k，迫使后续大小请求全部进入排队竞争
+        async with acquire_llm_rate_limit(estimated_tokens=9_000):
+            admitted.append((clock.now, 9_000, "seed"))
+
+        async def _run_req(name: str, tokens: int):
+            async with acquire_llm_rate_limit(estimated_tokens=tokens, timeout=240.0):
+                admitted.append((clock.now, tokens, name))
+
+        tasks = [
+            asyncio.ensure_future(_run_req("large-1", 4_000)),
+            asyncio.ensure_future(_run_req("large-2", 4_000)),
+            *[asyncio.ensure_future(_run_req(f"small-{i}", 500)) for i in range(15)],
+        ]
+        # 注意：env 把 time.monotonic 换成了假时钟，asyncio.wait_for 会按假时钟计时，此处直接 gather
+        await asyncio.gather(*tasks)
+
+        names = [name for _, _, name in admitted]
+        assert "large-1" in names and "large-2" in names
+        assert names[1] == "large-1", f"large-1 应排在所有小请求之前放行，实际顺序：{names[:6]}"
+        assert names[2] == "large-2", f"large-2 应紧随 large-1 放行，实际顺序：{names[:6]}"
+        assert len(admitted) == 1 + 2 + 15
+        assert _queued_waiters(redis) == []
+        assert _seen_waiters(redis) == []
+        for t_i, _, _ in admitted:
+            w_sum = sum(tok for (t, tok, _) in admitted if t_i <= t < t_i + 60.0)
+            assert w_sum <= limiter_mod._tpm_budget, f"@{t_i:.1f}: window sum {w_sum} > budget"
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +770,110 @@ class TestProperties:
         finally:
             limiter_mod._tpm_budget = original_budget
         assert admitted <= budget
+
+
+# ---------------------------------------------------------------------------
+# 上游调用方集成（BidReviewAgent & MasterAgent）
+# ---------------------------------------------------------------------------
+class TestCallerIntegration:
+    async def test_bid_review_agent_passes_wait_timeout_cancel_and_heartbeat(self, monkeypatch):
+        """BidReviewAgent 包装层向限流器传配置超时、cancel_event 和心跳回调，且不将限流误计为 429。"""
+        from backend.agent.bid_review_agent import BidReviewAgent
+
+        captured: dict = {}
+
+        class _SpyLimiter:
+            def __init__(self, timeout=None, *, estimated_tokens=None, cancel_event=None, on_wait_tick=None):
+                captured.update(
+                    timeout=timeout,
+                    estimated_tokens=estimated_tokens,
+                    cancel_event=cancel_event,
+                    on_wait_tick=on_wait_tick,
+                )
+
+            async def __aenter__(self):
+                raise LLMRateLimitError("LLM rate limit: timed out after 360s")
+
+            async def __aexit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(limiter_mod, "acquire_llm_rate_limit", _SpyLimiter)
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8") as f:
+            f.write("# Test Rule\n检查规则")
+            rule_path = f.name
+
+        try:
+            agent = BidReviewAgent(
+                project_id="proj_1",
+                tender_doc_path="/tmp/t.md",
+                bid_doc_path="/tmp/b.md",
+                user_id="user_1",
+                rule_doc_path=rule_path,
+                max_steps=5,
+            )
+            agent.llm_client = SimpleNamespace(generate=AsyncMock())
+            recorded_429 = []
+            agent._record_llm_429 = lambda *a, **kw: recorded_429.append((a, kw))
+            agent._wrap_llm_generate()
+
+            with pytest.raises(LLMRateLimitError):
+                await agent.llm_client.generate(messages=[_Msg("user", "测试内容")])
+
+            assert captured["timeout"] == limiter_mod.get_settings().llm_rate_limit_wait_timeout
+            assert captured["cancel_event"] is agent.cancel_event
+            assert captured["on_wait_tick"] == agent._update_heartbeat
+            assert recorded_429 == [], "本地 TPM 排队耗尽不应误计为上游 429"
+        finally:
+            os.unlink(rule_path)
+
+    async def test_master_agent_preserves_last_error_on_max_retries_exceeded(self, monkeypatch):
+        """异常重试耗尽后，todo.error_message 保留最后一次真实错误原因，且保持 Max retries exceeded 前缀。"""
+        from backend.agent.master.master_agent import MasterAgent
+        import backend.agent.master.master_agent as master_mod
+
+        class _FakeExecutor:
+            def __init__(self, **kwargs):
+                pass
+
+            async def execute(self):
+                return {
+                    "success": False,
+                    "error": "LLM rate limit: timed out after 360s waiting for 120000 tokens",
+                    "findings": [],
+                    "brain_capacity": 12.5,
+                }
+
+        monkeypatch.setattr(master_mod, "SubAgentExecutor", _FakeExecutor)
+
+        status_updates: list[dict] = []
+
+        class _FakeTodoService:
+            async def update_todo_status(self, todo_id, status, **kwargs):
+                status_updates.append({"todo_id": todo_id, "status": status, **kwargs})
+
+            async def reset_todo_for_retry(self, todo_id, retry_count):
+                pass
+
+        agent = MasterAgent(
+            project_id="proj_1",
+            rule_library_path="/rules",
+            tender_docs=[("t.md", "/tmp/t.md")],
+            bid_docs=[("b.md", "/tmp/b.md")],
+            user_id="user_1",
+            max_retries=0,  # 首轮即耗尽重试，直接走失败写库分支
+        )
+        todo = SimpleNamespace(
+            id="todo_d001",
+            project_id="proj_1",
+            rule_doc_path="/rules/D001.md",
+            rule_doc_name="D001_业绩得分检查.md",
+        )
+        res = await agent._run_single_sub_agent(todo, _FakeTodoService())
+        assert res["success"] is False
+        assert res["error"].startswith("Max retries exceeded: LLM rate limit:")
+        assert status_updates[-1]["status"] == "failed"
+        assert status_updates[-1]["error_message"].startswith("Max retries exceeded: LLM rate limit:")
 
 
 async def _acquire(tokens: int, *, timeout: float) -> int:

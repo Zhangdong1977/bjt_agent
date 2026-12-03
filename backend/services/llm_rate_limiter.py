@@ -16,16 +16,27 @@ failing with 429 deep inside the provider.
 Design:
 
 - **Sliding window, 60 s** — one Redis ZSET (``llm_tpm:window``) holds one entry
-  per reservation, scored by the time it was made; the window usage is the sum
-  of the entries no older than 60 s. Entries age out exactly 60 s after they
-  were made, so capacity reappears continuously.
+  per reservation, scored by the Redis server timestamp when it was made; the
+  window usage is the sum of the entries no older than 60 s. Entries age out
+  exactly 60 s after they were made, so capacity reappears continuously.
   (2026-11-29 fix: the first version summed a *current-minute* key and a
-  *previous-minute* key against the same budget. That is a two-minute window
-  with a one-minute budget — half the intended throughput — and because the
-  previous-minute term is constant within a minute, every caller that hit the
-  limit stalled until the next minute boundary. On pre-release a *single*
-  review task was throttled in nearly every minute: both sub-agents ran for
-  10–30 s and then waited ~45 s for ``:00``.)
+  *previous-minute* key against the same budget — effectively a 2-minute window
+  with a 1-minute budget.)
+- **FIFO head-of-line fairness with waiter lease** (2026-12-03 fix):
+  Without a queue, a large-context prompt (e.g. 110k–155k tokens) waiting for
+  room is perpetually starved by smaller prompts (10k–50k) that grab every
+  freed chunk of the 60 s window; on 2026-12-02 that caused 90 s wait timeouts
+  which killed multi-step review sub-agents and triggered full restarts that
+  flooded even more small prompts (positive-feedback livelock).
+  Now waiting callers register in ``<window_key>:queue`` (FIFO arrival order)
+  and refresh a short lease in ``<window_key>:seen`` on every poll. While a
+  waiter is at the head of the queue, later arrivals cannot jump ahead of it,
+  so the head drains within at most one 60 s window. Explicit cancellation /
+  timeout removes the waiter immediately; crashed workers (SIGKILL) are
+  auto-evicted after ``_waiter_ttl_seconds`` so the queue can never deadlock.
+- **Redis server clock (``TIME``)** (2026-12-03 fix): production workers run on
+  separate nodes with multi-second clock skew; using Redis ``TIME`` inside Lua
+  gives every worker one authoritative timeline.
 - **No release.** Reservations are not returned when a call finishes — the
   provider bills the prompt tokens that were *sent*, so charging them to the
   minute is the correct accounting. ``release()`` is kept as a no-op in case any
@@ -39,9 +50,11 @@ Public surface (names unchanged — existing callers need no edits)::
     async with acquire_llm_rate_limit(estimated_tokens=n)    # caller knows the prompt
 
 ``estimated_tokens`` is optional; when omitted a conservative default is
-charged. ``LLMRateLimitError`` is raised only when capacity never appeared
-within the wait limit — the request was **never sent**, so it is not a model
-timeout.
+charged. Optional ``cancel_event`` lets waiting callers abort immediately on
+task cancellation, and ``on_wait_tick`` lets long-running callers refresh their
+heartbeat while waiting in the queue. ``LLMRateLimitError`` is raised only when
+capacity never appeared within the wait limit — the request was **never sent**,
+so it is not a model timeout.
 """
 
 import asyncio
@@ -50,6 +63,7 @@ import os
 import random
 import time
 import uuid
+from typing import Awaitable, Callable
 
 from backend.config import get_settings
 
@@ -65,14 +79,10 @@ logger = logging.getLogger(__name__)
 # pre-release traffic: the two keys share the account quota).
 #
 # 800k, not the 600k suggested in doc 33: the limiter charges an *estimate* that
-# runs ~0.87x of the billed tokens (pre-release, task f932acb2: estimate 94k vs
-# 100–105k billed), so 800k estimated ≈ 920k billed. Production (no limiter)
-# peaked at 955k billed tokens in a minute on 2026-11-29 with three concurrent
-# reviews and no 429; a single task peaks around 500k. With 800k a single task
-# is never throttled, normal peaks are untouched, and only demand that would
-# reach the provider ceiling waits. At 600k those same peaks lose ~30% of their
-# throughput, which fails doc 33's own acceptance criteria (throughput and
-# single-task latency unchanged). Override with LLM_TPM_BUDGET.
+# runs ~0.87x–1.17x of billed tokens depending on Chinese vs Markdown/ASCII mix.
+# With FIFO fairness and 800k budget, normal demand passes immediately while
+# concurrent bursts queue smoothly in arrival order without hitting 1M 429s.
+# Override with LLM_TPM_BUDGET.
 _tpm_budget = max(1, int(os.getenv("LLM_TPM_BUDGET", "800000")))
 
 # Charged when the caller gives no estimate (~a 12k-char Chinese prompt plus
@@ -90,41 +100,130 @@ _chars_per_token = 1.6
 _poll_seconds = (0.25, 0.6)
 _min_wait_cap_seconds = 1.0
 
-# Sliding-window length, and the single Redis key that holds it (a ZSET).
+# Sliding-window length, and the single Redis key prefix that holds it.
 _window_seconds = max(1.0, float(os.getenv("LLM_TPM_WINDOW_SECONDS", "60")))
 _window_key = os.getenv("LLM_TPM_WINDOW_KEY", "llm_tpm:window")
 
-# The key must outlive the oldest entry that can still count (the window), with
-# margin; it is refreshed on every reservation and simply expires when idle.
+# Lease TTL for a queued waiter. Live waiters poll every 0.25–0.6s (>25x margin);
+# if a worker is SIGKILLed while at the head of the queue, other workers evict
+# its stale entry after this lease expires so the queue cannot deadlock.
+_waiter_ttl_seconds = max(3.0, float(os.getenv("LLM_TPM_WAITER_TTL_SECONDS", "15")))
+
+# Interval between periodic heartbeat/progress ticks while waiting in the queue.
+_wait_tick_interval_seconds = 30.0
+
+# Keys must outlive the oldest entry that can still count (the window), with
+# margin; refreshed on every reservation/wait and expire automatically when idle.
 _key_ttl_seconds = 120
 
 _warned_redis_down = False
 
-# KEYS[1]=the window ZSET
-# ARGV[1]=tokens, ARGV[2]=budget, ARGV[3]=now_ms, ARGV[4]=window_ms, ARGV[5]=ttl, ARGV[6]=member
-# Each entry is "<now_ms>:<unique>:<tokens>" scored at now_ms.
-# Returns 1 if reserved, 0 if the last ARGV[4] ms already hold too much (nothing written).
+
+def _wait_queue_keys() -> tuple[str, str]:
+    """Derive the FIFO queue and waiter-heartbeat keys from ``_window_key``."""
+    return f"{_window_key}:queue", f"{_window_key}:seen"
+
+
+# KEYS[1]=window ZSET (admitted reservations)
+# KEYS[2]=queue ZSET  (FIFO arrival order: score = first enqueue ms, member = waiter_id)
+# KEYS[3]=seen ZSET   (waiter heartbeat lease: score = last poll ms, member = waiter_id)
+# ARGV[1]=tokens, ARGV[2]=budget, ARGV[3]=window_ms, ARGV[4]=ttl,
+# ARGV[5]=unique_id, ARGV[6]=waiter_id ('' for one-shot try_reserve),
+# ARGV[7]=waiter_ttl_ms, ARGV[8]=now_ms_override ('' -> Redis TIME)
+#
+# Each reservation member is "<now_ms>:<unique_id>:<tokens>" scored at now_ms.
+# Returns 1 if reserved, 0 if capacity is not yet available (or another waiter
+# is ahead in the FIFO queue).
 # A single request larger than the whole budget is always let through (it could
 # never be sent otherwise) and is still charged, so the rest of its window
 # waits — the provider would reject those anyway.
 _reserve_lua = """
-local now_ms = math.floor(tonumber(ARGV[3]))
-local window_ms = tonumber(ARGV[4])
 local need = tonumber(ARGV[1])
 local budget = tonumber(ARGV[2])
+local window_ms = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local unique_id = ARGV[5]
+local waiter_id = ARGV[6]
+local waiter_ttl_ms = tonumber(ARGV[7])
+local now_ms
+if ARGV[8] and ARGV[8] ~= '' then
+  now_ms = math.floor(tonumber(ARGV[8]))
+else
+  local t = redis.call('TIME')
+  now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+end
+
 -- 丢掉已经滑出窗口的预留：窗口是 (now - window, now]，严格早于 now - window 的才释放。
 -- 不含端点是保守方向——按毫秒取整后，"差 1ms 才满 60s" 的预留不会被提前释放（任意 60s 内的放行量才守得住上限）。
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', '(' .. tostring(math.floor(now_ms - window_ms)))
+
+-- 清理已失联的等待者（worker 被强杀未来得及退队），防止死等阻塞队首。
+local stale_cutoff = '(' .. tostring(math.floor(now_ms - waiter_ttl_ms))
+local stale = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', stale_cutoff)
+for _, id in ipairs(stale) do
+  redis.call('ZREM', KEYS[2], id)
+end
+if #stale > 0 then
+  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', stale_cutoff)
+end
+
+-- 防御性自愈：若 queue 队首在 seen 中无记录（例如外部删 key），自动摘除。
+while true do
+  local head_check = redis.call('ZRANGE', KEYS[2], '0', '0')
+  if #head_check == 0 then
+    break
+  end
+  if redis.call('ZSCORE', KEYS[3], head_check[1]) then
+    break
+  end
+  redis.call('ZREM', KEYS[2], head_check[1])
+end
+
 local total = 0
 local members = redis.call('ZRANGE', KEYS[1], '0', '-1')
 for _, m in ipairs(members) do
   total = total + tonumber(string.match(m, '^[^:]+:[^:]+:(%d+)$'))
 end
-if need <= budget and total + need > budget then
-  return 0
+
+if need > budget then
+  if waiter_id ~= '' then
+    redis.call('ZREM', KEYS[2], waiter_id)
+    redis.call('ZREM', KEYS[3], waiter_id)
+  end
+  local member = tostring(now_ms) .. ':' .. unique_id .. ':' .. tostring(need)
+  redis.call('ZADD', KEYS[1], now_ms, member)
+  redis.call('EXPIRE', KEYS[1], ttl)
+  return 1
 end
-redis.call('ZADD', KEYS[1], now_ms, ARGV[6])
-redis.call('EXPIRE', KEYS[1], ARGV[5])
+
+-- FIFO 公平：队列为空或自己是队首，且窗口容量足够时才放行，防止小请求持续插队饿死大请求。
+local head = redis.call('ZRANGE', KEYS[2], '0', '0')
+local can_take_turn = (#head == 0) or (waiter_id ~= '' and head[1] == waiter_id)
+if can_take_turn and (total + need <= budget) then
+  if waiter_id ~= '' then
+    redis.call('ZREM', KEYS[2], waiter_id)
+    redis.call('ZREM', KEYS[3], waiter_id)
+  end
+  local member = tostring(now_ms) .. ':' .. unique_id .. ':' .. tostring(need)
+  redis.call('ZADD', KEYS[1], now_ms, member)
+  redis.call('EXPIRE', KEYS[1], ttl)
+  return 1
+end
+
+-- 未放行：登记/续租排队（NX 保留首次入队时间戳以维持严格 FIFO 顺序）。
+if waiter_id ~= '' then
+  redis.call('ZADD', KEYS[2], 'NX', now_ms, waiter_id)
+  redis.call('ZADD', KEYS[3], now_ms, waiter_id)
+  redis.call('EXPIRE', KEYS[2], ttl)
+  redis.call('EXPIRE', KEYS[3], ttl)
+end
+return 0
+"""
+
+# KEYS[1]=queue ZSET, KEYS[2]=seen ZSET, ARGV[1]=waiter_id
+_cancel_waiter_lua = """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
 return 1
 """
 
@@ -202,20 +301,42 @@ class _TokenBucket:
             )
         return self._redis
 
-    def try_reserve(self, tokens: int, now: float | None = None) -> bool:
-        """Atomically reserve ``tokens`` if the last ``_window_seconds`` have room.
+    def try_reserve(
+        self,
+        tokens: int,
+        now: float | None = None,
+        *,
+        waiter_id: str = "",
+    ) -> bool:
+        """Atomically reserve ``tokens`` if it is this caller's turn and room exists.
 
-        Runs as a Lua script so prune-check-add is atomic across workers.
-        Returns ``False`` (and writes nothing) when the window is full. Raises on
-        Redis failure; the async wrapper decides how to degrade.
+        Runs as a Lua script so prune-queue-check-add is atomic across workers.
+        When ``now`` is ``None`` (production default), the Lua script uses Redis
+        server ``TIME`` so multi-node clock skew cannot affect window accounting.
+        Returns ``False`` when waiting is required. Raises on Redis failure;
+        the async wrapper decides how to degrade.
         """
-        now = time.time() if now is None else now
-        now_ms = int(now * 1000)
-        member = f"{now_ms}:{uuid.uuid4().hex[:12]}:{int(tokens)}"
+        queue_key, seen_key = _wait_queue_keys()
+        unique_id = uuid.uuid4().hex[:12]
+        now_ms_arg = "" if now is None else str(int(now * 1000))
         return bool(self._get_redis().eval(
-            _reserve_lua, 1, _window_key,
-            int(tokens), _tpm_budget, now_ms, int(_window_seconds * 1000), _key_ttl_seconds, member,
+            _reserve_lua, 3, _window_key, queue_key, seen_key,
+            int(tokens),
+            _tpm_budget,
+            int(_window_seconds * 1000),
+            _key_ttl_seconds,
+            unique_id,
+            waiter_id,
+            int(_waiter_ttl_seconds * 1000),
+            now_ms_arg,
         ))
+
+    def cancel_waiter(self, waiter_id: str) -> None:
+        """Immediately remove ``waiter_id`` from the FIFO queue on timeout/cancel."""
+        if not waiter_id:
+            return
+        queue_key, seen_key = _wait_queue_keys()
+        self._get_redis().eval(_cancel_waiter_lua, 2, queue_key, seen_key, waiter_id)
 
     def release(self) -> None:
         """No-op: reservations are not returned when a call finishes."""
@@ -237,9 +358,7 @@ def get_llm_rate_limiter() -> _TokenBucket:
 class LLMRateLimitError(Exception):
     """The TPM budget could not be obtained within the wait limit.
 
-    Not a model timeout: the request was never sent. Callers handle it as a
-    generic failure (``bid_review_agent._wrap_llm_generate`` only retries
-    ``TimeoutError``, so this is logged and re-raised once).
+    Not a model timeout: the request was never sent.
     """
 
 
@@ -253,64 +372,125 @@ class acquire_llm_rate_limit:
         async with acquire_llm_rate_limit(estimated_tokens=12_000):
             ...
 
-    Waits while the shared minute budget is exhausted, up to ``timeout``
-    seconds. ``timeout`` defaults to half of ``llm_call_timeout`` (the previous
-    default was a fixed 60 s). Raises :class:`LLMRateLimitError` if capacity
-    never appears. Redis failures let the call through.
+    Waits in FIFO arrival order while the shared minute budget is exhausted,
+    up to ``timeout`` seconds. ``timeout`` defaults to half of
+    ``llm_call_timeout``. Raises :class:`LLMRateLimitError` if capacity never
+    appears. If ``cancel_event`` is set while waiting, raises
+    :class:`asyncio.CancelledError` promptly and leaves the queue. Redis
+    failures let the call through (fail-open).
     """
 
-    def __init__(self, timeout: float | None = None, *, estimated_tokens: int | None = None):
+    def __init__(
+        self,
+        timeout: float | None = None,
+        *,
+        estimated_tokens: int | None = None,
+        cancel_event: asyncio.Event | None = None,
+        on_wait_tick: Callable[[], Awaitable[None]] | None = None,
+    ):
         if timeout is None:
             timeout = max(_min_wait_cap_seconds, float(get_settings().llm_call_timeout) / 2)
         self._timeout = float(timeout)
         self._tokens = (
             max(1, int(estimated_tokens)) if estimated_tokens else _tpm_default_estimate
         )
+        self._cancel_event = cancel_event
+        self._on_wait_tick = on_wait_tick
 
     async def __aenter__(self):
-        await reserve_llm_tokens(self._tokens, timeout=self._timeout)
+        await reserve_llm_tokens(
+            self._tokens,
+            timeout=self._timeout,
+            cancel_event=self._cancel_event,
+            on_wait_tick=self._on_wait_tick,
+        )
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         return False
 
 
-async def reserve_llm_tokens(tokens: int, timeout: float) -> None:
+async def reserve_llm_tokens(
+    tokens: int,
+    timeout: float,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    on_wait_tick: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     """Reserve ``tokens`` from the shared bucket, waiting up to ``timeout`` seconds."""
     limiter = get_llm_rate_limiter()
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
+    last_tick = started
+    waiter_id = uuid.uuid4().hex[:16]
     waited = False
-    while True:
-        try:
-            reserved = await _to_thread(limiter.try_reserve, tokens)
-        except Exception as exc:  # noqa: BLE001 — fail open, never block on Redis
-            _warn_redis_down(exc)
-            return
-        if reserved:
-            if tokens > _tpm_budget:
+    enqueued = False
+    reserved = False
+
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Task cancelled while waiting for LLM TPM capacity")
+
+            try:
+                reserved = await _to_thread(limiter.try_reserve, tokens, waiter_id=waiter_id)
+            except Exception as exc:  # noqa: BLE001 — fail open, never block on Redis
+                _warn_redis_down(exc)
+                reserved = True
+                return
+
+            if reserved:
+                if tokens > _tpm_budget:
+                    logger.warning(
+                        "[LLMRateLimiter] request estimate %d exceeds the whole TPM budget %d; "
+                        "sent unthrottled", tokens, _tpm_budget,
+                    )
+                if waited:
+                    waited_s = time.monotonic() - started
+                    logger.info(
+                        "[LLMRateLimiter] reserved %d tokens after waiting %.1fs for TPM capacity",
+                        tokens, waited_s,
+                    )
+                return
+
+            enqueued = True
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
+            if remaining <= 0:
+                raise LLMRateLimitError(
+                    f"LLM rate limit: timed out after {timeout:.0f}s waiting for {tokens} tokens "
+                    f"in the {_tpm_budget}/min budget"
+                )
+
+            if not waited:
+                waited = True
                 logger.warning(
-                    "[LLMRateLimiter] request estimate %d exceeds the whole TPM budget %d; "
-                    "sent unthrottled", tokens, _tpm_budget,
+                    "[LLMRateLimiter] TPM budget exhausted; waiting up to %.0fs for %d tokens",
+                    timeout, tokens,
                 )
-            if waited:
+            elif now_mono - last_tick >= _wait_tick_interval_seconds:
+                last_tick = now_mono
                 logger.info(
-                    "[LLMRateLimiter] reserved %d tokens after waiting for TPM capacity", tokens,
+                    "[LLMRateLimiter] still waiting for TPM capacity "
+                    "(elapsed=%.0fs/%.0fs, tokens=%d)",
+                    now_mono - started, timeout, tokens,
                 )
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise LLMRateLimitError(
-                f"LLM rate limit: timed out after {timeout:.0f}s waiting for {tokens} tokens "
-                f"in the {_tpm_budget}/min budget"
-            )
-        if not waited:
-            waited = True
-            logger.warning(
-                "[LLMRateLimiter] TPM budget exhausted; waiting up to %.0fs for %d tokens",
-                timeout, tokens,
-            )
-        # Randomised so workers polling the same full bucket do not sync up.
-        await _sleep(min(remaining, random.uniform(*_poll_seconds)))
+                if on_wait_tick is not None:
+                    try:
+                        await on_wait_tick()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 — heartbeat tick failure must not break wait
+                        logger.warning("[LLMRateLimiter] on_wait_tick failed: %s", exc)
+
+            # Randomised so workers polling the same full bucket do not sync up.
+            await _sleep(min(remaining, random.uniform(*_poll_seconds)))
+    finally:
+        if enqueued and not reserved:
+            try:
+                await _to_thread(limiter.cancel_waiter, waiter_id)
+            except Exception:  # noqa: BLE001 — lease TTL guarantees cleanup even if Redis fails
+                pass
 
 
 # Indirection for tests: they patch these two names instead of patching

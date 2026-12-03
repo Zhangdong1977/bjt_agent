@@ -356,18 +356,24 @@ class MasterAgent:
                         continue
                     else:
                         brain_cap = result.get('brain_capacity', 0.0)
+                        last_err = (result.get("error") or "").strip() if isinstance(result, dict) else ""
+                        final_err = (
+                            f"Max retries exceeded: {last_err[:300]}"
+                            if last_err
+                            else "Max retries exceeded"
+                        )
                         await task_todo_service.update_todo_status(
-                            todo.id, "failed", error_message="Max retries exceeded",
+                            todo.id, "failed", error_message=final_err,
                             brain_capacity=brain_cap, max_steps=sub_agent_max_steps,
                         )
                         self._send_event("sub_agent_failed", {
                             "todo_id": todo.id,
-                            "error": "Max retries exceeded",
+                            "error": final_err,
                             "brain_capacity": brain_cap,
                         })
                         return {
                             "success": False,
-                            "error": "Max retries exceeded",
+                            "error": final_err,
                             "brain_capacity": brain_cap,
                             "original_result": result,
                         }
