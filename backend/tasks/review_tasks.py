@@ -5,6 +5,8 @@ import json
 import logging
 from pathlib import Path
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from backend.celery_app import celery_app
 from backend.config import get_settings
 from backend.models import ReviewTask, ReviewResult, AgentStep
@@ -21,6 +23,25 @@ _review_redis_pool = None
 
 # Redis key prefix for task cancellation flags
 _CANCEL_KEY_PREFIX = "task:cancel:"
+
+
+def review_agent_total_timeout() -> int:
+    """审查主流程（master.run）的 asyncio 总超时（秒）.
+
+    取 agent_total_timeout 与「Celery 软限 - 留白」的较小者：应用层超时先于 worker 级软限触发，
+    才会走 _run() 里正常的失败回写（取消传播、PG 终态、SSE 错误、终态后结算）。此前这里是
+    agent_total_timeout（6 小时）而软限只有 95 分钟，应用层超时永远轮不到，撞软限的任务
+    滞留 running（37 号 P1-2）。
+    """
+    from backend import celery_app as _celery_app
+
+    return max(
+        60,
+        min(
+            int(get_settings().agent_total_timeout),
+            int(_celery_app.REVIEW_SOFT_TIME_LIMIT) - int(_celery_app.REVIEW_SOFT_LIMIT_GRACE),
+        ),
+    )
 
 
 def _get_review_redis():
@@ -130,6 +151,7 @@ ERROR_TASK_NOT_FOUND = "任务不存在或已被删除"
 ERROR_PROJECT_NOT_FOUND = "项目不存在或无权访问"
 ERROR_TENDER_NOT_FOUND = "请先上传并解析招标文件"
 ERROR_BID_NOT_FOUND = "请先上传并解析投标文件"
+ERROR_SOFT_TIME_LIMIT = "审查任务执行超时，请拆分规则或稍后重试"
 
 
 def _get_stream_key(task_id: str) -> str:
@@ -346,6 +368,40 @@ async def _progress_watchdog(
             break
 
 
+async def _mark_review_soft_time_limit(task_id: str, *, cancelled: bool) -> bool:
+    """软超时后在新的 event loop 里回写审查任务终态并结算；任务已是终态时不覆盖.
+
+    被取消的那个 event loop 已关闭，这里的 session factory 要在当前 loop 上新建。
+    回写顺序与 _run() 的失败分支一致：业务终态 → 刷新用量汇总 → finalize（它只对终态任务
+    标记可结算并入队）。返回是否由本次写入终态。
+    """
+    from backend.services.task_lifecycle import TERMINAL_STATUSES, finalize_task_usage
+    from backend.services.usage_summary import refresh_task_summary
+    from sqlalchemy import select
+
+    session_factory, engine = create_session_factory()
+    try:
+        async with session_factory() as db:
+            task = (
+                await db.execute(select(ReviewTask).where(ReviewTask.id == task_id))
+            ).scalar_one_or_none()
+            if task is None or task.status in TERMINAL_STATUSES:
+                return False
+            task.status = "cancelled" if cancelled else "failed"
+            task.error_message = ERROR_SOFT_TIME_LIMIT
+            task.completed_at = utc_now()
+            if task.started_at and task.completed_at:
+                task.duration_seconds = utc_seconds_between(
+                    task.started_at, task.completed_at,
+                )
+            await db.commit()
+        await refresh_task_summary(task_id)
+        await finalize_task_usage("review", task_id)
+        return True
+    finally:
+        await engine.dispose()
+
+
 @celery_app.task(bind=True, name="backend.tasks.review_tasks.run_review")
 def run_review(self, task_id: str) -> dict:
     """Run the bid review process asynchronously.
@@ -358,12 +414,18 @@ def run_review(self, task_id: str) -> dict:
     5. Publishes SSE events via Redis
 
     Handles SIGTERM gracefully for graceful cancellation.
+
+    Celery 软超时（SoftTimeLimitExceeded）从事件循环的 select() 抛出：asyncio.run 取消主任务时
+    注入的是 CancelledError（BaseException），_run() 的 except Exception 接不到，任务会滞留
+    running 而 finally 已经结算过——所以在外层捕获并回写终态（37 号 P1-2）。
     """
     import threading
     import signal
 
     # Threading event to signal graceful shutdown from SIGTERM handler
     termination_event = threading.Event()
+    # 软超时收尾要用：_run() 的 finally 清除取消标志之前，记下这是不是用户点了取消
+    run_state = {"cancelled": False}
 
     def sigterm_handler(signum, frame):
         logger.warning(f"[run_review] Received SIGTERM for task_id={task_id}, initiating graceful shutdown")
@@ -538,6 +600,10 @@ def run_review(self, task_id: str) -> dict:
                 logger.exception("Could not finalize review usage: task=%s", task_id)
             await engine.dispose()
             # Clean up Redis cancel flag
+            try:
+                run_state["cancelled"] = is_task_cancelled(task_id)
+            except Exception:
+                logger.exception("[run_review] Could not read cancellation flag: task=%s", task_id)
             clear_task_cancelled(task_id)
             # Restore original SIGTERM handler
             signal.signal(signal.SIGTERM, old_sigterm_handler)
@@ -546,7 +612,29 @@ def run_review(self, task_id: str) -> dict:
                 logger.warning(f"[run_review] Task {task_id} was terminated gracefully via SIGTERM")
                 return {"status": "cancelled", "message": "任务已取消"}
 
-    return run_async(_run())
+    try:
+        return run_async(_run())
+    except SoftTimeLimitExceeded:
+        # 应用层超时没拦住、worker 软限先到。任务多半还在 running（_run() 的 finally 在 running
+        # 态下结算过，finalize 对非终态任务是空操作）：开新的 event loop 回写终态并结算。
+        logger.error(
+            "[run_review] SoftTimeLimitExceeded: task_id=%s, marking terminal state "
+            "(cancelled=%s)", task_id, run_state["cancelled"], exc_info=True,
+        )
+        try:
+            run_async(_mark_review_soft_time_limit(task_id, cancelled=run_state["cancelled"]))
+        except Exception:
+            logger.exception(
+                "[run_review] Could not mark review task %s terminal after soft time limit", task_id,
+            )
+        _publish_event(task_id, "error", {"message": ERROR_SOFT_TIME_LIMIT})
+        # _run() 的通常收尾已恢复 SIGTERM handler、清过取消标志；它被软超时打断时在这里兜底
+        signal.signal(signal.SIGTERM, old_sigterm_handler)
+        try:
+            clear_task_cancelled(task_id)
+        except Exception:
+            logger.exception("[run_review] Could not clear cancellation flag: task=%s", task_id)
+        return {"status": "error", "message": ERROR_SOFT_TIME_LIMIT}
 
 
 @celery_app.task(bind=True, name="backend.tasks.review_tasks.merge_review_results")
@@ -559,8 +647,6 @@ def merge_review_results(self, project_id: str, latest_task_id: str) -> dict:
     3. Stores merged results in project_review_results table
     4. Publishes SSE events for frontend progress
     """
-    from celery.exceptions import SoftTimeLimitExceeded
-
     def event_cb(event_type: str, data: dict):
         _publish_event(latest_task_id, event_type, data, session_factory=None)
 
@@ -923,9 +1009,10 @@ async def _run_agent_review(
         # Pass session_factory so sub-agents can create their own sessions.
         # Wrap with an absolute total timeout — the final backstop that terminates
         # a stuck task no matter why progress stalled (stale DB pool, hung LLM/tool,
-        # etc.). Normal tasks finish in 22-35 min; this is independent of the
-        # progress watchdog (which keys off SSE event flow).
-        total_timeout = get_settings().agent_total_timeout
+        # etc.). Independent of the progress watchdog (which keys off SSE event flow).
+        # 值与 Celery 软限对齐（见 review_agent_total_timeout）：应用层超时先触发，
+        # 走正常的失败回写；软限只兜底。
+        total_timeout = review_agent_total_timeout()
         try:
             result = await asyncio.wait_for(
                 master.run(todo_service, session_id=task_id, session_factory=session_factory),
