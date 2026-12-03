@@ -193,6 +193,9 @@ class Settings(BaseSettings):
     volcengine_api_key: str = ""
     volcengine_api_base: str = "https://ark.cn-beijing.volces.com/api/v3"
     volcengine_model: str = "doubao-seed-2-0-pro-260215"
+    # thinking=False 的调用（审查汇总层）是否显式关闭思考。火山方舟、千帆都认
+    # {"thinking": {"type": "disabled"}}；网关不认这个参数时设为 false
+    volcengine_disable_thinking: bool = True  # env: VOLCENGINE_DISABLE_THINKING
     volcengine_embedding_model: str = "doubao-embedding"
 
     # DeepSeek
