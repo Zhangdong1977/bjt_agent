@@ -25,6 +25,13 @@ class AiUsageTaskSummary(Base):
     # 主键覆盖 Base 的 id：用 task_id（= ReviewTask.id）做主键
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
 
+    # —— 任务类型维度 ——
+    # 取值：review / duplicate（两类同住 review_tasks，取 r.task_type）/ blind_check /
+    # bid_draft / polish / bid_wizard_qa / bid_wizard_index / bid_wizard_write。
+    # 列由迁移 043 以裸 SQL 加入，写入方是 usage_summary 里各条 *_tasks 状态合并 SQL；
+    # 模型必须声明它，admin._serialize_task 才能把类型带给运营台做筛选。
+    task_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+
     # —— 任务状态维度（JOIN review_tasks）——
     task_status: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)  # running/completed/failed/cancelled
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
