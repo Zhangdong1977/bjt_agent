@@ -1090,3 +1090,62 @@ def test_unmatched_confirm_reason_says_what_was_kept():
             assert row["severity_source"] in ("table", "table_unmatched", "llm", "inherited"), row
             if row["severity_source"] == "table_unmatched":
                 assert row["needs_confirmation"] is True and "判定表" in row["confirm_reason"], row
+
+
+# ---------------------------------------------------------------------------
+# 「已满足项」肯定式声明与元语言否定（39 号复盘，2026-12-04 生产 a4bb46a3）
+# ---------------------------------------------------------------------------
+
+def test_satisfied_note_statement_is_not_a_finding():
+    """行文自己说「已满足项的补充说明，不单独计为不符合项」，判定表的"不符"却命中了
+    这句元语言（a4bb46a3 A009-03-03：major 被升成 critical、进严重段）。
+    现在：守卫认肯定式满足声明，"不单独计为不符合项"里的"不符"不算问题措辞."""
+    title = "技术规范书已满足项补充说明"
+    problem = ("该行为已满足项的补充说明，不单独计为不符合项：三项许可证齐全且在有效期内，"
+               "保安员证与中级消防设施操作员证已按岗位提供，营业执照名称一致，"
+               "第17项无行贿犯罪记录承诺已作出，审计报告齐备，响应有效期已声明满足要求。")
+    row = _srow("A009", A009["分散"], title, problem, "补充说明（已满足项，不单独计为不符合项）")
+    apply_severity_table([row])
+    assert row["severity_source"] == "compliant_statement", row
+    assert row["severity"] == MINOR and row.get("compliant_note") is True
+    assert row["needs_confirmation"] is False and row["confirm_reason"] is None
+    assert "severity_table_keyword" not in row
+
+
+def test_satisfied_statement_minor_for_rule_without_table():
+    """同类肯定式声明在没有判定表的规则里同样认（12-03 生产 8b8add78：major 列出）."""
+    row = _srow("C002", "项目负责人数量与证明材料完整性检查", "★人员资格实质性要素已满足",
+                "★人员资格条件要求表所列实质性要素均已满足：项目负责人数量1人、已填写具体信息、"
+                "资质/业绩/社保要求均为无，无废标风险。", "", severity="major", inherited=True)
+    apply_severity_table([row])
+    assert row["severity_source"] == "compliant_statement" and row["severity"] == MINOR
+    assert row["needs_confirmation"] is False
+
+
+def test_table_keyword_inside_meta_phrase_does_not_match():
+    """"不单独计为/不计为/不认定为 + 不符合"是行文在说这句话不是问题陈述，表关键词不命中."""
+    symptom, hit = _detail("A009", A009["分散"], "该行已满足项的补充说明，不单独计为不符合项")
+    assert symptom.match == () and hit is None, hit
+    # 去掉元语言前缀，"不符"照旧命中
+    symptom, hit = _detail("A009", A009["分散"], "该行内容与招标文件要求不符")
+    assert symptom.match and hit == "不符", hit
+
+
+@pytest.mark.parametrize("text", [
+    "该行已满足项的补充说明，不单独计为不符合项",
+    "此项不构成不符合项",
+    "该说明不计为不符合项",
+    "审查结果不认定为不符合项",
+])
+def test_meta_negation_phrases_are_not_issue_wording(text):
+    assert not has_issue_phrase(text), text
+
+
+def test_satisfied_title_with_real_issue_stays_a_finding():
+    """标题带「已满足」但行文里有真实问题：照常按问题处理."""
+    title = "投标函已满足盖章要求"
+    problem = "但投标函与人员配置表的项目负责人填写不一致，且报价栏空白。"
+    row = _srow("A009", A009["分散"], title, problem, "", severity="major")
+    apply_severity_table([row])
+    assert row["severity_source"] != "compliant_statement", row
+    assert not row.get("compliant_note")
