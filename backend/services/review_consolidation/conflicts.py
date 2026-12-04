@@ -308,7 +308,8 @@ class ImageEvidenceVerdict:
     complete: bool
     listed: int = 0                # get_section_images 列出的同类图片数（去重后的文件名数）
     recognized: int = 0            # 其中被 understand_image / get_image_ocr 识别过的数
-    missing: list = field(default_factory=list)     # 列出了但没识别的文件名
+    preannotated: int = 0          # 其中任务启动时做过预识别（OCR 打标）的数
+    missing: list = field(default_factory=list)     # 列出了但既没识别、也没预识别的文件名
     reason: str = ""
 
     def __bool__(self) -> bool:
@@ -336,8 +337,14 @@ def _basename(path: Any) -> str:
     return re.split(r"[\\/]", str(path or "").strip().strip("`'\""))[-1]
 
 
-def check_image_evidence(tool_calls: list, *, prompt_hint: str = "") -> ImageEvidenceVerdict:
-    """图片取证完整性：get_section_images 列出的同类图片，是否都被识别过.
+def check_image_evidence(
+    tool_calls: list,
+    *,
+    prompt_hint: str = "",
+    annotated: Any = None,
+    row_text: str = "",
+) -> ImageEvidenceVerdict:
+    """图片取证完整性：get_section_images 列出的同类图片，是否都被看过.
 
     tool_calls 是该子代理（todo）按调用顺序排好的工具记录，每条形如
     ``{"name": ..., "arguments": {...}, "result": "<工具返回的文本>"}``（agent_steps 里的
@@ -346,12 +353,19 @@ def check_image_evidence(tool_calls: list, *, prompt_hint: str = "") -> ImageEvi
     判定：
     - 没调用过 get_section_images，或它没列出图片 → complete（没有"列出了却没看"的图）；
     - 列出的每个图片文件名，要么被 understand_image / get_image_ocr 按路径识别过，要么与
-      识别过的某张图同名（多章节重复列出同一张图只算一张）；
-    - 有列出了却没识别的 → 不完整，missing 列出文件名。
+      识别过的某张图同名（多章节重复列出同一张图只算一张），要么在任务启动时做过预识别
+      （annotated：document_image_annotations 里状态为 ok、且有标签或 OCR 文本的图片名——
+      预识别的标签和 OCR 文本已注入 get_section_images 的输出，子代理不调识图工具也看得到内容；
+      decorative / failed 的图片没有注入内容，不算。38 号复盘：被门禁标出的 23 行，
+      涉及的 169 张图预识别表里全有记录）；
+    - 行文（row_text）里点名了图片文件的，只判这些图片——这一行说的是其中一张证照，
+      不必把整章的图都识别一遍；
+    - 仍有列出了却没看过的 → 不完整，missing 列出文件名。
     识别次数按**文件名集合**对账，不按裸计数——同一张图会在不同章节的列表里重复出现。
     """
     listed: set[str] = set()
     recognized: set[str] = set()
+    preannotated: set[str] = {n for n in (annotated or ()) if n}
     listed_any = False
     for call in tool_calls or []:
         if not isinstance(call, dict):
@@ -372,11 +386,16 @@ def check_image_evidence(tool_calls: list, *, prompt_hint: str = "") -> ImageEvi
                     break
     if not listed_any:
         return ImageEvidenceVerdict(complete=True, listed=0, recognized=len(recognized), reason="未列出章节图片")
-    missing = sorted(listed - recognized)
+    if row_text:
+        named = {n for n in listed if n in row_text}
+        if named:
+            listed = named
+    missing = sorted(listed - recognized - preannotated)
     return ImageEvidenceVerdict(
         complete=not missing,
         listed=len(listed),
         recognized=len(listed & recognized),
+        preannotated=len(listed & preannotated),
         missing=missing,
         reason="" if not missing else f"章节图片清单里有 {len(missing)} 张同类图片未识别：" + "、".join(missing[:8]),
     )

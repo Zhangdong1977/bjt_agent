@@ -403,7 +403,9 @@ def test_reconcile_step_image_gate_marks_pending_without_changing_severity():
     reconcile_step(ctx)
     assert rows[0]["severity"] == "critical"                     # 等级不动
     assert rows[0]["needs_confirmation"] is True and "image_10.png" in rows[0]["confirm_reason"]
-    assert rows[0]["image_evidence"] == {"listed": 3, "recognized": 1, "missing": ["image_10.png", "image_11.png"]}
+    assert rows[0]["image_evidence"] == {
+        "listed": 3, "recognized": 1, "preannotated": 0, "missing": ["image_10.png", "image_11.png"],
+    }
     assert ctx.stats["image_gated"] == 1 and "取证不完整" in ctx.degraded[0]
     # "conflicts_with" not in rows[0]
     assert "conflicts_with" not in rows[0]
@@ -460,3 +462,50 @@ def test_demotion_flows_into_rejection_level():
     assert rejection_level_from_items(rows)[0] == "高"            # 调和前：坐实的涉废标严重问题
     reconcile_step(_ctx(rows, [_todo(B001, GOOD_EVIDENCE)]))
     assert rejection_level_from_items(rows)[0] == "中"            # 调和后：只剩待确认
+def test_image_gate_counts_preannotated_images_as_seen():
+    calls = [
+        _call("get_section_images", {}, _images_result("image_10.png", "image_11.png", "image_12.png")),
+        _call("understand_image", {"image_path": "/x/image_12.png"}, "x"),
+    ]
+    v = check_image_evidence(calls, annotated={"image_10.png", "image_11.png"})
+    assert v.complete and (v.listed, v.recognized, v.preannotated) == (3, 1, 2) and v.missing == []
+    # 预识别只覆盖一部分：剩下的仍是不完整
+    v = check_image_evidence(calls, annotated={"image_10.png"})
+    assert not v.complete and v.missing == ["image_11.png"] and (v.listed, v.recognized, v.preannotated) == (3, 1, 1)
+    assert "image_11.png" in v.reason
+    # 没列出过的图片名在预识别集合里：不计数
+    v = check_image_evidence(calls, annotated=["image_99.png"])
+    assert not v.complete and v.preannotated == 0
+    assert check_image_evidence(calls, annotated=None).preannotated == 0          # 不传：回到原口径
+
+
+def test_image_gate_narrows_to_images_named_in_the_row():
+    calls = [
+        _call("get_section_images", {}, _images_result("image_10.png", "image_11.png", "image_12.png")),
+        _call("understand_image", {"image_path": "/x/image_12.png"}, "x"),
+    ]
+    v = check_image_evidence(calls, row_text="image_12.png 与 image_10.png 两张营业执照的名称不一致")
+    assert not v.complete and v.listed == 2 and v.missing == ["image_10.png"]
+    # 行文没点名图片文件：整章的图都要看过
+    assert check_image_evidence(calls, row_text="营业执照与投标函的名称不一致").listed == 3
+
+
+def test_reconcile_step_image_gate_counts_preannotated_images():
+    calls = [
+        _call("get_section_images", {}, _images_result("image_10.png", "image_11.png", "image_12.png")),
+        _call("understand_image", {"image_path": "/x/image_12.png"}, "x"),
+    ]
+    rows = [_row("A009-03-01", "A009", ACCUSATION_TITLE)]
+    ctx = _ctx(rows, tool_calls={"A009": calls})
+    ctx.annotated_images = {"image_10.png", "image_11.png"}
+    reconcile_step(ctx)
+    assert rows[0]["needs_confirmation"] is False and "image_evidence" not in rows[0]
+    assert "image_gated" not in ctx.stats and ctx.degraded == []
+    # 预识别没覆盖的：照旧标待确认，image_evidence 里记下预识别了几张
+    rows = [_row("A009-03-01", "A009", ACCUSATION_TITLE)]
+    ctx = _ctx(rows, tool_calls={"A009": calls})
+    ctx.annotated_images = {"image_10.png"}
+    reconcile_step(ctx)
+    assert rows[0]["image_evidence"] == {
+        "listed": 3, "recognized": 1, "preannotated": 1, "missing": ["image_11.png"],
+    }

@@ -105,6 +105,9 @@ class ConsolidationContext:
     # 各子代理的工具调用记录 {规则编码: [{name, arguments, result}…]}（agent_steps），图片取证门禁用；
     # 拿不到（老任务 / 查询失败）时为空字典，门禁不生效
     tool_calls_by_rule: dict = field(default_factory=dict)
+    # 该任务投标文档里预识别成功且有内容的图片名（document_image_annotations，状态 ok 且有标签或 OCR 文本）；
+    # 拿不到时为空集合——门禁就只认子代理自己调过的识图工具
+    annotated_images: set = field(default_factory=set)
     # 统计（日志用）
     stats: dict = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
@@ -659,10 +662,15 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
             calls = ctx.tool_calls_by_rule.get(row.get("rule_code") or "")
             if not calls:
                 continue
-            v = check_image_evidence(calls)
+            v = check_image_evidence(
+                calls, annotated=ctx.annotated_images, row_text=_row_text(row),
+            )
             if not v.complete:
                 row["needs_confirmation"] = True
-                row["image_evidence"] = {"listed": v.listed, "recognized": v.recognized, "missing": v.missing}
+                row["image_evidence"] = {
+                    "listed": v.listed, "recognized": v.recognized, "preannotated": v.preannotated,
+                    "missing": v.missing,
+                }
                 row["confirm_reason"] = row.get("confirm_reason") or image_gate_reason(v)
                 gated += 1
         if gated:
