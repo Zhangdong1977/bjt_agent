@@ -280,6 +280,7 @@ def env(monkeypatch):
     )
     monkeypatch.setattr(limiter_mod, "_tpm_budget", 10_000)
     monkeypatch.setattr(limiter_mod, "_warned_redis_down", False)
+    monkeypatch.setattr(limiter_mod, "_pool_exhausted_last_warn", float("-inf"))
     monkeypatch.setattr(limiter_mod, "_poll_seconds", (0.25, 0.5))
     monkeypatch.setattr(limiter_mod, "_waiter_ttl_seconds", 15.0)
     monkeypatch.setattr(limiter_mod, "_wait_tick_interval_seconds", 30.0)
@@ -438,6 +439,45 @@ class TestReserve:
         assert clock.sleeps == []
         warnings = [r for r in caplog.records if "NOT rate limited" in r.getMessage()]
         assert len(warnings) == 1, "Redis 故障只告警一次"
+
+    async def test_pool_exhausted_fails_open_with_its_own_warning(self, env, monkeypatch, caplog):
+        """连接池占满（Too many connections）同样放行，但告警与「Redis 不可达」分开说。
+
+        2026-12-03 生产出现过：Redis 没挂，只是同时等令牌的协程把 3 个连接占满，后来的调用
+        没被限流就发出去了——原先被归到「Redis unavailable」里，看不出是并发超了池子。"""
+        clock, redis = env
+        monkeypatch.setattr(
+            limiter_mod, "_limiter",
+            _BucketStub(None, raise_exc=ConnectionError("Too many connections in the pool")),
+        )
+        for _ in range(3):
+            async with acquire_llm_rate_limit(estimated_tokens=1):
+                pass  # 放行，不抛
+        clock.now += 61.0
+        async with acquire_llm_rate_limit(estimated_tokens=1):
+            pass
+        assert clock.sleeps == []
+        exhausted = [r for r in caplog.records if "connection pool exhausted" in r.getMessage()]
+        assert len(exhausted) == 2, "连发 3 次只告警一次；过了 60 秒再提示一次"
+        assert "Too many connections in the pool" in exhausted[0].getMessage()
+        assert not [r for r in caplog.records if "NOT rate limited" in r.getMessage()]
+        assert limiter_mod._warned_redis_down is False, "不占用「Redis 不可达」的一次性告警"
+
+    def test_limiter_pool_is_wide_enough_for_waiting_callers(self, monkeypatch):
+        """限流器的连接池按「同时等令牌的协程数」配置：一个任务二十来个子代理加汇总层。"""
+        import redis as redis_lib
+
+        assert limiter_mod._REDIS_MAX_CONNECTIONS >= 32
+        seen: dict = {}
+
+        def fake_from_url(url, **kwargs):
+            seen.update(kwargs)
+            return object()
+
+        monkeypatch.setattr(redis_lib.Redis, "from_url", staticmethod(fake_from_url))
+        assert limiter_mod._TokenBucket()._get_redis() is not None
+        assert seen["max_connections"] == limiter_mod._REDIS_MAX_CONNECTIONS
+        assert seen["socket_timeout"] == 3.0 and seen["decode_responses"] is True
 
     async def test_oversized_request_is_let_through_and_charged(self, env, caplog):
         clock, redis = env

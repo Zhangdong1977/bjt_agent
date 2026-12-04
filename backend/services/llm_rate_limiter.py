@@ -271,14 +271,36 @@ def estimate_tokens_from_messages(messages, tools=None) -> int:
     return max(1, prompt_tokens + _tpm_output_reserve)
 
 
+_pool_exhausted_last_warn = float("-inf")     # 第一次出现必告警（不受进程启动多久影响）
+_POOL_EXHAUSTED_WARN_INTERVAL = 60.0
+
+
 def _warn_redis_down(exc) -> None:
-    global _warned_redis_down
+    global _warned_redis_down, _pool_exhausted_last_warn
+    if "too many connections" in str(exc).lower():
+        # 连接池被本进程里同时等令牌的协程占满（每次 try_reserve 占一个连接）：Redis 没挂，
+        # 但这一次调用同样没被限流。池子 2026-12-04 从 3 扩到 _REDIS_MAX_CONNECTIONS 个连接；
+        # 再出现说明并发又超了，每 60 秒提示一次。
+        now = time.monotonic()
+        if now - _pool_exhausted_last_warn >= _POOL_EXHAUSTED_WARN_INTERVAL:
+            logger.warning(
+                "[LLMRateLimiter] Redis connection pool exhausted (%s: %s); this call was sent "
+                "unthrottled (fail-open).", type(exc).__name__, exc,
+            )
+            _pool_exhausted_last_warn = now
+        return
     if not _warned_redis_down:
         logger.warning(
             "[LLMRateLimiter] Redis unavailable (%s); LLM calls are NOT rate limited "
             "(fail-open). Not warning again in this process.", exc,
         )
         _warned_redis_down = True
+
+
+# 限流器自己用的 Redis 连接池大小。每个等令牌的协程各占一个连接：3 个连接时，
+# 一个任务里二十来个子代理 + 汇总层同时等令牌，后来的报 "Too many connections" 被按
+# fail-open 放行——限流在最需要它的时候失效（38 号复盘 P1-4）。
+_REDIS_MAX_CONNECTIONS = 32
 
 
 class _TokenBucket:
@@ -294,7 +316,7 @@ class _TokenBucket:
 
             self._redis = redis_lib.Redis.from_url(
                 self._redis_url,
-                max_connections=3,
+                max_connections=_REDIS_MAX_CONNECTIONS,
                 socket_timeout=3.0,
                 socket_connect_timeout=3.0,
                 decode_responses=True,
