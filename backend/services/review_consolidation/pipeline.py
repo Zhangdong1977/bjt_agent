@@ -630,7 +630,8 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
     """D：确定性预检 + 图片取证门禁。任何失败都只是不调和，绝不阻塞报告.
 
     - 预检：指控行 vs 其它大类的肯定性结论（同一主体 + 同一属性）→ 降为 major + 待确认；
-    - 门禁：指控行所属子代理的取证里，章节图片清单有列出了却没识别的图 → 只能判待确认
+    - 印章冲突：E001 在某页检出了印章、别的规则却说这一页没盖章 → 待确认并写明冲突（等级不动）；
+    - 门禁：指控行所属子代理的取证里，章节图片清单有列出了却没识别的图（也没做过预识别）→ 只能判待确认
       （等级不动，只加待确认；取证不全与"结论相反"是两回事）。
     """
     if not ctx.rows:
@@ -644,15 +645,30 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
         from backend.services.review_consolidation.conflicts import (
             check_image_evidence,
             evidence_from_task,
+            find_seal_conflicts,
             image_gate_reason,
             needs_image_gate,
             reconcile,
+            seal_facts_from_tool_calls,
         )
 
         verdict = reconcile(ctx.rows, evidence_from_task(ctx.findings, ctx.todos))
         if verdict.conflicts:
             ctx.degraded.extend(verdict.notes())
         ctx.stats["conflicts"] = len(verdict.conflicts)
+
+        # E001 在某页检出了印章、别的规则却说这一页没盖章：同一事实两个结论，标待确认并写明冲突。
+        # 这一步失败只是不标，不能连带把后面的图片取证门禁也跳过
+        try:
+            seal_conflicts = find_seal_conflicts(
+                ctx.rows, seal_facts_from_tool_calls(ctx.tool_calls_by_rule.get("E001") or []),
+            )
+        except Exception:  # noqa: BLE001 — 印章事实整理失败只是不标冲突
+            logger.exception("[Consolidation] seal conflict reconcile failed")
+            seal_conflicts = []
+        for row in seal_conflicts:
+            ctx.degraded.append(f"{row.get('key')}：E001 的印章检出结果与该行「未盖章」的结论不一致，已标为待确认")
+        ctx.stats["seal_conflicts"] = len(seal_conflicts)
 
         gated = 0
         gate_rows = ctx.rows if _image_gate_enabled() else []
@@ -757,6 +773,8 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
         rows, degraded=list(dict.fromkeys(ctx.degraded)), page_limit=ctx.page_limit,
     )
     checklist["stats"]["e001_filtered"] = ctx.stats.get("e001_filtered", 0)
+    # 印章冲突行数（E001 检出印章、别的规则说没盖章 → 待确认）：巡检与排障时不用逐行翻
+    checklist["stats"]["seal_conflicts"] = ctx.stats.get("seal_conflicts", 0)
     report["action_checklist"] = checklist
     report["schema_version"] = 2
     return checklist
@@ -782,6 +800,7 @@ def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
         f"table={table.get('table', 0)}/unmatched={table.get('table_unmatched', 0)}"
         f"/compliant={table.get('compliant_statement', 0)}/low_label={table.get('table_low_label', 0)} "
         f"groups={ctx.stats.get('groups', 0)} ledger={ctx.ledger_status} score={score} "
+        f"conflicts={ctx.stats.get('conflicts', 0)} seal_conflicts={ctx.stats.get('seal_conflicts', 0)} "
         f"degraded={len(checklist.get('degraded') or [])} llm={llm_stats} "
         f"risk={ctx.stats.get('rejection_level', '-')} page_limit={ctx.page_limit or '-'} "
         f"elapsed={time.monotonic() - ctx.started_at:.1f}s"

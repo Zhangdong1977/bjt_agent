@@ -1614,7 +1614,7 @@ def test_generate_overall_report_end_to_end_v2(monkeypatch, tmp_path):
     assert checklist["stats"] == {
         "total": 3, "critical": 2, "major": 1, "minor": 0,
         "rejection_related": 3, "needs_confirmation": 1, "grouped_duplicates": 1,
-        "e001_filtered": 0,
+        "e001_filtered": 0, "seal_conflicts": 0,
     }
     # 评分表：台账逐项对账，合计由代码算
     score = report["score_table"]
