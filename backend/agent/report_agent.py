@@ -860,6 +860,34 @@ async def generate_overall_report(
                 )).scalars().all()
             except Exception as e:  # noqa: BLE001 — 只是少一道页码校验
                 logger.warning(f"[OverallReport] bid page_count lookup failed: {e}")
+            # 投标文档里预识别成功且拿到了内容的图片名（状态 ok 且有标签或 OCR 文本）：图片取证门禁把
+            # 这些图也算"看过"——预识别的标签和文本已注入 get_section_images 的输出，子代理不调识图
+            # 工具也看得到（38 号复盘：被门禁标出的行，涉及的图预识别表里全有记录）。
+            # 拿不到（老任务 / 查询出错 / 预识别没跑）就是空集合，门禁只认子代理调过的识图工具。
+            annotated_images: set = set()
+            try:
+                from backend.models import DocumentImageAnnotation
+                from backend.services.image_annotation import STATUS_OK
+
+                annotation_rows = (await db.execute(
+                    select(
+                        DocumentImageAnnotation.image_name, DocumentImageAnnotation.status,
+                        DocumentImageAnnotation.label, DocumentImageAnnotation.ocr_text,
+                    ).where(
+                        DocumentImageAnnotation.document_id.in_(
+                            select(Document.id).where(
+                                Document.project_id == task.project_id, Document.doc_type == "bid",
+                            )
+                        ),
+                        DocumentImageAnnotation.status == STATUS_OK,
+                    )
+                )).all()
+                annotated_images = {
+                    name for name, _status, label, ocr in annotation_rows if name and (label or ocr)
+                }
+            except Exception as e:  # noqa: BLE001 — 只是少一道取证认定
+                logger.warning(f"[OverallReport] image annotation lookup failed: {e}")
+                annotated_images = set()
             owner_id = str(project.user_id) if project else ""
             user = None
             if owner_id:
@@ -897,6 +925,7 @@ async def generate_overall_report(
                 tender_docs=tender_docs,
                 page_limit=page_limit_from_counts(bid_page_counts),
                 tool_calls_by_rule=collect_tool_calls(agent_steps, todos),
+                annotated_images=annotated_images,
                 llm_client=llm_client,
                 meter_usage=meter_usage,
                 reuse_lookup=_reuse_lookup,
