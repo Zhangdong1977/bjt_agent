@@ -7,6 +7,12 @@ import tempfile
 import asyncio
 
 from backend.agent.bid_review_agent import BidReviewAgent
+from backend.utils.review_report_md import (
+    extract_field,
+    parse_section_severity,
+    parse_severity_text,
+    split_check_item_sections,
+)
 from mini_agent.schema import Message
 
 
@@ -571,6 +577,164 @@ critical
         assert findings[0]["location_page"] is None
         assert findings[0]["suggestion"] == "补签。"
 
+
+class TestNoIssueSeverityParsing:
+    """「无不符合项」的小节不能被当成严重问题（38 号复盘 P0-1：2026-12-03 生产 30 条发现 /
+    清单 35 行，`### 严重程度` 写的是「无（不适用 critical/major/minor）」，旧解析按子串命中
+    critical；末节还把文末汇总表里的等级吞了进来）。"""
+
+    @pytest.fixture
+    def agent(self):
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Rule\n检查规则内容")
+            rule_doc_path = f.name
+        return BidReviewAgent(
+            project_id="test_project",
+            tender_doc_path="/tmp/test_tender.md",
+            bid_doc_path="/tmp/test_bid.md",
+            user_id="test_user",
+            rule_doc_path=rule_doc_path,
+            max_steps=5,
+        )
+
+    # 12-03 生产报告里「没有不符合项」的全部写法（原文）
+    @pytest.mark.parametrize("text", [
+        "无（无不符合项，不适用 critical／major／minor 定级）。",
+        "无（本检查项未发现不符合项）\n\n---",
+        "无（不适用 critical/major/minor；企业证书类可得分项不存在，无失分）\n\n---",
+        "无（不适用 critical/major/minor；该项无可得分分值可损失）\n\n---",
+        "无（不适用 critical/major/minor；损失分值为 0）",
+        "无（不适用 critical/major/minor）",
+        "无（不适用）\n\n---",
+        "无（检查通过）\n\n---",
+        "无\n\n---",
+        "不适用（无不符合项，critical/major/minor 均不成立）\n\n---",
+        "不适用（无不符合项）\n\n---",
+        # 近 8 天 880 份报告里出现过的其余写法（r1 回放）
+        "无（提示性风险，等级：minor，不影响得分）",
+        "无（不适用；如必须取值，参考 minor）",
+        "无不符合项（不适用 critical/major/minor）",
+        "—（合规）",
+        "无（无实质性不符合项；形式瑕疵为 minor，已在检查项1列明）",
+        "无（本检查项通过，附加风险提示）",
+        "不适用（本检查项为要求识别）。所识别要求中，A1～A6为实质性（critical）条款，B类为得分项（major）。",
+        "不适用（本检查项无不符合项；健康证缺失的严重程度已在检查项 2 中判定为 critical）",
+        "无（本项汇总无不符合项，整体结论为\"招标文件无项目负责人要求，检查跳过\"；不适用 critical/major/minor）",
+        # 没见过的变体
+        "N/A（不适用 critical/major/minor）",
+        "无（符合要求，不适用 critical/major/minor）",
+        "本项检查未发现异常（不适用 critical/major/minor）",
+        "- 无\n- 不适用 critical/major/minor",
+        "无。\n\n| 检查项 | 严重程度 |\n|---|---|\n| 1 | — |",
+    ])
+    def test_no_issue_texts_have_no_severity(self, text):
+        assert parse_severity_text(text) is None
+
+    @pytest.mark.parametrize("text, expected", [
+        ("critical", "critical"),
+        ("major", "major"),
+        ("minor", "minor"),
+        # 一行里几条各有等级：取最高
+        ("major（第1项属自填信息与证明材料不符）\nminor（第2项属合同文本内部表述冲突）", "major"),
+        ("1. 测绘资质证书编号不一致：major\n2. 经营范围表述不一致：minor", "major"),
+        ("- 不符合项1：**major**\n- 不符合项2：**critical**", "critical"),
+        # 中文标签写法
+        ("严重", "critical"),
+        ("严重程度：严重", "critical"),
+        ("轻微", "minor"),
+        ("一般", "minor"),
+        ("重要", "major"),
+        ("minor（仅信息性识别项，无不符合内容）", "minor"),
+        # 括号外说了等级、等级词在括号里
+        ("该问题严重（critical）", "critical"),
+        ("问题程度：重大（critical）", "critical"),
+        # 列两个等级不算量表说明
+        ("major/minor", "major"),
+        # 旧解析按子串命中括号里的说明（r1 回放里 23 条被改错的，取最高一条的真实写法）
+        ("major（关联风险项为 major，项目负责人主体要求本身无 critical 不符合项）", "major"),
+        ("minor（整体无 critical / major 不符合项；3 处均为轻微不符合，不构成废标风险）", "minor"),
+        ("minor（共 4 处，均为轻微问题，不影响项目主体识别，无 major／critical 项）", "minor"),
+        ("minor（形式类缺陷；若经人工核验落款处确未盖章/未签字，则应升级为 critical）", "minor"),
+        ("major（投标函整体缺失，检查项全部信息项无法核验；若随报价文件仍未提交投标函，则升为 critical，构成无效投标风险）", "major"),
+        ("| 不符合项 | 严重程度 |\n|---|---|\n| 不符合项1 招标人名称缺失 | major |\n| 不符合项3 工期未响应 | major（若核对原件确无正文，应升为 critical） |", "major"),
+    ])
+    def test_real_severity_texts(self, text, expected):
+        assert parse_severity_text(text) == expected
+
+    def test_section_severity_is_the_highest_of_all_blocks(self):
+        """报告给每个不符合项各写一个严重程度块：小节的等级取最高的（只看第一块会把
+        「major 在前、critical 在后」定成 major——r1 回放里 0d8af1ce 的 A002 / A003 就是这样）."""
+        md = (
+            "## 检查项1: 投标文件结构与招标文件提供的模板一致性检查\n\n"
+            "**不符合项1：缺少模板\"一、封面\"章节**\n\n### 严重程度\nmajor\n\n### 页码\n未知\n\n### 整改建议\n补封面。\n\n"
+            "---\n\n**不符合项2：缺少模板\"二、响应函\"章节**\n\n### 严重程度\ncritical\n\n### 页码\n未知\n\n"
+            "### 整改建议\n补响应函。\n\n---\n\n**不符合项4：章节编号整体不一致**\n\n### 严重程度\nminor\n\n### 页码\n1\n"
+        )
+        assert parse_severity_text(extract_field(md, "严重程度")) == "major"      # 只看第一块
+        assert parse_section_severity(md) == "critical"                            # 小节取最高
+
+    def test_section_cut_at_next_heading_and_last_field_does_not_swallow_summary(self):
+        md = (
+            "## 检查项1: 投标人公章检查\n\n### 招标书要求\n盖章齐全。\n\n### 严重程度\ncritical\n\n"
+            "## 检查项2: 法定代表人或委托代理人签字检查\n\n### 招标书要求\n签字齐全。\n\n"
+            "### 严重程度\n无（不适用 critical/major/minor）\n\n---\n\n"
+            "## 审查结果汇总\n\n| 检查项 | 结论 | 不符合项数 | 最高严重程度 |\n|---|---|---|---|\n"
+            "| 1 投标人公章检查 | 不通过 | 1 | critical |\n"
+        )
+        sections = split_check_item_sections(md)
+        assert [s.no for s in sections] == [1, 2]
+        assert "审查结果汇总" not in sections[1].text
+        assert extract_field(sections[1].text, "严重程度") == "无（不适用 critical/major/minor）"
+        assert parse_section_severity(sections[0].text) == "critical"
+        assert parse_section_severity(sections[1].text) is None
+
+    def test_underscore_fill_line_does_not_end_a_field(self):
+        """投标文件表单的「____」填写线会被原样引用进字段正文：它不是分隔线，不能把字段截断."""
+        md = (
+            "## 检查项1: 投标函填写检查\n\n### 招标书要求\n按格式填写。\n\n"
+            "### 投标文件内容\n投标函：\n法定代表人（签字）：\n________\n授权代表（签字）：\n________\n\n"
+            "### 不符合项说明\n法定代表人签字栏空白。\n\n### 严重程度\nmajor\n"
+        )
+        content = extract_field(md, "投标文件内容")
+        assert "授权代表（签字）：" in content and content.rstrip().endswith("________")
+        assert extract_field(md, "不符合项说明") == "法定代表人签字栏空白。"
+        assert parse_section_severity(md) == "major"
+
+    @pytest.mark.parametrize("tail", [
+        "\n\n---\n\n## 审查结果汇总\n\n| 检查项 | 严重程度 |\n|---|---|\n| 1 | critical |",
+        "\n\n## 汇总\n\n| 检查项 | 严重程度 |\n|---|---|\n| 1 | major |",
+        "\n\n# 审查结果汇总\n\n| 检查项 | 严重程度 |\n|---|---|\n| 1 | critical |",
+        "\n\n---\n\n**审查结果汇总**\n\n| 检查项 | 严重程度 |\n|---|---|\n| 1 | major |",
+        "\n\n## 附：检索依据（工具核查记录）\n\n| 检查项 | 关键词 | 是否有 minor 偏离 |\n|---|---|---|",
+    ])
+    def test_summary_after_last_check_item_is_not_a_severity(self, tail):
+        md = (
+            "## 检查项1: 法定代表人身份证明证件是否提供检查\n\n### 招标书要求\n提供身份证明。\n\n"
+            "### 不符合项说明\n投标文件已提供法定代表人身份证明。\n\n### 严重程度\n无（不适用）" + tail
+        )
+        assert parse_section_severity(md) is None
+
+    def test_parsed_findings_treat_no_issue_section_as_compliant(self, agent):
+        md = (
+            "## 检查项1: 投标文件待填项检查\n\n### 规则项\n投标文件待填项检查\n\n### 招标书要求\n不得有待填项。\n\n"
+            "### 投标文件内容\n全文无空白待填项。\n\n### 不符合项说明\n无（无不符合项，不适用 critical／major／minor 定级）。\n\n"
+            "### 严重程度\n无（无不符合项，不适用 critical／major／minor 定级）。\n"
+        )
+        findings = agent._parse_md_findings(md)
+        assert len(findings) == 1
+        assert findings[0]["is_compliant"] is True and findings[0]["severity"] is None
+        assert findings[0]["check_item_name"] == "投标文件待填项检查"
+
+    def test_real_issue_section_still_carries_severity(self, agent):
+        md = (
+            "## 检查项1: 最高限价符合性检查\n\n### 招标书要求\n报价不得超过最高限价。\n\n"
+            "### 投标文件内容\n投标总价高于最高限价。\n\n### 不符合项说明\n投标总价超过最高限价。\n\n"
+            "### 严重程度\ncritical\n\n### 页码\n第 12 页\n\n### 整改建议\n调整报价。\n"
+        )
+        findings = agent._parse_md_findings(md)
+        assert len(findings) == 1
+        assert findings[0]["is_compliant"] is False and findings[0]["severity"] == "critical"
+        assert findings[0]["location_page"] == 12 and findings[0]["suggestion"] == "调整报价。"
 
 class TestCheckItemNameAttribution:
     """检查项归位（历史缺陷：_parse_md_findings 提取了节标题却丢弃，全部落到

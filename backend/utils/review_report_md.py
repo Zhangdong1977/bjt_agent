@@ -51,6 +51,55 @@ _NON_ISSUE_LEAD_RE = re.compile(
 # 引号里的片段先摘掉再判断："未作出“不存在上述情形”的承诺"里的"不存在"是引用，不是本行的判断
 _QUOTED_RE = re.compile(r"[“\"「『‘'][^”\"」』’'\n]{0,40}[”\"」』’']")
 
+# 小节到下一个一级 / 二级标题为止：文末的「## 汇总」「## 审查结果汇总」「## 附：…」不属于最后一个检查项
+# （此前末节的最后一个字段把汇总表整段吞进来，表里的 critical / major 被当成了该检查项的定级）。
+# 分隔线（--- / ***）同样结束一个字段：汇总表常跟在分隔线后面。下划线不算——投标文件表单里
+# 常有整行的「____」填写线，会被原样引用进字段正文。
+_NEXT_H2_RE = re.compile(r"\n[ \t]*#{1,2}(?!#)")
+_FIELD_END_RE = r"(?=\n###|\n##?[^#]|\n[ \t]*(?:-{3,}|\*{3,})[ \t]*(?:\n|\Z)|\Z)"
+
+# ---------------------------------------------------------------------------
+# 严重程度字段
+# ---------------------------------------------------------------------------
+# 等级词只认 ASCII 整词（不能从别的英文单词里截出来）
+_SEVERITY_TOKEN_RE = re.compile(r"(?<![A-Za-z_])(critical|major|minor)(?![A-Za-z_])", re.IGNORECASE)
+# 把三个等级整个列出来的说法（"critical/major/minor""critical、major 或 minor"）是在说明分级方式，
+# 不是定级。只列两个的（"major/minor"）可能是在说两个不符合项各自的等级，照旧当定级。
+_SEVERITY_ENUM_RE = re.compile(
+    r"(?<![A-Za-z_])(?:critical|major|minor)(?![A-Za-z_])"
+    r"(?:\s*[/／、,，和及与或]\s*(?<![A-Za-z_])(?:critical|major|minor)(?![A-Za-z_]))+",
+    re.IGNORECASE,
+)
+_SEVERITY_BLOCK_RE = re.compile(r"###\s*严重程度\s*\n(.+?)" + _FIELD_END_RE, re.DOTALL)
+_BRACKET_SPAN_RE = re.compile(r"[（(][^（）()\n]*[）)]")
+_LINE_PREFIX_RE = re.compile(r"^(?:[-*+•·]|\d{1,2}\s*[.、)）]|[（(]\d{1,2}[)）])\s*")
+# 「无 / 不适用」起头的行是在说没有不符合项。"无"后面直接跟名词（"无公章"）是缺东西的说法，不算。
+_NONE_LEAD_RE = re.compile(
+    r"^(?:"
+    r"无(?=$|[，。、；：:）)\s（(]|不符合|不符|问题|异常|扣分|失分|偏离|偏差|遗漏|缺|错误|风险|重大|实质|任何)"
+    r"|没有|不存在|未发现|未见|未检出|并无|暂无|不适用|无需|不涉及|不构成"
+    r"|检查通过|通过|合规|符合"
+    r"|none\b|n\s*/\s*a\b|not\s+applicable"
+    r")",
+    re.IGNORECASE,
+)
+# 中文定级只认明确的标签写法（"严重""轻微""严重程度：严重"），句子里的"严重""一般"（"可能严重影响"）不算。
+# 中文叫法与前端清单的等级名一致：严重 = critical、重要 = major、一般 = minor。
+_ZH_LABEL_RE = re.compile(
+    r"^(?:(?:严重程度|严重性|级别|等级|定级)(?:\s*[:：]\s*|\s*(?:为|是)\s*)?)?"
+    r"(严重|重大|较重|较大|重要|一般|轻微|次要)(?:$|[，。；;、（(：:]|问题|不符|缺陷|偏离)"
+)
+_SEVERITY_RANK = {"critical": 3, "major": 2, "minor": 1}
+_ZH_SEVERITY_LEVEL = {
+    "严重": "critical", "重大": "critical",
+    "较重": "major", "较大": "major", "重要": "major",
+    "一般": "minor", "轻微": "minor", "次要": "minor",
+}
+# 括号外的文字里说到等级（"该问题严重（critical）"）：括号里的等级词才拿来当定级
+_SEVERITYISH_RE = re.compile(
+    r"critical|major|minor|严重|重大|较重|较大|重要|一般|轻微|次要", re.IGNORECASE
+)
+
 
 @dataclass
 class CheckItemSection:
@@ -88,7 +137,10 @@ class IssueLine:
 # ---------------------------------------------------------------------------
 
 def split_check_item_sections(md_content: str) -> list[CheckItemSection]:
-    """按 `## 检查项N: 名称` 切分报告，保持出现顺序。"""
+    """按 `## 检查项N: 名称` 切分报告，保持出现顺序。
+
+    每节到下一个一级 / 二级标题为止：文末的「## 汇总」「## 附：…」不属于最后一个检查项。
+    """
     out: list[CheckItemSection] = []
     for section in _CHECK_ITEM_SPLIT_RE.split(md_content or ""):
         if not section.strip():
@@ -96,17 +148,77 @@ def split_check_item_sections(md_content: str) -> list[CheckItemSection]:
         m = _CHECK_ITEM_HEADER_RE.match(section)
         if not m:
             continue
-        out.append(CheckItemSection(no=int(m.group(1)), name=m.group(2).strip(), text=section))
+        cut = _NEXT_H2_RE.search(section)
+        text = section[:cut.start()] if cut else section
+        out.append(CheckItemSection(no=int(m.group(1)), name=m.group(2).strip(), text=text))
     return out
 
 
 def extract_field(section: str, field_name: str) -> Optional[str]:
-    """取小节里 `### 字段名` 的正文（到下一个 `###` 或小节末尾）。"""
-    pattern = rf'###\s*{re.escape(field_name)}\s*\n(.+?)(?=\n###|\Z)'
+    """取小节里 `### 字段名` 的正文（到下一个 `###`、下一个一级 / 二级标题、分隔线或小节末尾）."""
+    pattern = rf'###\s*{re.escape(field_name)}\s*\n(.+?)' + _FIELD_END_RE
     match = re.search(pattern, section, re.DOTALL)
     if match:
         return match.group(1).strip()
     return None
+
+
+def parse_severity_text(text: Optional[str]) -> Optional[str]:
+    """`### 严重程度` 的正文 → critical / major / minor；没有不符合项时为 None.
+
+    子代理在没有不符合项时常写「无（不适用 critical/major/minor）」「无（检查通过）」——
+    旧实现按子串找等级词，把这些都定成了 critical（2026-12-03 生产 16 个检查项因此
+    被当成严重问题）。规则：
+
+    - 把三个等级整个列出来的说法先摘掉；
+    - 去掉括号里的说明后，剩下的文字里有等级词才是定级（一行里几个等级取最高的）；
+    - 「无 / 不适用 / 检查通过」起头且括号外没有等级词的行，不定级；
+    - 中文只认明确的标签写法（「严重」「轻微」「严重程度：严重」），句子里的"严重"不算。
+    """
+    levels: list[str] = []
+    for raw in (text or "").splitlines():
+        line = _LINE_PREFIX_RE.sub("", raw.strip()).replace("**", "").replace("__", "")
+        if not line or re.fullmatch(r"[-–—_=*·\s]+", line):
+            continue
+        # 三个等级都列出来的才是量表说明
+        line = _SEVERITY_ENUM_RE.sub(
+            lambda m: "" if len({t.lower() for t in _SEVERITY_TOKEN_RE.findall(m.group(0))}) >= 3 else m.group(0),
+            line,
+        )
+        bare = _BRACKET_SPAN_RE.sub("", line).strip().rstrip("。．.！!；;，, ").strip()
+        tokens = [t.lower() for t in _SEVERITY_TOKEN_RE.findall(bare)]
+        if tokens:
+            levels.extend(tokens)
+            continue
+        if _NONE_LEAD_RE.match(bare):
+            continue
+        m = _ZH_LABEL_RE.match(bare)
+        if m:
+            levels.append(_ZH_SEVERITY_LEVEL[m.group(1)])
+            continue
+        # 括号外说了等级、等级词却写在括号里（"该问题严重（critical）"）：括号里的才算；
+        # 括号外没说到等级的（"本项检查未发现异常（不适用 critical/major/minor）"）仍是不定级
+        if _SEVERITYISH_RE.search(bare):
+            levels.extend(t.lower() for t in _SEVERITY_TOKEN_RE.findall(line))
+    if not levels:
+        return None
+    return max(levels, key=lambda lv: _SEVERITY_RANK[lv])
+
+
+def parse_section_severity(section: str) -> Optional[str]:
+    """检查项小节的严重程度：小节里所有 `### 严重程度` 块里最高的等级；都没有定级为 None.
+
+    报告可能给每个不符合项各写一个严重程度块；只看第一块会把"minor 在前、major 在后"
+    的小节定成 minor。
+    """
+    levels = [
+        lv
+        for m in _SEVERITY_BLOCK_RE.finditer(section or "")
+        if (lv := parse_severity_text(m.group(1)))
+    ]
+    if not levels:
+        return None
+    return max(levels, key=lambda lv: _SEVERITY_RANK[lv])
 
 
 # ---------------------------------------------------------------------------

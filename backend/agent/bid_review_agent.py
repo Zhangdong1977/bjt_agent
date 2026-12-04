@@ -28,6 +28,7 @@ from backend.utils.time_utils import ensure_utc_aware, utc_now
 from backend.utils.review_report_md import (
     extract_field as _extract_md_field,
     parse_page_number,
+    parse_section_severity,
     split_check_item_sections,
 )
 from backend.agent.tools.doc_search import DocSearchTool
@@ -2425,24 +2426,16 @@ class BidReviewAgent(BaseAgent):
     def _extract_severity_from_section(self, section: str) -> Optional[str]:
         """Extract severity from section.
 
+        解析在 utils/review_report_md.parse_section_severity（「无（不适用
+        critical/major/minor）」这类写法不再被当成定级）。
+
         Args:
             section: Section content.
 
         Returns:
             Severity string or None if not found/compliant.
         """
-        import re
-        pattern = r'###\s*严重程度\s*\n(.+?)(?=\n###|\Z)'
-        match = re.search(pattern, section, re.DOTALL)
-        if match:
-            severity_text = match.group(1).strip().lower()
-            if 'critical' in severity_text:
-                return 'critical'
-            elif 'major' in severity_text:
-                return 'major'
-            elif 'minor' in severity_text:
-                return 'minor'
-        return None
+        return parse_section_severity(section)
 
     async def _llm_extract_findings(self, md_content: str) -> list[dict]:
         """Extract findings using LLM.
