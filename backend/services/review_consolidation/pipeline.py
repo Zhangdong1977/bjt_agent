@@ -56,6 +56,8 @@ class ConsolidationOptions:
     budget_seconds: float = 90.0
     call_timeout: float = 60.0
     concurrency: int = 6
+    rate_limit_wait: float = 90.0       # 汇总层调用等集群限流器放行的最长时间（秒）
+    rate_wait_total: float = 150.0      # 单任务累计等限流的额度（秒），用完后回到 10 秒短等待
 
 
 def options_from_settings() -> ConsolidationOptions:
@@ -69,6 +71,8 @@ def options_from_settings() -> ConsolidationOptions:
         budget_seconds=float(s.review_consolidation_budget_seconds),
         call_timeout=float(s.review_consolidation_call_timeout),
         concurrency=int(s.review_consolidation_concurrency),
+        rate_limit_wait=float(getattr(s, "review_consolidation_rate_limit_wait", 90.0)),
+        rate_wait_total=float(getattr(s, "review_consolidation_rate_wait_total", 150.0)),
     )
 
 
@@ -139,6 +143,8 @@ def _make_llm(ctx: ConsolidationContext) -> ConsolidationLlm:
         meter_usage=ctx.meter_usage,
         call_timeout=ctx.options.call_timeout,
         concurrency=ctx.options.concurrency,
+        rate_limit_wait=ctx.options.rate_limit_wait,
+        rate_wait_total=ctx.options.rate_wait_total,
     )
 
 
@@ -774,6 +780,10 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
             row["rejection_related"] = True
 
     _finalize_rejection_risk(ctx, report, rows)
+
+    # 汇总层有调用因等限流超时而退化的，在报告里留一句（各部件自己的降级说明只说"已按条目切分"）
+    if ctx.llm is not None:
+        ctx.degraded.extend(ctx.llm.degraded_notes())
 
     if ctx.options.score_table_enabled:
         table = ctx.score_table

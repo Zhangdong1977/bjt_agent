@@ -361,10 +361,17 @@ class Settings(BaseSettings):
     review_consolidation_call_timeout: float = 60.0
     # 单进程内汇总调用的并行上限
     review_consolidation_concurrency: int = 6
-    # 严重度判定表（doc 33 §3.3，只覆盖 A009/B001/C001/E001）：按表改写清单行等级、表外行不许以 critical
-    # 出现。默认开启（2026-11-29 用户决策：看过口径说明后决定开启）——表的 critical/major 划分是按规则
-    # 与复盘反例编制的，E001 的「未加盖公章」等会从 major 变为 critical。
-    # REVIEW_SEVERITY_TABLE_ENABLED=false 关闭（清单行等级回到模型判定）。
+    # 汇总层调用等集群限流器放行的最长时间（秒）。原先写死 10 秒：与在跑的检查任务并发时汇总层的小请求
+    # 排在大请求后面，2026-12-03 有 25 次调用等不到而退化成逐条罗列（38 号复盘；子代理观测到的最长
+    # 排队 43 秒）。限流等待不占调用超时与阶段预算；单任务累计等待超过下一个配置的额度后，余下调用
+    # 回到 10 秒短等待并照常降级。 env: REVIEW_CONSOLIDATION_RATE_LIMIT_WAIT
+    review_consolidation_rate_limit_wait: float = 90.0
+    # 单任务汇总层累计等限流的额度（秒） env: REVIEW_CONSOLIDATION_RATE_WAIT_TOTAL
+    review_consolidation_rate_wait_total: float = 150.0
+    # 严重度判定表（doc 33 §3.3，只覆盖 A009/B001/C001/E001）：按表改写清单行等级；表外行等级不动、
+    # 标待确认（2026-12-04 起，此前降成 major）。默认开启（2026-11-29 用户决策：看过口径说明后决定
+    # 开启）——表的 critical/major 划分是按规则与复盘反例编制的，E001 的「未加盖公章」等会从 major
+    # 变为 critical。 REVIEW_SEVERITY_TABLE_ENABLED=false 关闭（清单行等级回到模型判定）。
     review_severity_table_enabled: bool = True
     # 图片取证完整性门禁（doc 33 §3.2）：指控「与所附证照不一致」而子代理列出的同类图片没有全部识别时，
     # 该清单行只能判待确认（等级不动）。零 LLM、确定性，默认开启。 REVIEW_IMAGE_EVIDENCE_GATE_ENABLED=false 关闭。

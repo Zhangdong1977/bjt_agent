@@ -1709,6 +1709,8 @@ def test_production_switch_defaults(monkeypatch):
     monkeypatch.delenv("REVIEW_SCORE_TABLE_ENABLED", raising=False)
     monkeypatch.delenv("REVIEW_SEVERITY_TABLE_ENABLED", raising=False)
     monkeypatch.delenv("REVIEW_IMAGE_EVIDENCE_GATE_ENABLED", raising=False)
+    monkeypatch.delenv("REVIEW_CONSOLIDATION_RATE_LIMIT_WAIT", raising=False)
+    monkeypatch.delenv("REVIEW_CONSOLIDATION_RATE_WAIT_TOTAL", raising=False)
     monkeypatch.setattr(pipeline_mod, "options_from_settings", _real_options_from_settings)
     from functools import cache
 
@@ -1720,6 +1722,8 @@ def test_production_switch_defaults(monkeypatch):
     assert options.consolidation_enabled is True, "P1 原子化：用户决策默认开启"
     assert options.grouping_enabled is True, "P1 归组：用户决策默认开启"
     assert options.score_table_enabled is True, "P2 评分表：用户决策默认开启"
+    # 等限流放行：单次 90 秒（子代理观测到的最长排队 43 秒）、单任务累计 150 秒（38 号复盘）
+    assert options.rate_limit_wait == 90.0 and options.rate_wait_total == 150.0
     settings = config_mod.get_settings()
     assert settings.review_severity_table_enabled is True, "3.3 判定表：用户确认口径后默认开启"
     assert settings.review_image_evidence_gate_enabled is True, "3.2 图片取证门禁：零 LLM、确定性，默认开启"
@@ -2582,3 +2586,113 @@ def test_e2e_retro38_stage1_failure_falls_back_to_p0_rows_with_table_applied(mon
     assert checklist["stats"]["seal_conflicts"] == 0
 
 
+# ---------------------------------------------------------------------------
+# 38 号复盘 P1-3：汇总层等集群限流放行（原先写死 10 秒，等不到就退化成逐条罗列且不留说明）
+# ---------------------------------------------------------------------------
+
+import backend.services.llm_rate_limiter as limiter_mod  # noqa: E402
+
+
+def _rate_gate(monkeypatch, *waits):
+    """假的集群限流器：按调用顺序给出每次的等待（秒）或要抛的异常（最后一个重复使用）.
+    返回记录每次调用拿到的最长等待时间的列表."""
+    seen: list = []
+
+    def factory(*args, timeout=None, **kwargs):
+        seen.append(timeout)
+
+        class _Gate:
+            async def __aenter__(self):
+                w = waits[min(len(seen) - 1, len(waits) - 1)]
+                if isinstance(w, Exception):
+                    raise w
+                await asyncio.sleep(w)
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Gate()
+
+    monkeypatch.setattr(limiter_mod, "acquire_llm_rate_limit", factory)
+    monkeypatch.setattr(limiter_mod, "estimate_tokens_from_messages", lambda messages: 1000)
+    return seen
+
+
+class _TimedClient:
+    def __init__(self, seconds=0.0, error=None):
+        self.seconds, self.error, self.calls = seconds, error, 0
+
+    async def generate(self, messages=None, **kwargs):
+        self.calls += 1
+        if self.seconds:
+            await asyncio.sleep(self.seconds)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(content='{"ok": true}', usage=None)
+
+
+def test_call_json_waits_for_the_rate_limit_without_spending_the_budget(monkeypatch):
+    seen = _rate_gate(monkeypatch, 0.15)
+    client = _TimedClient(seconds=0.02)
+    llm = ConsolidationLlm(client, call_timeout=0.2, rate_limit_wait=5.0, rate_wait_total=150.0)
+    budget = CallBudget(0.25)
+    assert asyncio.run(llm.call_json("s", "u", budget=budget)) == {"ok": True}
+    assert seen == [5.0]                       # 等限流的上限是配置的 5 秒（原先写死 10 秒）
+    # 两次调用累计等了 0.3 秒，比整个阶段预算（0.25 秒）还长：等的时间不占预算，第二次照常发出
+    assert asyncio.run(llm.call_json("s", "u", budget=budget)) == {"ok": True}
+    assert client.calls == 2 and not budget.exhausted()
+    assert llm.stats == {"calls": 2, "ok": 2, "failed": 0, "timeout": 0, "skipped": 0, "rate_limited": 0}
+    assert llm.degraded_notes() == []
+
+
+def test_call_json_rate_limit_timeout_is_counted_and_explained(monkeypatch):
+    _rate_gate(monkeypatch, RuntimeError("LLM rate limit: timed out after 5s"))
+    llm = ConsolidationLlm(_TimedClient(), call_timeout=0.2, rate_limit_wait=5.0)
+    assert asyncio.run(llm.call_json("s", "u")) is None
+    assert llm.stats["failed"] == 1 and llm.stats["rate_limited"] == 1
+    assert llm.degraded_notes() == ["汇总层有 1 次调用等待集群限流超时，相关部分已按降级方式给出（见各阶段说明）"]
+    # 模型生成阶段的异常（哪怕文案像限流）不算"等限流超时"
+    _rate_gate(monkeypatch, 0)
+    llm = ConsolidationLlm(_TimedClient(error=RuntimeError("LLM rate limit: upstream 429")), call_timeout=0.2)
+    assert asyncio.run(llm.call_json("s", "u")) is None
+    assert llm.stats["failed"] == 1 and llm.stats["rate_limited"] == 0 and llm.degraded_notes() == []
+
+
+def test_rate_wait_policy_and_budget_extend(monkeypatch):
+    llm = ConsolidationLlm(_TimedClient(), rate_limit_wait=90.0, rate_wait_total=150.0)
+    assert llm._next_rate_wait() == 90.0
+    llm._rate_waited = 100.0
+    assert llm._next_rate_wait() == 50.0       # 只剩累计额度里的余额
+    llm._rate_waited = 150.0
+    assert llm._next_rate_wait() == 10.0       # 累计额度用完：回到 10 秒短等待
+    llm._rate_waited = 400.0
+    assert llm._next_rate_wait() == 10.0
+    # 配置的单次等待不到 10 秒：短等待跟着配置走，不被 10 秒垫高
+    llm = ConsolidationLlm(_TimedClient(), rate_limit_wait=4.0, rate_wait_total=150.0)
+    assert llm._next_rate_wait() == 4.0
+    llm._rate_waited = 150.0
+    assert llm._next_rate_wait() == 4.0
+    budget = CallBudget(0.2)
+    budget.extend(0.5)
+    assert 0.6 < budget.remaining() < 0.75
+    budget.extend(-5)
+    assert budget.remaining() > 0.55
+    # 不走限流器（单测 / 开关关掉）：不碰限流器，等待上限为 0
+    seen = _rate_gate(monkeypatch, 5.0)
+    llm = ConsolidationLlm(_TimedClient(), use_rate_limiter=False, call_timeout=0.2, rate_limit_wait=5.0)
+    assert asyncio.run(llm.call_json("s", "u")) == {"ok": True} and seen == []
+
+
+def test_e2e_rate_limit_timeout_leaves_a_degraded_note(monkeypatch, tmp_path):
+    """归组那次调用等不到限流：按没归组处理，并在清单的降级说明里留一句（不再静默）."""
+    _enable_severity_table(monkeypatch)
+    _rate_gate(monkeypatch, 0, 0, 0, RuntimeError("LLM rate limit: timed out after 90s"), 0)
+    client = RouterClient()
+    report = _run(_session_factory([_main_results(docs=[_tender_doc(tmp_path)])]), client)
+    checklist = report["action_checklist"]
+    assert "汇总层有 1 次调用等待集群限流超时，相关部分已按降级方式给出（见各阶段说明）" in checklist["degraded"]
+    assert checklist["stats"]["total"] == 4 and report["schema_version"] == 2
+    # 第 4 次调用是归组：等不到限流就没发给模型（对账那次照常发出），归组结果为 0
+    assert client.called("归组规则") == 0 and client.called("对账规则") == 1
+    assert checklist["stats"]["grouped_duplicates"] == 0
