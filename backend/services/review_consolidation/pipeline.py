@@ -26,6 +26,7 @@ from backend.services.review_consolidation.common import (
     finalize_checklist,
     get,
     index_check_item_packs,
+    row_inline_severity,
     rule_doc_code,
 )
 from backend.services.review_consolidation.grouping import group_items
@@ -152,6 +153,7 @@ async def _atomize(ctx: ConsolidationContext) -> None:
     ctx.degraded.extend(result.degraded)
     ctx.stats["dropped"] = result.dropped
     ctx.stats["parent_page_dropped"] = result.parent_page_dropped
+    ctx.stats["inline_severity"] = result.inline_severity
 
 
 async def _build_ledger(ctx: ConsolidationContext) -> None:
@@ -734,11 +736,15 @@ def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
     else:
         score = str(ctx.score_table.get("mode"))
     llm_stats = getattr(ctx.llm, "stats", None)
+    table = ctx.stats.get("severity_table") or {}
     return (
         f"task={ctx.task_id} mode={checklist.get('mode')} items={stats.get('total')} "
         f"rule_modes={checklist.get('rule_modes')} dropped={ctx.stats.get('dropped', 0)} "
         f"e001_filtered={ctx.stats.get('e001_filtered', 0)} "
         f"parent_page_unknown={ctx.stats.get('parent_page_dropped', 0)} "
+        f"inline_sev={ctx.stats.get('inline_severity', 0)} "
+        f"table={table.get('table', 0)}/unmatched={table.get('table_unmatched', 0)}"
+        f"/compliant={table.get('compliant_statement', 0)}/low_label={table.get('table_low_label', 0)} "
         f"groups={ctx.stats.get('groups', 0)} ledger={ctx.ledger_status} score={score} "
         f"degraded={len(checklist.get('degraded') or [])} llm={llm_stats} "
         f"risk={ctx.stats.get('rejection_level', '-')} page_limit={ctx.page_limit or '-'} "

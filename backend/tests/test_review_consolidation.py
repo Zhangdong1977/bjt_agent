@@ -2395,3 +2395,128 @@ def test_e2e_page_count_lookup_failure_does_not_block_report(monkeypatch):
     by_key = {r["key"]: r for r in report["action_checklist"]["items"]}
     assert by_key["A004-01-01"]["location"]["pages"] == [1058]      # 查不到上限：不清洗
     assert all("页码超出" not in d for d in report["action_checklist"]["degraded"])
+
+
+# ---------------------------------------------------------------------------
+# 38 号复盘（2026-12-03 生产 7 个任务）：拆分行按行内标签定级；表外 critical 保留并待确认；
+# 严重段跟清单最终等级走；印章冲突经编排层落到清单行上（端到端：假会话 + 脚本化客户端）
+# ---------------------------------------------------------------------------
+
+from backend.services.review_consolidation.atomize import _materialize  # noqa: E402
+from backend.services.review_consolidation.common import continued_sentence, row_inline_severity  # noqa: E402
+
+RETRO38_ITEMS = ("分散否决条款的响应检查", "否决条款检查结果汇总输出")
+RETRO38_EXPL = (
+    "投标文件存在以下问题：\n"
+    "- 不符合项1：投标文件全文未见投标人公章\n"
+    "- 不符合项2：业绩证明材料主体名称与投标人名称不一致（轻微）\n"
+    "- 不符合项3：投标函落款处未加盖公章"
+)
+RETRO38_SUMMARY_EXPL = "汇总：\n- 废标风险项1项：不含税投标总报价超过不含税最高限价"
+RETRO38_BIDDER = "仁泰物业管理有限公司"                # 虚构单位
+RETRO38_UNSEEN = "投标文件全文未见投标人公章"
+RETRO38_LOW = "业绩证明材料主体名称与投标人名称不一致（轻微）"
+RETRO38_SEAL = "投标函落款处未加盖公章"
+RETRO38_OVER = "不含税投标总报价超过不含税最高限价"
+
+
+def _retro38_todos():
+    return [
+        _todo(A009, _items(*RETRO38_ITEMS), tid="todo-a009"),
+        _todo("E001 签字盖章检查.md", [], tid="todo-e001"),
+    ]
+
+
+def _retro38_findings():
+    return [
+        _finding(A009, RETRO38_ITEMS[0], "critical", RETRO38_EXPL, fid="f1"),
+        _finding(A009, RETRO38_ITEMS[1], "critical", RETRO38_SUMMARY_EXPL, fid="f2"),
+    ]
+
+
+def _retro38_item(title, severity, check_no, covers):
+    return {"check_no": check_no, "covers": covers, "title": title, "problem": f"{title}。", "fix": "", "fix_derived": False,
+            "severity": severity, "needs_confirmation": False, "confirm_reason": None, "basis": "",
+            "location": {"doc": "", "pages": [], "location_text": ""}, "source_quote": title}
+
+
+def _retro38_atomize_answer(user: str) -> str:
+    """同一大类的两个检查项在同一次拆分调用里：按 check_no 分别给行."""
+    items = []
+    if RETRO38_ITEMS[0] in user:
+        items += [
+            _retro38_item(RETRO38_UNSEEN, "critical", 1, ["L2"]),
+            _retro38_item(RETRO38_LOW, "critical", 1, ["L3"]),
+            _retro38_item(RETRO38_SEAL, "critical", 1, ["L4"]),
+        ]
+    if RETRO38_ITEMS[1] in user:
+        items.append(_retro38_item(RETRO38_OVER, "critical", 2, ["L2"]))
+    return json.dumps({"items": items}, ensure_ascii=False)
+
+
+def _retro38_results(steps=()):
+    """查询顺序 = generate_overall_report：task, project, todos, findings, tender_docs, bid page_count,
+    图片预识别, user, agent_steps."""
+    return [
+        _Res(one=SimpleNamespace(id="t1", project_id="p1")),
+        _Res(one=SimpleNamespace(id="p1", user_id="u1")),
+        _Res(many=_retro38_todos()), _Res(many=_retro38_findings()), _Res(many=[]), _Res(many=[]),
+        _Res(many=[("image_10.png", "ok", "营业执照", "")]),
+        _Res(one=E2E_USER),
+        _Res(many=list(steps)),
+    ]
+
+
+def _retro38_seal_step():
+    """E001 在商务文件第 3 页的图片上检出投标人公章（agent_steps 的一行）."""
+    content = f"【印章检测】共检出 1 个印章：\n1. 红色圆形印章，置信度0.980：章面文字「{RETRO38_BIDDER}」"
+    return SimpleNamespace(
+        todo_id="todo-e001", step_number=1, step_type="tool_call",
+        tool_args={"tool_calls": [{
+            "name": "understand_image",
+            "arguments": {
+                "image_path": "/ws/投标-101-商务文件_20261203174237_images/page_3_img_1.jpeg",
+                "prompt": "识别投标函落款处的印章",
+            },
+        }]},
+        tool_result={"tool_results": [{"name": "understand_image", "result": {"status": "success", "content": content}}]},
+    )
+
+
+def test_rule_split_rows_take_the_inline_label_instead_of_inheriting():
+    """报告逐条写了等级标签、没有单独的严重程度块：行按标签定级，不再继承检查项的 critical."""
+    expl = ("投标文件存在以下问题：\n"
+            "- 不符合项3-1（重要）：业绩证明材料的主体名称与投标人名称不一致\n"
+            "- 不符合项3-2（轻微）：投标保证金章节仅以表格填写“已缴纳”\n"
+            "- 不符合项3-3（minor）：投标函声明引用的条款号有误\n"
+            "- 不符合项3-4：授权委托书未填写日期")
+    source = _sources(_pack(A009, "分散否决条款的响应检查", expl, sev="critical"))[0]
+    rows, inline = _materialize(source, rule_split_rows(source))
+    assert inline == 3
+    assert [(r["severity"], r["severity_inherited"]) for r in rows] == [
+        ("major", False), ("minor", False), ("minor", False), ("critical", True),
+    ]
+    for row, lead in zip(rows[:3], ("1（重要）：业绩证明材料", "2（轻微）：投标保证金章节", "3（minor）：投标函声明引用")):
+        assert row["title"].startswith(lead), row["title"]
+    # 模型给了等级的行：以模型给的为准，不看标签
+    given = _model_item(title="业绩证明材料主体名称与投标人名称不一致（轻微）",
+                        source_quote="业绩证明材料的主体名称与投标人名称不一致")
+    rows, inline = _materialize(source, validate_atomize_output({"items": [given]}, [source]).rows)
+    assert inline == 0 and rows[0]["severity"] == "critical" and rows[0]["severity_inherited"] is False
+    # 标签写在这一句的末尾、标题被截断没带上：看问题原文里以标题开头的那一句；别的小条的标签不算
+    long_expl = ("投标文件存在以下问题：\n"
+                 "- 不符合项4-1：技术文件第六章资格审查材料未按要求附上拟委任项目负责人汇总表，"
+                 "项目负责人信息未在资格审查材料中汇总填报（严重程度：minor）。\n"
+                 "　　- 项目负责人数量 1 人，满足要求\n"
+                 "- 不符合项4-2：项目负责人身份证明材料模糊不清")
+    source = _sources(_pack("C002 项目负责人检查.md", "项目负责人数量与证明材料完整性检查", long_expl, sev="critical"))[0]
+    rows, inline = _materialize(source, rule_split_rows(source))
+    assert inline == 1
+    assert [(r["severity"], r["severity_inherited"]) for r in rows] == [("minor", False), ("critical", True)]
+    assert rows[0]["title"].endswith("…")                       # 标题被截断，标签不在标题里
+    # 没截断的标题不看问题描述；截断了但对不上问题描述的第一句，也不看
+    assert row_inline_severity("项目负责人身份证明材料模糊", "…（严重程度：minor）") is None
+    assert row_inline_severity("项目负责人身份证明材料模糊、无法辨认是否为原件…", "无关的文字（严重程度：minor）") is None
+    assert continued_sentence("投标文件存在以下问题", "别的内容") == ""
+
+
