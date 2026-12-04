@@ -2520,3 +2520,65 @@ def test_rule_split_rows_take_the_inline_label_instead_of_inheriting():
     assert continued_sentence("投标文件存在以下问题", "别的内容") == ""
 
 
+def test_e2e_retro38_table_decisions_seal_conflict_and_report_sections(monkeypatch):
+    _enable_severity_table(monkeypatch)
+    _set_options(monkeypatch, score_table_enabled=False, grouping_enabled=False)
+    client = RouterClient(routes=[("拆分规则", _retro38_atomize_answer)], default=_risk_answer("报价超最高限价"))
+    report = _run(_session_factory([_retro38_results(steps=[_retro38_seal_step()])]), client)
+
+    items = {r["title"]: r for r in report["action_checklist"]["items"]}
+    # 表外的 critical 保留，并写明是按子代理的判定保留
+    unseen = items[RETRO38_UNSEEN]
+    assert (unseen["severity"], unseen["severity_source"], unseen["needs_confirmation"]) == ("critical", "table_unmatched", True)
+    assert "按子代理判定的「严重」保留" in unseen["confirm_reason"]
+    assert "seal_conflict_with" not in unseen                 # 「全文未见公章」没点文书：不硬对到某一张图
+    # 行文自带「（轻微）」：不按判定表的"不一致"升成 critical
+    low = items[RETRO38_LOW]
+    assert (low["severity"], low["severity_source"], low["needs_confirmation"]) == ("minor", "table_low_label", False)
+    assert low["severity_before_table"] == "critical" and low["severity_table_keyword"] == "不一致"
+    # 只做人工确认的汇总检查项：表外、封顶 major、待确认
+    over = items[RETRO38_OVER]
+    assert (over["severity"], over["severity_source"], over["needs_confirmation"]) == ("major", "table_unmatched", True)
+    assert over["severity_before_table"] == "critical" and "只做人工确认、按「重要」列出" in over["confirm_reason"]
+    # E001 在同一份文书的图片上检出了印章：待确认并写明冲突，等级不动
+    seal = items[RETRO38_SEAL]
+    assert seal["severity"] == "critical" and seal["needs_confirmation"] is True and seal["seal_conflict_with"] == ["E001"]
+    assert seal["confirm_reason"] == (
+        f"E001 签字盖章检查在「投标-101-商务文件 第3页」的图片 page_3_img_1.jpeg 上检出印章"
+        f"（章面文字「{RETRO38_BIDDER}」），与本行「未盖章 / 无印章」的结论不一致；请人工核对原件"
+    )
+    assert "判定表" in seal["confirm_reason_before_seal_conflict"]
+    assert report["action_checklist"]["stats"]["seal_conflicts"] == 1
+    assert any("E001 的印章检出结果" in d for d in report["action_checklist"]["degraded"])
+    # 严重段 = 名下清单主行的最终等级：汇总条目（封顶 major）不再出现在 critical 段
+    keys = lambda sec: sorted(k for e in report["risk_sections"][sec] for k in e["item_keys"])  # noqa: E731
+    assert keys("critical") == sorted([unseen["key"], seal["key"], low["key"]])
+    assert keys("major") == [over["key"]] and keys("minor") == []
+    assert report["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 0}
+    # 涉废标的两个 critical 都待确认：废标风险等级为中（表外 critical 不算已坐实）
+    assert report["rejection_risk"]["level"] == "中"
+
+
+def test_e2e_retro38_stage1_failure_falls_back_to_p0_rows_with_table_applied(monkeypatch):
+    """原子化整体失败：清单退回检查项粒度，判定表照样定级，严重段仍与清单一致."""
+    _enable_severity_table(monkeypatch)
+    _set_options(monkeypatch, score_table_enabled=False, grouping_enabled=False)
+
+    async def _boom(ctx):
+        raise RuntimeError("atomize crashed")
+
+    monkeypatch.setattr(pipeline_mod, "run_stage1", _boom)
+    client = RouterClient(default=_risk_answer("报价超最高限价"))
+    report = _run(_session_factory([_retro38_results()]), client)
+    checklist = report["action_checklist"]
+    assert checklist["mode"] == "check_item"
+    by_item = {r["check_item"]: r for r in checklist["items"]}
+    detail, summary = by_item[RETRO38_ITEMS[0]], by_item[RETRO38_ITEMS[1]]
+    # 整个检查项合成的一行：问题描述里有好几条（其中一条带「轻微」），标签代表不了整行——按表
+    assert (detail["severity"], detail["severity_source"]) == ("critical", "table")
+    assert (summary["severity"], summary["severity_source"], summary["needs_confirmation"]) == ("major", "table_unmatched", True)
+    keys = lambda sec: sorted(k for e in report["risk_sections"][sec] for k in e["item_keys"])  # noqa: E731
+    assert keys("critical") == [detail["key"]] and keys("major") == [summary["key"]]
+    assert checklist["stats"]["seal_conflicts"] == 0
+
+

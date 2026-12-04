@@ -197,13 +197,14 @@ async def _run_parts(parts: list[tuple[str, Any]], ctx: ConsolidationContext) ->
 
 
 async def run_stage1(ctx: ConsolidationContext) -> None:
-    """A 原子化与 C1 评分台账并行（共用阶段预算）；各自失败互不影响."""
+    """A 原子化与 C1 评分台账并行（共用阶段预算）；各自失败互不影响；末尾按判定表定级."""
     ctx.started_at = time.monotonic()
     score_on = ctx.options.score_table_enabled
     atomize_on = ctx.options.consolidation_enabled
     if not score_on and not atomize_on:
         ctx.rows = _apply_e001_filter(ctx, p0_rows(ctx))
         ctx.rows_initialized = True
+        table_pass(ctx)
         return
     try:
         ctx.llm, ctx.budget = _make_llm(ctx), CallBudget(ctx.options.budget_seconds)
@@ -212,6 +213,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
         ctx.rows = _apply_e001_filter(ctx, p0_rows(ctx))
         ctx.rows_initialized = True
         ctx.degraded.append("汇总层 LLM 客户端创建失败，清单按检查项粒度给出")
+        table_pass(ctx)
         return
 
     parts: list[tuple[str, Any]] = []
@@ -224,6 +226,9 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
         ctx.rows = p0_rows(ctx)
     ctx.rows = _apply_e001_filter(ctx, ctx.rows)
     ctx.rows_initialized = True
+    # 判定表在这里就定级：后面 build_report_input 组装总体报告的严重段时看到的才是最终等级
+    # （38 号复盘：严重段用的是定级前的等级，16 条 critical 落错了段）
+    table_pass(ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +622,21 @@ def _severity_table_step(
         return {}
 
 
+def table_pass(ctx: ConsolidationContext, *, only_new: bool = False) -> None:
+    """对 ctx.rows 跑一遍判定表，统计并进 ctx.stats["severity_table"]（多次跑的计数累加）."""
+    if not ctx.rows:
+        return
+    stats = _severity_table_step(
+        ctx.rows, only_new=only_new, ignore_seal_terms=not task_has_e001(ctx.todos, ctx.findings),
+    )
+    if not stats:
+        return
+    merged = dict(ctx.stats["severity_table"]) if only_new and ctx.stats.get("severity_table") else {}
+    for k, v in stats.items():
+        merged[k] = merged.get(k, 0) + v if isinstance(v, (int, float)) else v
+    ctx.stats["severity_table"] = merged
+
+
 def _image_gate_enabled() -> bool:
     try:
         from backend.config import get_settings
@@ -629,6 +649,7 @@ def _image_gate_enabled() -> bool:
 def reconcile_step(ctx: ConsolidationContext) -> None:
     """D：确定性预检 + 图片取证门禁。任何失败都只是不调和，绝不阻塞报告.
 
+    - 补跑判定表（只处理还没定级的行）；
     - 预检：指控行 vs 其它大类的肯定性结论（同一主体 + 同一属性）→ 降为 major + 待确认；
     - 印章冲突：E001 在某页检出了印章、别的规则却说这一页没盖章 → 待确认并写明冲突（等级不动）；
     - 门禁：指控行所属子代理的取证里，章节图片清单有列出了却没识别的图（也没做过预识别）→ 只能判待确认
@@ -637,11 +658,9 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
     if not ctx.rows:
         return
     try:
-        has_e001 = task_has_e001(ctx.todos, ctx.findings)
-        # 顺序要紧：先按判定表定级，再做矛盾调和——反过来会把调和刚降下来的 critical 升回去
-        ctx.stats["severity_table"] = _severity_table_step(
-            ctx.rows, ignore_seal_terms=not has_e001,
-        )
+        # 判定表已在 run_stage1 末尾定过级；这里只补 stage1 之后才出现的行，再做矛盾调和——
+        # 顺序要紧，反过来会把调和刚降下来的 critical 升回去
+        table_pass(ctx, only_new=True)
         from backend.services.review_consolidation.conflicts import (
             check_image_evidence,
             evidence_from_task,
@@ -735,18 +754,15 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
 
     返回 action_checklist；同时就地更新 report（schema_version=2）。
     """
-    has_e001 = task_has_e001(ctx.todos, ctx.findings)
     if ctx.rows_initialized:
         rows = ctx.rows
     else:
-        rows = ctx.rows or p0_rows(ctx)
-        rows = _apply_e001_filter(ctx, rows)
+        rows = _apply_e001_filter(ctx, ctx.rows or p0_rows(ctx))
+        ctx.rows, ctx.rows_initialized = rows, True
 
-    # 严重度判定表（doc 33 的 3.3）：原子化 / 规则切分的行已在 reconcile_step 里按表定过级；
+    # 严重度判定表（doc 33 的 3.3）：原子化 / 规则切分的行已在 run_stage1 末尾按表定过级；
     # 这里只补兜底生成的行（stage1 失败时 ctx.rows 为空，P0 行是上面这一句才生成的）
-    stats = _severity_table_step(rows, only_new=True, ignore_seal_terms=not has_e001)
-    if stats:
-        ctx.stats["severity_table"] = stats
+    table_pass(ctx, only_new=True)
 
     # 涉废标回填：规则编码之外的行，按所属检查项是否被总体报告判"涉及废标条款"
     judged: set[str] = set()
