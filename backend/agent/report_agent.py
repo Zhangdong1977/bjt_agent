@@ -213,20 +213,35 @@ def build_report_input(
     等级取该组清单主行里最高的——清单行已按判定表定过级、矛盾调和也可能降过级，
     比子代理当初写在明细里的等级准（38 号复盘：严重段用的是定级前的等级，16 条
     critical 落错了段）；同时把行键记到返回值的 item_keys（供涉废标回填，不进 LLM 输入）。
+
+    一个检查项的清单行等级不一（一对多拆分后各按判定表定了级）时，最高等级的行
+    留在主组，其余各按自己的等级另立一组（split_lower，同检查项、同要求文字）：
+    每一行只进与自己等级相同的那一段，不会被更高一段的条目算进"严重 N 项"、
+    也不会跟着回填涉废标标记（38 号复盘 P1-2 的残余，12-04 预发布 E2E 实测）。
+    severity_dist 按"检查项×等级"计（这种检查项在两处各计 1），risk_item_count
+    仍是其中有问题的检查项数（拆出来的组不计）。
     """
-    titles_by_unit: dict[tuple[str, str], list[str]] = {}
-    keys_by_unit: dict[tuple[str, str], list[str]] = {}
-    severity_by_unit: dict[tuple[str, str], str] = {}
+    # unit -> [(标题, 行键, 等级)]，只收清单主行
+    rows_by_unit: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
     if action_items is not None:
         for row in action_items:
             if not isinstance(row, dict) or not row.get("group_primary", True):
                 continue
             unit = (str(row.get("rule_code") or ""), norm_name(row.get("check_item")))
-            titles_by_unit.setdefault(unit, []).append(str(row.get("title") or ""))
-            keys_by_unit.setdefault(unit, []).append(str(row.get("key") or ""))
-            row_severity = _normalize_severity(row.get("severity"))
-            if unit not in severity_by_unit or _SEVERITY_RANK[row_severity] > _SEVERITY_RANK[severity_by_unit[unit]]:
-                severity_by_unit[unit] = row_severity
+            rows_by_unit.setdefault(unit, []).append(
+                (str(row.get("title") or ""), str(row.get("key") or ""), _normalize_severity(row.get("severity")))
+            )
+
+    def _unit_parts(unit: tuple[str, str]) -> list[tuple[str, list[str], list[str]]]:
+        """一个检查项的清单行按等级拆开：[(等级, 标题, 行键)]，最高等级在前，没有行的等级不出现在结果里."""
+        rows = rows_by_unit.get(unit, [])
+        top = max((sev for _, _, sev in rows), key=lambda s: _SEVERITY_RANK[s], default=None)
+        order = [top] + [sev for sev in SEVERITY_ORDER if sev != top]
+        return [
+            (sev, [t for t, _, s in rows if s == sev], [k for _, k, s in rows if s == sev])
+            for sev in order
+            if any(s == sev for _, _, s in rows)
+        ]
 
     # 1) 非合规 findings → 按大类+检查项分组
     groups_by_category: dict[str, list[dict]] = {}
@@ -245,15 +260,17 @@ def build_report_input(
         if g is None:
             titles: list[str] = []
             unit_keys: list[str] = []
+            lower_parts: list[tuple[str, list[str], list[str]]] = []
             if action_items is not None:
                 unit = (
                     _rule_doc_code(cat_name),
                     norm_name(str(ident) if named else UNNAMED_CHECK_ITEM),
                 )
-                titles = titles_by_unit.get(unit, [])
-                unit_keys = keys_by_unit.get(unit, [])
-                if titles:
-                    severity = severity_by_unit[unit]
+                parts = _unit_parts(unit)
+                if parts:
+                    severity = parts[0][0]
+                    titles, unit_keys = parts[0][1], parts[0][2]
+                    lower_parts = parts[1:]
             g = {
                 "id": None,  # 稍后统一编号
                 "severity": severity,
@@ -268,7 +285,20 @@ def build_report_input(
                 "_from_rows": bool(titles),
             }
             identity_map[key] = g
-            groups_by_category.setdefault(cat_name, []).append(g)
+            bucket = groups_by_category.setdefault(cat_name, [])
+            bucket.append(g)
+            # 低于最高等级的行另立一组，紧跟主组
+            for sev, low_titles, low_keys in lower_parts:
+                bucket.append({
+                    "id": None,
+                    "severity": sev,
+                    "check_item": g["check_item"],
+                    "requirement": g["requirement"],
+                    "issue": _join_item_titles(low_titles),
+                    "count": len(low_keys),
+                    "_item_keys": low_keys,
+                    "_split_lower": True,
+                })
         g["count"] += 1
         # 等级取自清单行的组不再按明细的等级上调
         if not g.get("_from_rows") and _SEVERITY_RANK[severity] > _SEVERITY_RANK[g["severity"]]:
@@ -315,16 +345,18 @@ def build_report_input(
     categories.sort(key=lambda c: c["code"])
     dist = {sev: 0 for sev in SEVERITY_ORDER}
     item_keys: dict[str, list[str]] = {}
+    risk_item_count = 0
     for cat in categories:
         for i, g in enumerate(cat["risk_groups"], start=1):
             g["id"] = f"{cat['code']}#{i}"
             keys = g.pop("_item_keys", [])
             g.pop("_from_rows", None)
+            if not g.pop("_split_lower", False):
+                risk_item_count += 1
             if keys:
                 item_keys[g["id"]] = keys
             dist[g["severity"]] += 1
 
-    risk_item_count = sum(dist.values())
     summary = {
         "category_count": len(todos),
         "check_item_count": check_item_count,
@@ -642,6 +674,46 @@ def _final_severity_by_group(
     return out
 
 
+def _split_keys_by_level(
+    keys: list[str],
+    level: str,
+    by_key: dict[str, dict],
+) -> tuple[list[str], dict[str, list[str]]]:
+    """把条目名下的清单行按最终等级拆开：返回 (与本段等级相同的行键, {其它等级: 行键}).
+
+    清单里找不到的行留在本段（与拆分之前的行为一致）。
+    """
+    same: list[str] = []
+    others: dict[str, list[str]] = {}
+    for k in keys:
+        row = by_key.get(k)
+        sev = _normalize_severity(row.get("severity")) if row is not None else level
+        if sev == level:
+            same.append(k)
+        else:
+            others.setdefault(sev, []).append(k)
+    return same, others
+
+
+def _split_group(group: dict, level: str, keys: list[str], by_key: dict[str, dict]) -> dict:
+    """组装时才发现等级不同的行（组装输入之后被矛盾调和降了级，或归并在别的组里的次要行）
+    补成的风险组：同检查项、同要求文字，说明只取这些行的标题."""
+    return {
+        "id": f"{group.get('id')}@{level}",
+        "severity": level,
+        "check_item": group.get("check_item"),
+        "requirement": group.get("requirement"),
+        "issue": _join_item_titles([str(by_key[k].get("title") or "") for k in keys]),
+        "count": len(keys),
+        "split_lower": True,
+    }
+
+
+def _with_row_titles(group: dict, keys: list[str], by_key: dict[str, dict]) -> dict:
+    """条目的说明只留还在它名下的行的标题（原说明是组装输入时按当时的行拼的）."""
+    return dict(group, issue=_join_item_titles([str(by_key[k].get("title") or "") for k in keys]))
+
+
 def assemble_report(
     report_input: dict,
     llm_output: Optional[dict],
@@ -655,9 +727,12 @@ def assemble_report(
     """组装最终总体报告；LLM 输出逐项校验，缺失/不合法的部分就地降级.
 
     action_items：清单行（可选）。给了就给每个风险条目加 action_count（该条目
-    下各检查项的清单主行数 = item_keys 里的主行数；原 count = 检查项数不动），
+    下列出的清单主行数 = item_keys 里的主行数；原 count = 风险组数不动），
     并带上 item_keys 供回填涉废标标记；风险条目归到哪个严重段，以它名下清单主行的
-    最终等级为准（见 _final_severity_by_group）。
+    最终等级为准（见 _final_severity_by_group）——而条目里只列与该段等级相同的行：
+    名下还有别的等级的行的（组装输入之后被调和降了级的，或后来归并进来的次要行），
+    这些行按自己的等级在同大类对应段里另列一条（见 _split_keys_by_level / _split_group），
+    每一行只出现在一段。
     action_checklist / score_table：给了才是 schema_version 2。
     """
     categories = report_input["categories"]
@@ -667,16 +742,43 @@ def assemble_report(
     judgments = _validated_judgments(llm_output or {})
     final_severity = _final_severity_by_group(categories, item_keys, action_items)
 
+    # 各大类按最终等级排好的 (风险组, 行键)：名下还有别的等级的行（组装输入之后被调和降了级的，
+    # 或归并在别的组里的次要行），在这里按行自己的等级拆开
+    by_key = (
+        {str(r.get("key") or ""): r for r in action_items if isinstance(r, dict)}
+        if action_items is not None else {}
+    )
+    placed_by_cat: list[list[tuple[dict, str, list[str]]]] = []
+    split_cats: set[int] = set()
+    for ci, cat in enumerate(categories):
+        placed: list[tuple[dict, str, list[str]]] = []
+        for g in cat["risk_groups"]:
+            level = final_severity.get(g["id"], g["severity"])
+            keys = list(item_keys.get(g["id"]) or [])
+            others: dict[str, list[str]] = {}
+            if by_key and keys:
+                keys, others = _split_keys_by_level(keys, level, by_key)
+                if others:
+                    split_cats.add(ci)
+                    if keys:
+                        g = _with_row_titles(g, keys, by_key)
+            # 名下的行全部拆去了别的段（比如后来都归并成了别的组的次要行）：这个组自己不再成条目
+            if keys or not others:
+                placed.append((g, level, keys))
+            for sev in SEVERITY_ORDER:
+                if others.get(sev):
+                    placed.append((_split_group(g, sev, others[sev], by_key), sev, others[sev]))
+        placed_by_cat.append(placed)
+
     sections: dict[str, list[dict]] = {sev: [] for sev in SEVERITY_ORDER}
     dist = {sev: 0 for sev in SEVERITY_ORDER}
-    for cat in categories:
-        # 组装输入之后又被调和降过级的条目：模型写的段落摘要没覆盖它（或提到了已挪走的条目），
-        # 这一个大类的各段都用原文摘录
-        reworded = any(
-            final_severity.get(g["id"], g["severity"]) != g["severity"] for g in cat["risk_groups"]
-        )
+    for ci, cat in enumerate(categories):
+        placed = placed_by_cat[ci]
+        # 组装输入之后又被调和降过级的条目，或名下的行被拆到了别的段：模型写的段落摘要
+        # 没覆盖它（或提到了已挪走的行），这一大类的各段都用原文摘录
+        reworded = ci in split_cats or any(level != g["severity"] for g, level, _ in placed)
         for sev in SEVERITY_ORDER:
-            groups = [g for g in cat["risk_groups"] if final_severity.get(g["id"], g["severity"]) == sev]
+            groups = [(g, ks) for g, level, ks in placed if level == sev]
             if not groups:
                 continue
             dist[sev] += len(groups)
@@ -685,9 +787,9 @@ def assemble_report(
                 "rule_doc": cat["name"],
                 "rule_doc_code": cat["code"],
                 "count": len(groups),
-                "summary": summary or _fallback_summary(groups),
+                "summary": summary or _fallback_summary([g for g, _ in groups]),
             }
-            keys = [k for g in groups for k in item_keys.get(g["id"], [])]
+            keys = [k for _, ks in groups for k in ks]
             if action_items is not None:
                 n = sum(1 for k in keys if k in primary_keys)
                 if n:
@@ -697,7 +799,7 @@ def assemble_report(
             if sev == "critical":
                 entry["rejection_related"] = bool(
                     cat["rejection_by_rule"]
-                    or any(judgments.get(g["id"]) for g in groups)
+                    or any(judgments.get(g["id"]) for g, _ in groups)
                 )
             sections[sev].append(entry)
 
