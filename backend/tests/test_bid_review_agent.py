@@ -1,11 +1,13 @@
 """Tests for BidReviewAgent - TDD approach."""
 
 import json
+import inspect
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 import tempfile
 import asyncio
 
+from backend.agent import bid_review_agent as review_agent_module
 from backend.agent.bid_review_agent import BidReviewAgent
 from backend.utils.review_report_md import (
     extract_field,
@@ -735,6 +737,31 @@ class TestNoIssueSeverityParsing:
         assert len(findings) == 1
         assert findings[0]["is_compliant"] is False and findings[0]["severity"] == "critical"
         assert findings[0]["location_page"] == 12 and findings[0]["suggestion"] == "调整报价。"
+
+class TestTaskPromptRequirements:
+    """任务提示词里的硬要求（38 号复盘 P0-1 / P1-5）：只能靠提示词单测 + 预发布 E2E + 上线后观察来验证."""
+
+    def test_no_issue_section_must_say_only_none(self):
+        assert "critical/major/minor 三者之一" in review_agent_module._SEVERITY_FIELD_RULE
+        assert "没有不符合项时只写「无」" in review_agent_module._SEVERITY_FIELD_RULE
+
+    def test_missing_material_conclusion_must_check_bid_own_declaration(self):
+        lines = review_agent_module._TASK_EXEC_REQUIREMENTS.splitlines()
+        assert len(lines) == 10 and lines[0] == "执行要求：" and lines[1] == "对上述每一个检查项，你必须："
+        # 25 号的硬门禁（第 6 条）原样保留；新增的第 7 条在它之后、"继续下一个检查项"之前
+        assert lines[7].startswith("6. 判定\"未提供某证明材料图片\"前，必须先用 get_section_images 核对")
+        rule7 = lines[8]
+        assert rule7.startswith("7. 判定投标文件\"未提供/缺失\"某材料、印章或签字之前，先在投标文件中检索该材料自身有无声明或递交方式说明")
+        assert "声明不能替代招标文件要求随投标文件提交的材料" in rule7
+        assert "材料未随投标文件附上（投标文件声明为 XX 方式递交）" in rule7
+        assert "招标文件允许另行递交/现场递交的，不高于 minor" in rule7
+        assert "招标文件要求随附而未附的，按缺失判定" in rule7
+        assert lines[9] == "8. 记录结果后，继续下一个检查项"
+
+    def test_run_review_uses_these_constants(self):
+        source = inspect.getsource(BidReviewAgent.run_review)
+        assert "{_TASK_EXEC_REQUIREMENTS}" in source and "{_SEVERITY_FIELD_RULE}" in source
+
 
 class TestCheckItemNameAttribution:
     """检查项归位（历史缺陷：_parse_md_findings 提取了节标题却丢弃，全部落到

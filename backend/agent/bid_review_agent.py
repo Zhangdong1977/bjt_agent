@@ -53,6 +53,24 @@ settings = get_settings()
 # （复盘 §7.3：usage 表 14 条 timeout、节点日志 0 条）。需要进节点日志的告警走这个 logger。
 _observability_logger = logging.getLogger(__name__)
 
+# 任务提示词里的「执行要求」（run_review 的 task；单独成常量是为了能对提示词做单测）
+_TASK_EXEC_REQUIREMENTS = """执行要求：
+对上述每一个检查项，你必须：
+1. 调用 search_tender_doc(文档类型="tender", query="关键词") 查找招标书中的要求
+2. 调用 search_tender_doc(文档类型="bid", query="关键词") 查找投标书中所有对应位置
+3. 如需精确判断，调用 compare_bid(requirement=..., bid_content=...) 进行深入比对
+4. 如搜索结果含 image_refs，优先使用 understand_image 分析图片；understand_image 失败时再用 get_image_ocr
+5. 如果 get_section_images 返回"无图片"，不要立即判定为无图片。改用 search_tender_doc(query="相关关键词") 搜索，结果可能包含 image_refs
+6. 判定"未提供某证明材料图片"前，必须先用 get_section_images 核对该材料所在章节的完整图片清单（关键词搜索只覆盖命中行附近，多张扫描件常连排在同一超长行，搜索结果可能只展示部分图片）；章节内仍有未识别图片时，该材料只能判定"无法确认（另有 N 张图片未识别）"，不得判定"未提供"，禁止以"未识别的均为报表正文"等推测替代核对
+7. 判定投标文件"未提供/缺失"某材料、印章或签字之前，先在投标文件中检索该材料自身有无声明或递交方式说明（如"XX 另册单独递交""开标时现场提供""原件备查"）。声明不能替代招标文件要求随投标文件提交的材料，但结论必须如实写成"材料未随投标文件附上（投标文件声明为 XX 方式递交）"，并按招标文件对递交方式的要求定级：招标文件允许另行递交/现场递交的，不高于 minor；招标文件要求随附而未附的，按缺失判定
+8. 记录结果后，继续下一个检查项"""
+
+# 报告格式说明里关于 `### 严重程度` 的写法（单独成常量是为了能对提示词做单测）
+_SEVERITY_FIELD_RULE = (
+    "`### 严重程度`（有不符合项时写 critical/major/minor 三者之一；没有不符合项时只写「无」，"
+    "不要写「不适用 critical/major/minor」之类的说明）"
+)
+
 # Module-level LLM concurrency semaphore: shared across all BidReviewAgent instances
 # within the same process (Celery worker). Limits concurrent LLM API calls to
 # avoid overwhelming the MiniMax API rate limit.
@@ -1488,19 +1506,11 @@ class BidReviewAgent(BaseAgent):
 共有 {total_items} 个检查项：
 {check_list_str}
 
-执行要求：
-对上述每一个检查项，你必须：
-1. 调用 search_tender_doc(文档类型="tender", query="关键词") 查找招标书中的要求
-2. 调用 search_tender_doc(文档类型="bid", query="关键词") 查找投标书中所有对应位置
-3. 如需精确判断，调用 compare_bid(requirement=..., bid_content=...) 进行深入比对
-4. 如搜索结果含 image_refs，优先使用 understand_image 分析图片；understand_image 失败时再用 get_image_ocr
-5. 如果 get_section_images 返回"无图片"，不要立即判定为无图片。改用 search_tender_doc(query="相关关键词") 搜索，结果可能包含 image_refs
-6. 判定"未提供某证明材料图片"前，必须先用 get_section_images 核对该材料所在章节的完整图片清单（关键词搜索只覆盖命中行附近，多张扫描件常连排在同一超长行，搜索结果可能只展示部分图片）；章节内仍有未识别图片时，该材料只能判定"无法确认（另有 N 张图片未识别）"，不得判定"未提供"，禁止以"未识别的均为报表正文"等推测替代核对
-7. 记录结果后，继续下一个检查项
+{_TASK_EXEC_REQUIREMENTS}
 
 所有 {total_items} 个检查项完成后，调用 write_file 将完整结果写入 {output_md_path}。
 
-写入时每个检查项使用固定小节结构：`## 检查项N: 名称`，内含 `### 规则项`、`### 招标书要求`、`### 投标文件内容`、`### 不符合项说明`、`### 严重程度`（critical/major/minor）；对每个不符合项还必须追加两个小节：
+写入时每个检查项使用固定小节结构：`## 检查项N: 名称`，内含 `### 规则项`、`### 招标书要求`、`### 投标文件内容`、`### 不符合项说明`、{_SEVERITY_FIELD_RULE}；对每个不符合项还必须追加两个小节：
 - `### 页码`：该问题在投标文件中的页码（纯数字；正文引用格式如"第 X 页"时填 X；确实无法定位时填"未知"）
 - `### 整改建议`：一句话可执行的修改建议（如"在投标函落款处补盖投标人公章"）
 
