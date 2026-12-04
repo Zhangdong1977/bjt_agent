@@ -110,18 +110,22 @@ def inspect_switches_on(ck: c.Checks, label: str, report: dict, rows: list):
         ck.add(f"[{label}] P2 评分表：estimated/risk 行 100% 有可核对引用（29 号 §八 #5）", not no_ref,
                {"missing": no_ref[:5], "status": status})
         ck.note(f"{label}.score_rows_status", status)
-    # 判定表：只覆盖 A009/B001/C001/E001。硬规则 = 表外行（table_unmatched）不许以 critical 出现
-    table_rows = [x for x in rows if x.get("severity_source") in ("table", "table_unmatched", "compliant_statement")]
+    # 判定表：只覆盖 A009/B001/C001/E001。2026-12-04（38 号复盘）起表外行不再降成 major：
+    # 等级保留、必须标待确认；行文自带「（轻微）/（minor）」的行不按表往上调（table_low_label）
+    table_rows = [x for x in rows if x.get("severity_source") in ("table", "table_unmatched", "compliant_statement", "table_low_label")]
     in_scope = [x for x in rows if str(x.get("rule_code") or "")[:4] in SEVERITY_TABLE_RULES]
     ck.add(f"[{label}] 判定表生效：四个规则覆盖范围内存在按表定级的行", bool(table_rows) or not in_scope,
            f"table_rows={len(table_rows)} in_scope_rows={len(in_scope)} source={dict(Counter(x.get('severity_source') for x in in_scope))}")
-    unmatched_crit = [x.get("key") for x in rows if x.get("severity_source") == "table_unmatched" and x.get("severity") == "critical"]
-    ck.add(f"[{label}] 判定表硬规则：表外行（table_unmatched）0 条 critical", not unmatched_crit, unmatched_crit[:5])
+    unmatched_crit = [x.get("key") for x in rows if x.get("severity_source") == "table_unmatched"
+                      and x.get("severity") == "critical" and not x.get("needs_confirmation")]
+    ck.add(f"[{label}] 判定表硬规则：表外行（table_unmatched）保留 critical 的必须标待确认", not unmatched_crit, unmatched_crit[:5])
     # 合规说明行（2026-11-29 修复）：标题「…未发现不符合项」、正文没有问题措辞的行不是修改事项——
     # 只能是 minor 且不标待确认；出现 critical / major 就是把「没有这个问题」判成了有问题
     bad_compliant = [x.get("key") for x in rows if x.get("severity_source") == "compliant_statement"
                      and (x.get("severity") != "minor" or x.get("needs_confirmation"))]
     ck.add(f"[{label}] 判定表：合规说明行（compliant_statement）只能是 minor 且不待确认", not bad_compliant, bad_compliant[:5])
+    bad_low = [x.get("key") for x in rows if x.get("severity_source") == "table_low_label" and x.get("severity") != "minor"]
+    ck.add(f"[{label}] 判定表：行文自带「（轻微）/（minor）」的行（table_low_label）只能是 minor", not bad_low, bad_low[:5])
     # 33 号 3.3 验收：同一检查项内部的严重度种类数 ≤2（判定表本身定义了多种的，以判定表为准——每张表最多两档）；
     # 「签章缺失」类（E001）不再出现 critical 与 minor 并存。
     # 只看按表定级的行（source=table）：表外待确认行保留的是模型原判，合规说明行只是信息，都不计入种类。
