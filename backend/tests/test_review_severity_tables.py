@@ -1,8 +1,8 @@
 """严重度判定表（doc 33 的 3.3）单测.
 
 纯函数，不依赖数据库与 LLM。覆盖：表命中 / 表存在但没对上 / 无表三条路径；A009 / B001 /
-C001 / E001 各至少 3 条按规则文档反例构造的 symptom；"表外的不许自行升为 critical"；
-同一检查项内实质严重度种类数 ≤2。
+C001 / E001 各至少 3 条按规则文档反例构造的 symptom；"表外的等级不动、必带待确认"（2026-12-04 起
+不再降成 major）；合规说明 / 无问题陈述行对没有表的规则同样认；同一检查项内实质严重度种类数 ≤2。
 
 模型：symptom = (level, confirm)。level 是 critical / major / minor 或 keep（严重度不动）；
 confirm 落到行上的 needs_confirmation（独立布尔字段，不是严重度的取值）。每个检查项另有
@@ -28,6 +28,7 @@ from backend.services.review_consolidation.severity_tables import (
     _TOPIC_NOUNS,
     has_issue_phrase,
     match_symptom,
+    match_symptom_detail,
     resolve_severity,
     severity_kinds,
     table_for,
@@ -148,17 +149,21 @@ def test_table_hit_confirm_unifies_unclear_cases_to_major():
     assert same["severity"] == MAJOR and "severity_before_table" not in same
 
 
-def test_table_exists_but_no_symptom_matches_never_stays_critical():
-    """表外的 symptom 一律待确认，不允许自行升为 critical（26 号：封死例外口子）."""
+def test_table_exists_but_no_symptom_matches_keeps_level_and_needs_confirmation():
+    """表外的行一律待确认、等级不动（2026-12-04 起不再降成 major：38 号复盘里被降的 37 行中
+    「报价超最高限价」「全文未见投标人公章」这类真废标项有二十多行，降级把它们藏了起来）."""
     row, stats = _judge("E001", E001["公章"], "落款处印章的排版位置偏右上")     # 表里没有这种措辞
     assert row["needs_confirmation"] is True and "判定表" in row["confirm_reason"]
-    assert row["severity"] == "major"                           # 原来是 critical → 降为 major
-    assert row["severity_before_table"] == "critical"
+    assert "按子代理判定的「严重」保留" in row["confirm_reason"]
+    assert row["severity"] == "critical"                          # 子代理判的 critical 保留
+    assert "severity_before_table" not in row                     # 等级没变就不留档
     assert row["severity_source"] == "table_unmatched"
-    assert stats["table_unmatched"] == 1 and stats["changed"] == 1 and stats["capped"] == 1
+    assert stats["table_unmatched"] == 1 and stats["changed"] == 0 and stats["capped"] == 0
+    assert stats["confirm"] == 1
     # 原本是 major / minor 的：只标待确认，等级不动
     low, _ = _judge("E001", E001["公章"], "落款处印章的排版位置偏右上", severity="minor")
     assert low["severity"] == "minor" and low["needs_confirmation"] is True and "severity_before_table" not in low
+    assert "按子代理判定的「一般」保留" in low["confirm_reason"]
 
 
 def test_review_only_check_items_cap_severity_at_major():
@@ -192,8 +197,8 @@ def test_disabled_switch_only_annotates_source():
     row = _row("E001", E001["公章"], "投标函落款处未加盖公章", severity="minor")
     stats = apply_severity_table([row], enabled=False)
     assert row["severity"] == "minor" and row["severity_source"] == "llm"
-    assert stats == {"table": 0, "table_unmatched": 0, "compliant_statement": 0, "changed": 0, "capped": 0,
-                     "confirm": 0, "llm": 1, "inherited": 0, "skipped": 0}
+    assert stats == {"table": 0, "table_unmatched": 0, "compliant_statement": 0, "table_low_label": 0,
+                     "changed": 0, "capped": 0, "confirm": 0, "llm": 1, "inherited": 0, "skipped": 0}
 
 
 def test_only_new_skips_rows_already_judged():
@@ -305,35 +310,38 @@ def test_e001_symptoms(key, text, expected):
 
 
 # ---------------------------------------------------------------------------
-# 性质测试：表外的不许是 critical；种类数收敛
+# 性质测试：表外的等级不动、必带待确认；种类数收敛
 # ---------------------------------------------------------------------------
 
 _WORDS = ["公章", "签字", "营业执照", "资质证书", "业绩", "承诺函", "财务报表", "目录", "标点", "格式",
           "未加盖", "未提供", "空白", "缺失", "模糊", "不一致", "过期", "排版", "字体", "行距", "页边距"]
 
 
-def test_random_text_table_unmatched_is_never_critical():
-    """随机拼出的措辞：只要表没认出来，就绝不能以 critical 出现，且必须标待确认."""
+def test_random_text_table_unmatched_keeps_level_and_needs_confirmation():
+    """随机拼出的措辞：表没认出来的，等级不动（只受检查项上限约束）、必须标待确认，也不许被当成合规陈述
+    （2026-12-04 起表外不再降成 major：降级会把「报价超最高限价」这类真废标项藏起来）."""
     rng = random.Random(2026)
     unmatched = matched = 0
     for _ in range(3000):
         rule = rng.choice(list(SEVERITY_TABLES))
         item = rng.choice(list(SEVERITY_TABLES[rule]))
         text = "".join(rng.choice(_WORDS) for _ in range(rng.randint(1, 4)))
-        r = resolve_severity(rule, item, text)
         row, _ = _judge(rule, item, text, severity="critical")
-        if r["source"] == "table_unmatched":
+        if row["severity_source"] == "table_unmatched":
             unmatched += 1
-            assert row["severity"] != CRITICAL and row["needs_confirmation"] is True, (rule, item, text)
+            cap = _COMPILED[rule][item].max_severity
+            assert row["severity"] == cap and row["needs_confirmation"] is True, (rule, item, text, row)
+            assert "判定表" in row["confirm_reason"], (rule, item, text, row)
         else:
             matched += 1
-            assert row["severity_source"] == "table"
+            assert row["severity_source"] == "table", (rule, item, text, row["severity_source"])
     assert unmatched > 100 and matched > 100                    # 两类都被随机覆盖到
 
 
 def test_random_checklists_respect_declared_kinds_and_cap():
-    """映射后的等级只有三种来路，且都不超过检查项上限：
-    命中有实质定级的 symptom → 声明的等级；命中 keep（看不清 / 表外）→ 原等级（表外再封到 major）."""
+    """映射后的等级来路清楚，且都不超过检查项上限：
+    命中有实质定级的 symptom → 声明的等级；表外 → 原等级（必带待确认）；
+    行里自带低标签 / 合规陈述 → minor；其余（keep）→ 不动."""
     rng = random.Random(99)
     samples = [
         "投标函落款处未加盖公章", "公章模糊不清", "仅打印了姓名", "承诺函落款处仅有签字", "排版位置偏右上",
@@ -349,31 +357,29 @@ def test_random_checklists_respect_declared_kinds_and_cap():
             severity=rng.choice(["critical", "major", "minor"]), key=f"r{i}",
         ))
     apply_severity_table(rows)
-    seen_kinds: dict = {}
     for r in rows:
         declared = set(severity_kinds(r["rule_code"], r["check_item"]))
         before = r.get("severity_before_table", r["severity"])
         cap = _COMPILED[r["rule_code"]][r["check_item"]].max_severity
         rank = {MINOR: 1, MAJOR: 2, CRITICAL: 3}
-        if r["severity_source"] == "table" and r["severity"] != before:
+        source = r["severity_source"]
+        if source == "table" and r["severity"] != before:
             assert r["severity"] in declared, (r["rule_code"], r["check_item"], r["severity"], declared)  # 表定的
+        elif source in ("table_low_label", "compliant_statement"):
+            assert r["severity"] == MINOR, r
         else:
-            expected = before
-            if r["severity_source"] == "table_unmatched" and before == CRITICAL:
-                expected = MAJOR                                         # 表外不许 critical
-            expected = cap if rank[expected] > rank[cap] else expected  # 检查项上限
+            expected = cap if rank[before] > rank[cap] else before          # 表外 / keep：原等级，只受检查项上限约束
             assert r["severity"] == expected, (r["rule_code"], r["check_item"], before, r["severity"])
+            if source == "table_unmatched":
+                assert r["needs_confirmation"] is True, r                  # 表外必带待确认
         assert rank[r["severity"]] <= rank[cap]
     # 每个检查项内出现的实质等级：表定档 ∪（表外 / keep 保留下来的原判，这些行必带待确认）
     seen_kinds: dict = {}
-    pending_outside: dict = {}
     for r in rows:
         key = (r["rule_code"], r["check_item"])
         seen_kinds.setdefault(key, set()).add(r["severity"])
-        if r["severity"] not in severity_kinds(*key):
-            pending_outside.setdefault(key, 0)
+        if r["severity"] not in severity_kinds(*key) and r["severity_source"] in ("table", "table_unmatched"):
             assert r["needs_confirmation"] is True, r          # 不在声明种类里的等级只能出现在待确认行
-            pending_outside[key] += 1
     for key, kinds in seen_kinds.items():
         assert kinds <= set(severity_kinds(*key)) | {MINOR, MAJOR}, (key, kinds)
         assert CRITICAL not in kinds or CRITICAL in severity_kinds(*key)  # critical 只能来自判定表
@@ -416,7 +422,7 @@ def test_resolve_severity_direct_api():
     assert resolve_severity("E001", E001["公章"], "**未加盖**`公章`")["level"] == CRITICAL
     # 表外：level=keep、confirm=True、source=table_unmatched
     r = resolve_severity("E001", E001["公章"], "排版偏右上")
-    assert r == {"matched": r["matched"], "level": KEEP, "confirm": True,
+    assert r == {"matched": r["matched"], "keyword": None, "level": KEEP, "confirm": True,
                  "source": "table_unmatched", "max_severity": CRITICAL}
     assert table_for("A004", "x") is None and table_for(None, None) is None
 
@@ -618,7 +624,8 @@ def test_compliant_title_with_real_issue_in_problem_stays_an_issue():
 
 
 def test_compliant_title_does_not_hide_issue_phrases_from_other_tables():
-    """问题是别的表的措辞（本检查项的表里没有）：同样不是合规说明——按本表走，表外待确认、原等级保留."""
+    """问题是别的表的措辞（本检查项的表里没有）：同样不是合规说明——按本表走，表外待确认、
+    原等级保留（critical 不再降成 major）."""
     for rule, item, problem in [
         ("B001", B001["图文"], "第 7 页承诺函未按要求盖章"),          # 只在 A009 的表里
         ("E001", E001["公章"], "第 7 页承诺函未按要求盖章"),
@@ -630,7 +637,7 @@ def test_compliant_title_does_not_hide_issue_phrases_from_other_tables():
         row.update(rule_code=rule, check_item=item)
         apply_severity_table([row])
         assert row["severity_source"] == "table_unmatched", (rule, problem, row)
-        assert row["needs_confirmation"] is True and row["severity"] == MAJOR and not row.get("compliant_note")
+        assert row["needs_confirmation"] is True and row["severity"] == CRITICAL and not row.get("compliant_note")
     # 这些措辞在本表里的：按表定级
     row = _crow(problem="第 7 页承诺函未按要求盖章")
     apply_severity_table([row])
@@ -700,7 +707,8 @@ _COMPLIANT_TITLES = [
 
 
 def test_random_compliant_rows_follow_the_three_conditions():
-    """随机拼「合规标题 × 问题描述 × 引用」：满足三个条件才是合规说明，且绝不以 critical 出现."""
+    """随机拼「合规标题 × 问题描述 × 引用」：满足三个条件才是合规说明，且绝不以 critical 出现；
+    不是合规说明的行里，critical 只能是表定的，或者表外保留的（必带待确认）."""
     rng = random.Random(20261129)
     compliant = pending = 0
     for i in range(1500):
@@ -718,12 +726,367 @@ def test_random_compliant_rows_follow_the_three_conditions():
         else:
             assert not row.get("compliant_note")
             if row["severity"] == CRITICAL:
-                # 只能是按表定的级（表外的不许 critical）；引用为空时，问题描述里必须确有对上的措辞
-                assert row["severity_source"] == "table", (title, problem, quote, row)
-                if not quote:
-                    assert problem in _ISSUE_BODIES, (title, problem, row)
+                if row["severity_source"] == "table":
+                    # 按表定的级；引用为空时，问题描述里必须确有对上的措辞
+                    if not quote:
+                        assert problem in _ISSUE_BODIES, (title, problem, row)
+                else:
+                    # 表外保留的 critical：必带待确认
+                    assert row["severity_source"] == "table_unmatched" and row["needs_confirmation"] is True, (
+                        title, problem, quote, row)
             if row["severity_source"] == "table_unmatched":
                 pending += 1
                 assert row["needs_confirmation"] is True
                 assert title not in _COMPLIANT_TITLES or problem in _ISSUE_BODIES, (title, problem, quote)
     assert compliant > 100 and pending > 100
+
+
+# ---------------------------------------------------------------------------
+# 38 号复盘（2026-12-03 生产 7 个任务）P0-1 / P0-2
+# 样例是 12-03 生产清单里的真实句式（单位名称、人名已去掉或替换）。
+# ---------------------------------------------------------------------------
+
+D003 = {"数量": "团队人员数量与证明材料完整性检查", "汇总": "团队（人员）得分检查结果汇总输出"}
+C002 = {"图片": "项目负责人证明材料图片解析与信息核对", "汇总": "项目负责人检查结果汇总输出"}
+A003_ITEM = "基本招标要求符合性检查"
+D002_ITEM = "其他资质证书得分检查"
+
+
+def _cut(sentence, limit=40):
+    """拆分出来的行标题只留前 40 字（atomize 里 first_sentence(…, 40)），后面接省略号."""
+    return sentence[:limit] + "…"
+
+
+def _srow(rule, item, title, problem, quote="", *, severity="critical", inherited=False, key=None):
+    row = _row(rule, item, "", severity=severity, inherited=inherited, key=key or f"{rule}-38")
+    row.update(title=title, problem=problem, source_quote=quote)
+    return row
+
+
+# (规则, 检查项, 子代理给的等级, 标题, 问题描述, 引用)：标题本身就是在说这一项没问题。
+# 以前这些行继承检查项的 critical（子代理给「无不符合项」的检查项也定了级），表外降级后才落到 major；
+# 现在不论规则有没有判定表，都按 minor 列出、不待确认。
+_NON_ISSUE_ROWS = [
+    ("D003", D003["数量"], "major", "其余必备岗位人员数量与材料齐全",
+     "其余必备岗位人员数量、岗位构成、材料种类均满足招标文件要求，未发现缺失或空白占位。",
+     "其余必备岗位人员数量、岗位构成、材料种类均满足招标文件要求，未发现缺失或空白占位"),
+    ("C001", C001["汇总"], "critical", "扣分情况汇总：★条款及否决条款未设扣分分值",
+     "招标文件对★条款及醒目否决条款均未设置扣分分值，★条款为否决性实质性条款而非扣分项；"
+     "技术评分规则中“无实质内容或完全无关该项得0分”属评分档位规则，不构成固定扣分值，总扣分0分。",
+     "招标文件对 ★ 条款及上述醒目否决条款均未设置扣分分值"),
+    ("C001", C001["汇总"], "critical", "无★▲*类重点项未响应",
+     "招标文件全文不存在★、▲、*等特殊标识的重点项，无未响应项，无废标、无扣分。", ""),
+    ("A003", A003_ITEM, "critical",
+     "其余核查项（项目名称、项目编号、招标人名称全文一致性、报价有效期 90 日历天、服务期限 3 个月）均符合招标文件要求",
+     "2. 其余核查项（项目名称、项目编号、招标人名称全文一致性、报价有效期 90 日历天、服务期限 3 个月、"
+     "报价大小写一致性）均符合招标文件要求，不列为不符合项。",
+     "2. 其余核查项（项目名称、项目编号、招标人名称全文一致性）均符合招标文件要求，不列为不符合项。"),
+    ("C001", C001["响应"], "critical", "其余重点项经比对均符合要求",
+     "检查项说明的结论性描述：其余重点项（营业执照、软件著作权、业绩合同、信誉截图等）经比对均符合要求，"
+     "无未响应情形，无扣分项。",
+     "其余重点项（营业执照、软件著作权、业绩合同、信誉截图）经比对均符合要求，无未响应情形"),
+    ("D002", D002_ITEM, "minor", "信誉及业绩材料无不符合项",
+     "信誉查询截图查询主体一致、结论为空（无失信），业绩数量与同类性均满足资格审查要求，其余无不符合项。",
+     "其余无不符合项：信誉查询截图查询主体一致、结论为空（无失信），业绩数量与同类性均满足资格审查要求"),
+    ("D002", D002_ITEM, "critical", "安全生产许可证等材料无不符合项",
+     "安全生产许可证已提供、清晰可辨识、单位名称一致、许可范围与有效期符合要求，与平台查询截图一致；"
+     "信用等级、知识产权证书因未设得分项不构成不符合项。",
+     "无不符合项。安全生产许可证已提供、清晰可辨识、单位名称与投标人完全一致"),
+    ("A008", "异常低价检查（如招标文件有要求）", "critical", "无不符合项",
+     "无不符合项。投标报价未构成异常低价，招标文件亦未设置固定异常低价阈值或强制提交价格合理性说明的要求，"
+     "无需提供价格合理性说明材料。",
+     "无不符合项。投标报价未构成异常低价，招标文件亦未设置固定异常低价阈值"),
+    ("A005", "投标人必填项完整性检查", "critical", "无不符合项", "无不符合项。", ""),
+    ("C001", C001["汇总"], "critical",
+     "招标文件全部★标识项均为否决型实质性要求，未设置任何★项扣分分值，故：★项扣分合计 = 0 分",
+     "- 招标文件全部★标识项均为否决型实质性要求，未设置任何★项扣分分值，故：**★项扣分合计 = 0 分**。",
+     "- 招标文件全部★标识项均为否决型实质性要求，未设置任何★项扣分分值，故：**★项扣分合计 = 0 分**。"),
+    ("C001", C001["汇总"], "critical",
+     "第三章技术评分标准中的“培训及考核管理（20分）、机构设置（20分）”等评分点未加★标识，不属本次重点项（加星项）扣分范畴",
+     "- 第三章技术评分标准中的“培训及考核管理（20分）、机构设置（20分）、安全卫生措施（20分）”等评分点未加★标识，"
+     "不属本次重点项（加星项）扣分范畴。",
+     "- 第三章技术评分标准中的“培训及考核管理（20分）”等评分点未加★标识，不属本次重点项（加星项）扣分范畴。"),
+    ("D003", D003["汇总"], "critical",
+     "招标文件未设置按团队人员学历/职称/证书/业绩逐项打分的评分点，因此无可逐项扣分的团队人员得分项",
+     "- 招标文件未设置按团队人员学历/职称/证书/业绩逐项打分的评分点，因此**无可逐项扣分的团队人员得分项**，"
+     "扣分合计 0 分。",
+     "- 招标文件未设置按团队人员学历/职称/证书/业绩逐项打分的评分点"),
+    ("D003", D003["数量"], "critical", "总扣分：0 分", "全部岗位人员数量与材料均满足要求，总扣分 0 分。", ""),
+]
+
+
+@pytest.mark.parametrize("rule, item, severity, title, problem, quote", _NON_ISSUE_ROWS,
+                         ids=[f"{i}-{t[:14]}" for i, (_, _, _, t, _, _) in enumerate(_NON_ISSUE_ROWS)])
+def test_production_no_issue_statements_are_minor_for_rules_with_and_without_tables(
+        rule, item, severity, title, problem, quote):
+    """38 号 P0-1：守卫以前只对四条有判定表的规则生效，「其余…均符合」这类行在别的规则里照旧
+    以 critical / major 列出。现在对全部规则认：minor、不待确认、severity_source=compliant_statement."""
+    row = _srow(rule, item, title, problem, quote, severity=severity, inherited=severity != "minor")
+    stats = apply_severity_table([row])
+    assert row["severity_source"] == "compliant_statement", row
+    assert row["severity"] == MINOR and row["compliant_note"] is True
+    assert row["needs_confirmation"] is False and row["confirm_reason"] is None
+    assert "severity_table_keyword" not in row
+    if severity == MINOR:
+        assert "severity_before_table" not in row
+    else:
+        assert row["severity_before_table"] == severity
+    assert stats["compliant_statement"] == 1 and stats["table"] == 0 and stats["table_unmatched"] == 0
+
+
+def test_truncated_title_judged_by_its_full_sentence():
+    """拆分行的标题落库时只留前 40 字：看问题原文里以它开头的那一句的完整形式。别的句子不开脱."""
+    long_title = ("其余信息（人员名称、证件编号、学历、职业资格证书名称与等级、救护证编号）在身份证、毕业证、"
+                  "职业技能等级证书、查询截图、红十字会救护证之间及与明细表填报内容之间均一致，未发现问题")
+    good = _srow("C002", C002["图片"], _cut(long_title), f"3. **{long_title}。**", f"3. {long_title}。",
+                 severity="major", inherited=True)
+    apply_severity_table([good])
+    assert good["severity_source"] == "compliant_statement" and good["severity"] == MINOR
+    # 同样这一句，问题描述里多了一个有问题的小句
+    bad = _srow("C002", C002["图片"], _cut(long_title),
+                f"3. {long_title}，但第 41 页毕业证编号与明细表填报内容不一致。", f"3. {long_title}",
+                severity="major", inherited=True)
+    apply_severity_table([bad])
+    assert bad["severity_source"] == "inherited" and bad["severity"] == "major" and not bad.get("compliant_note")
+    # 标题那一句说的是问题，问题描述里别的句子才说"其余均一致、总扣分 0 分"：不算无问题陈述
+    issue = "第 41 页毕业证编号与明细表填报内容未保持一致，系照录时笔误所致，需核对更正。"
+    other = _srow("C002", C002["图片"], _cut(issue), f"3. {issue}其余各项信息均一致，未发现问题，总扣分 0 分。",
+                  f"3. {issue}", severity="major", inherited=True)
+    apply_severity_table([other])
+    assert other["severity_source"] == "inherited" and other["severity"] == "major" and not other.get("compliant_note")
+    # 标题没截断（没有省略号）：问题描述不参与判定标题
+    not_cut = _srow("D003", D003["数量"], "岗位人员材料核查情况",
+                    "2. 其余核查项均符合招标文件要求，不列为不符合项。", "", severity="major", inherited=True)
+    apply_severity_table([not_cut])
+    assert not_cut["severity_source"] == "inherited" and not_cut["severity"] == "major"
+
+
+def test_unanchored_no_issue_clause_needs_a_no_issue_subject():
+    """命中在后半句时，句子得以无问题陈述的主语开头——问题挂了半句"总扣分 0 分"的不算."""
+    cleared = "第三章评分标准中的培训考核等评分点未加★标识，不属本次重点项扣分范畴"
+    row = _srow("C001", C001["响应"], cleared, f"{cleared}。", "", severity="critical")
+    apply_severity_table([row])
+    assert row["severity_source"] == "compliant_statement" and row["severity"] == MINOR
+    for title in (
+        "投标函未按要求填写落款，总扣分 0 分",                       # 主语是问题
+        "其余评分点未加★标识但存在扣分项，总扣分 0 分",               # 命中之前有转折
+        "报价表与投标函不一致，不属本次评分范畴",                     # 命中之前有问题措辞
+        "投标函未按要求填写落款，不属于形式瑕疵范畴",                 # 说的是严重程度，不是范围
+    ):
+        row = _srow("E001", E001["完整"], title, f"{title}。", "", severity="critical")
+        apply_severity_table([row])
+        assert row["severity_source"] != "compliant_statement" and not row.get("compliant_note"), title
+        assert row["severity"] == CRITICAL and row["needs_confirmation"] is True, row
+
+
+# (规则, 检查项, 标题, 问题描述, 引用)：看着像「没问题」，其实不是——不能按合规陈述放过去
+_LOOKS_CLEARED_ROWS = [
+    # 汇总行自己没扣分，但点了废标风险的条数（它引用的那一项在别处，滤掉就没人看得见）
+    ("C001", C001["汇总"], "总扣分：0 分",
+     "- **总扣分：0 分；废标风险项：1 项**。", "- **总扣分：0 分；废标风险项：1 项**。"),
+    ("C001", C001["汇总"], "本类重点项总扣分：0 分（无扣分项）",
+     "- **本类重点项总扣分：0 分（无扣分项）；主要风险为否决风险 1 项（★2 承诺函）。**",
+     "- **本类重点项总扣分：0 分（无扣分项）；主要风险为否决风险 1 项（★2 承诺函）。**"),
+    # 标题像结论，正文承认一项废标风险，引用是修改建议
+    ("C001", C001["汇总"], "总体结论除报价外均已响应",
+     "除报价不含税金额超最高限价一项构成废标风险外，重点项/否决项要求均已响应且材料齐备，本类别无扣分项，"
+     "总扣分0分。",
+     "建议在递交前优先修正不含税报价，以消除唯一的废标风险点"),
+    ("C002", C002["汇总"], "总体结论：未废标但需澄清补正",
+     "未达到废标条件，但存在响应不足与扣分风险，建议澄清补正。",
+     "结论：未达到废标条件，但存在响应不足与扣分风险，建议澄清补正。"),
+    # 真有空白栏（规则没有判定表）
+    ("D003", D003["数量"], "部分人员证明材料表格栏空白占位",
+     "序号 58 健康证证号空白、序号 95 毕业证证号空白、序号 79 未填写健康证信息、序号 69 未提供面点师类"
+     "资格证明记录；序号 58 的健康证因图片未逐一识别仅判定为无法确认。",
+     "部分人员证明材料表格栏空白占位"),
+    # 「不属于形式瑕疵范畴」是在说严重（不是小毛病），不是"不在检查范围内"
+    ("E001", E001["完整"], "投标函未按要求填写落款，不属于形式瑕疵范畴",
+     "投标函未按要求填写落款，不属于形式瑕疵范畴，构成废标风险。",
+     "投标函未按要求填写落款，不属于形式瑕疵范畴"),
+]
+
+
+def test_rows_that_only_look_cleared_stay_in_the_checklist():
+    for rule, item, title, problem, quote in _LOOKS_CLEARED_ROWS:
+        row = _srow(rule, item, title, problem, quote, severity="minor" if rule == "D003" else "critical")
+        apply_severity_table([row])
+        assert row["severity_source"] != "compliant_statement" and not row.get("compliant_note"), row
+        if rule == "D003":
+            assert row["severity"] == MINOR and row["severity_source"] == "llm", row
+        elif rule == "C002":
+            # C002 没有判定表：等级照旧（critical），不标合规陈述
+            assert row["severity"] == CRITICAL and row["severity_source"] == "llm", row
+        else:
+            # 只做人工确认的检查项：表外、封顶 major、待确认；E001 的保留 critical、待确认
+            assert row["severity_source"] == "table_unmatched" and row["needs_confirmation"] is True, row
+            assert row["severity"] == (CRITICAL if rule == "E001" else MAJOR) and "判定表" in row["confirm_reason"]
+
+
+_PRODUCTION_NO_ISSUE_BODIES = [
+    "其余重点项经比对均符合要求，无未响应情形，无扣分项",
+    "其余必备岗位人员数量、岗位构成、材料种类均满足招标文件要求，未发现缺失或空白占位",
+    "2. 其余核查项均符合招标文件要求，不列为不符合项",
+    "信用等级、知识产权证书因未设得分项不构成不符合项",
+    "重点项/否决项要求均已响应且材料齐备，不存在未响应情形",
+    "逐项比对后无不一致情形，也未发现遗漏",
+    "安全生产许可证已提供、清晰可辨识、单位名称一致、许可范围与有效期符合要求",
+]
+
+
+@pytest.mark.parametrize("text", _PRODUCTION_NO_ISSUE_BODIES)
+def test_no_issue_bodies_have_no_issue_phrase(text):
+    """否定词紧挨着关键词（或隔一两个衬字）的，不算问题措辞；「无未响应」「不存在未响应」这种
+    「否定词 + 否定前缀关键词」是双重否定，同样不算."""
+    assert not has_issue_phrase(text), text
+
+
+_PRODUCTION_ISSUE_BODIES = [
+    "第 37 页项目负责人简历表存在空白占位字段",
+    "投标担保形式与招标文件限定的“电汇”不一致，所附投标保函关键要素空白",
+    "落款“承诺单位（盖章）”与“日期”两处均为空白",
+    "投标文件未提供投标保证金缴纳凭证",
+    "经营范围文字与营业执照扫描件表述不一致",
+]
+
+
+@pytest.mark.parametrize("text", _PRODUCTION_ISSUE_BODIES)
+def test_production_issue_bodies_have_issue_phrase(text):
+    assert has_issue_phrase(text), text
+
+
+def _detail(rule, item, text):
+    table = table_for(rule, item)
+    return match_symptom_detail(table, text)
+
+
+_POSITIVE = {
+    "无未响应情形": "有未响应情形", "未发现缺失或空白占位": "存在缺失或空白占位",
+    "不存在不一致情形": "存在不一致情形", "无扣分项": "有扣分项", "未见未加盖情形": "存在未加盖情形",
+}
+
+
+@pytest.mark.parametrize("rule, item, text, keyword", [
+    ("A009", A009["集中"], "重点项/否决项要求均已响应，无未响应情形", "未响应"),
+    ("A009", A009["集中"], "逐项比对后未发现缺失或空白占位", "缺失"),
+    ("A009", A009["分散"], "业绩材料主体名称与投标人名称不存在不一致情形", "不一致"),
+    ("B001", B001["图片"], "未发现缺失或空白占位", "缺失"),
+    ("C001", C001["响应"], "其余重点项经比对均符合要求，无未响应情形，无扣分项", "扣分"),
+    ("E001", E001["公章"], "各落款处均已加盖公章，未见未加盖情形", "未加盖"),
+])
+def test_production_negated_phrases_do_not_hit_the_table(rule, item, text, keyword):
+    symptom, hit = _detail(rule, item, text)
+    assert symptom.match == () and hit is None, (text, hit)           # 落到兜底行 = 没命中
+    # 把否定词换成肯定的说法就命中，且记下是哪个词
+    positive = re.sub("|".join(_POSITIVE), lambda m: _POSITIVE[m.group(0)], text)
+    symptom, hit = _detail(rule, item, positive)
+    assert symptom.match and hit == keyword, (positive, hit)
+
+
+# ---------------------------------------------------------------------------
+# 行内等级标签（P0-2②）
+# ---------------------------------------------------------------------------
+
+
+def test_inline_low_label_is_not_upgraded_by_the_table():
+    """子代理在标题里写了「（轻微）」，判定表的"不一致"却把它升成 critical（12-03 生产 4 行）.
+    现在以行里的标签为准，不往上调；命中的词照记，方便以后调表."""
+    row = _srow("B001", B001["图文"],
+                '经营范围文字与营业执照扫描件表述不一致（轻微）：第18页基本情况表经营范围填写"…',
+                '2. **经营范围文字与营业执照扫描件表述不一致（轻微）**：第18页基本情况表经营范围填写'
+                '"...工程测试检验..."，营业执照扫描件对应表述为"...工程试验检测..."；属照录文字偏差，'
+                "不影响资格实质。",
+                severity="major")
+    stats = apply_severity_table([row])
+    assert row["severity"] == MINOR and row["severity_source"] == "table_low_label"
+    assert row["severity_table_keyword"] == "不一致" and row["severity_before_table"] == "major"
+    assert row["needs_confirmation"] is False and stats["table_low_label"] == 1
+    # 「2（轻微）：…未附缴纳凭证扫描件」「（轻微/形式缺项）未提供"分项报价表"」也是低标签
+    for rule, item, title in [
+        ("A009", A009["分散"], '2（轻微）：投标保证金章节仅以表格填写"已缴纳"，未附缴纳凭证扫描件'),
+        ("C001", C001["响应"], '（轻微/形式缺项）未提供"分项报价表"'),
+        ("B001", B001["图文"], "（minor）资格证书扫描件未附查询截图"),
+    ]:
+        row = _srow(rule, item, title, f"{title}。", severity="critical")
+        apply_severity_table([row])
+        assert row["severity"] == MINOR and row["severity_source"] in ("table_low_label", "table_unmatched"), row
+        assert "severity_table_keyword" in row
+
+
+def test_inline_high_label_or_no_label_keeps_the_table_decision():
+    # 「（重要）」不是低标签：照常按表（"不一致" → critical）
+    row = _srow("A009", A009["分散"], "1（重要）：业绩及财务证明材料的主体名称与投标人名称不一致",
+                "业绩及财务证明材料的主体名称与投标人名称不一致。", severity="major")
+    apply_severity_table([row])
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table"
+    assert row["severity_table_keyword"] == "不一致"
+    # 没有标签的行不受影响
+    row = _srow("E001", E001["公章"], "投标函落款处未加盖公章", "投标函落款处未加盖公章。", severity="minor")
+    apply_severity_table([row])
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table" and row["severity_table_keyword"] == "未加盖"
+    # 句子里的"轻微"不是标签
+    row = _srow("B001", B001["图文"], "经营范围文字与营业执照扫描件存在轻微差异，表述不一致",
+                "经营范围文字与营业执照扫描件表述不一致，差异轻微。", severity="major")
+    apply_severity_table([row])
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table"
+    # 标签只在问题描述里（整个检查项合成的一行里有好几条，其中一条写了「轻微」）：代表不了整行
+    row = _srow("A009", A009["分散"], "投标文件存在以下问题",
+                "1. 投标文件全文未见投标人公章\n2（轻微）：业绩材料与投标人名称不一致", severity="critical")
+    apply_severity_table([row])
+    assert row["severity"] == CRITICAL and row["severity_source"] == "table" and "severity_before_table" not in row
+    # 标签写在这一句末尾、标题被截断没带上：看问题原文里以标题开头的那一句（表外行同样以标签为准）
+    sentence = "技术文件第 30 页拟委任的项目负责人汇总表未按要求填写完整，项目负责人信息未汇总填报"
+    row = _srow("C001", C001["响应"], _cut(sentence), f"2. {sentence}（严重程度：minor）。", "", severity="critical")
+    apply_severity_table([row])
+    assert (row["severity"], row["severity_source"], row["needs_confirmation"]) == (MINOR, "table_unmatched", True)
+    assert row["severity_before_table"] == CRITICAL and "自带的等级标签是「一般」" in row["confirm_reason"]
+
+
+# ---------------------------------------------------------------------------
+# 表外行的待确认说明（P0-2③）
+# ---------------------------------------------------------------------------
+
+
+def test_unmatched_confirm_reason_says_what_was_kept():
+    ITEM = "否决条款检查结果汇总输出"
+    # 子代理判的就是列出的等级
+    row, _ = _judge("A009", ITEM, "不含税投标总报价超过不含税最高限价", severity="critical")
+    assert row["severity"] == MAJOR                                 # 汇总检查项封顶 major
+    # 表外 critical（不封顶的检查项）保留 critical 并写明原因
+    row, _ = _judge("A009", A009["集中"], "全文未见投标人公章", severity="critical")
+    assert row["severity"] == CRITICAL and row["needs_confirmation"] is True
+    assert row["confirm_reason"] == f"该问题不在「{A009['集中']}」的严重度判定表里，按子代理判定的「严重」保留；请人工核对其性质"
+    # 只做人工确认的检查项封顶 major：写明「子代理判的」和「列出的」不是一档
+    row, _ = _judge("C001", C001["汇总"], "汇总输出的格式与模板不一致", severity="critical")
+    assert row["severity"] == MAJOR and row["severity_before_table"] == "critical"
+    assert row["confirm_reason"] == (
+        f"该问题不在「{C001['汇总']}」的严重度判定表里，子代理判定为「严重」，该检查项只做人工确认、"
+        f"按「重要」列出；请人工核对其性质"
+    )
+    # 封顶只压上限：子代理本来就判 minor 的保持 minor
+    row, _ = _judge("C001", C001["汇总"], "汇总输出的格式与模板不一致", severity="minor")
+    assert row["severity"] == MINOR and "severity_before_table" not in row and row["needs_confirmation"] is True
+    assert "按子代理判定的「一般」保留" in row["confirm_reason"]
+    # 行文自带低标签：按标签列出，同样写明
+    row = _srow("C001", C001["汇总"], "（轻微）汇总表格式与模板不一致", "汇总表格式与模板不一致（轻微）。",
+                severity="critical")
+    apply_severity_table([row])
+    assert row["severity"] == MINOR and row["severity_source"] == "table_unmatched" and row["needs_confirmation"] is True
+    assert row["confirm_reason"] == (
+        f"该问题不在「{C001['汇总']}」的严重度判定表里，子代理判定为「严重」，但行文里自带的等级标签是「一般」，"
+        f"按「一般」列出；请人工核对其性质"
+    )
+    # 表外的 critical 行全部待确认（性质检查：随机行里 critical 只能是表定的或带待确认的）
+    rng = random.Random(20261203)
+    for i in range(1500):
+        rule, item = rng.choice([("A009", A009["集中"]), ("B001", B001["图文"]), ("E001", E001["公章"]),
+                                 ("A009", A009["汇总"]), ("C001", C001["汇总"]), ("D003", D003["数量"])])
+        title = rng.choice(["全文未见投标人公章", "不含税投标总报价超过不含税最高限价", "投标函落款处未加盖公章",
+                            "其余重点项经比对均符合要求", "总扣分：0 分", "落款处印章的排版位置偏右上",
+                            "项目负责人简历表存在空白占位字段", "业绩证明材料主体名称与投标人名称不一致（轻微）"])
+        row = _row(rule, item, title, severity=rng.choice(["critical", "major", "minor"]), key=f"u{i}")
+        apply_severity_table([row])
+        if row["severity"] == CRITICAL:
+            assert row["severity_source"] in ("table", "table_unmatched", "llm", "inherited"), row
+            if row["severity_source"] == "table_unmatched":
+                assert row["needs_confirmation"] is True and "判定表" in row["confirm_reason"], row

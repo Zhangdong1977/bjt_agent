@@ -545,7 +545,8 @@ def test_severity_table_ignores_seal_terms_when_e001_disabled():
     }
     apply_severity_table([row], enabled=True, ignore_seal_terms=True)
     assert row["severity_source"] == "table_unmatched"
-    assert row["severity"] == "major"
+    assert row["needs_confirmation"] is True
+    assert row["severity"] == "critical"        # 表外：等级保留并待确认（2026-12-04 起不再降成 major）
 
 
 def test_rule_docs_removed_seal_scope_bleed():

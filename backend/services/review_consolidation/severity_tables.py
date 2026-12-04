@@ -8,8 +8,9 @@ critical 225 / major 119 / minor 13。严重度一直由各子代理的 LLM 自�
 做法（26 号"负面断言必须封死例外口子"的同一原则）：
 
 - 表里声明过的 symptom → 用表的等级，不允许模型自行升降（severity_source="table"）；
-- 该检查项有表、但这条的措辞一个 symptom 都没对上 → needs_confirmation，**不允许自行
-  升为 critical**（severity_source="table_unmatched"）；
+- 该检查项有表、但这条的措辞一个 symptom 都没对上 → needs_confirmation，等级不动
+  （severity_source="table_unmatched"；2026-12-04 起不再降成 major——38 号复盘发现被降的 37 行里
+  「报价超最高限价」「投标文件全文未见投标人公章」这类真废标项有 20 多行，降级把它们藏了起来）；
 - 该规则没有表 → 维持现状（模型判定 + 继承检查项等级，severity_source="llm"/"inherited"）。
 
 两个补充（2026-11-29 预发布任务 B，上线前抓到）：
@@ -18,6 +19,13 @@ critical 225 / major 119 / minor 13。严重度一直由各子代理的 LLM 自�
   见 _is_negated；
 - 「合规说明行」（标题以「…未发现不符合项」结尾、正文没有任何问题措辞）不是修改事项：按 minor
   列出、不标待确认（severity_source="compliant_statement"），见 is_compliant_statement。
+
+三个补充（2026-12-04，38 号复盘）：
+
+- 「说明没问题」的陈述行扩到全部规则，并多认一类「无问题陈述」标题（「其余重点项经比对均符合要求」
+  「总扣分：0 分」），见 statement_kind；
+- 行文里自带等级标签（「（轻微）」「（minor）」）的行不按表往上调，见 inline_severity；
+- 表外行保留等级并标待确认（见上）。
 
 等级口径（按后果定，与 26 号给 A011 定的口径一致）：
 
@@ -37,6 +45,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
+
+# 清单行的标题 = 检查说明首句的前 N 字（atomize 里 first_sentence(…, 40)）：认"被截断的标题"要用同一个补全函数
+from backend.services.review_consolidation.common import continued_sentence
 
 # 开关在 config：review_severity_table_enabled（REVIEW_SEVERITY_TABLE_ENABLED），默认 True——
 # 2026-11-29 用户看过口径说明后决定开启（此前默认 False，等业务口径确认）。读取点：pipeline._severity_table_step。
@@ -64,7 +75,7 @@ def _s(level: str, *match: str, confirm: bool = False) -> Symptom:
 
 
 def _catch_all() -> Symptom:
-    """兜底行：前面的 symptom 都没命中 → 表外，一律待确认（由调用方保证不以 critical 出现）."""
+    """兜底行：前面的 symptom 都没命中 → 表外，一律待确认（等级由调用方保留，不升不降）."""
     return _s(KEEP, confirm=True)
 
 
@@ -160,7 +171,7 @@ SEVERITY_TABLES: dict[str, dict[str, tuple[list[Symptom], str]]] = {
             [  # 明确写了废标 / 否决的 → critical；写了扣分的 → major
                 _s(CRITICAL, "废标", "否决", "无效", "不予受理"),
                 _s(MAJOR, r"扣\d", r"扣[一二三四五六七八九十0-9.]+分", "扣分", "失分"),
-                # 既没说废标也没说扣分：判定标准没落到这一条上 → 表外，待确认且不许是 critical
+                # 既没说废标也没说扣分：判定标准没落到这一条上 → 表外，待确认
                 _catch_all(),
             ],
             _NO_CAP,
@@ -241,20 +252,26 @@ _RANK = {MINOR: 1, MAJOR: 2, CRITICAL: 3}
 # （「未发现不符合项」「没有未盖章的页面」）。
 _NEGATOR_EXPLICIT = (
     r"未发现|不存在|未出现|未见|并非|并不能|无法认定|不得|没有|并无|均无|都没有|都无|全无|并不|均未|并未"
+    # 「不列为不符合项」「不构成废标情形」「不属于扣分项」：都在说"不是这个问题"
+    r"|不列为|不构成|不属于|不作为|不作|不得视为|不得作为"
 )
 # 单字的「未 / 无 / 不」只对本身不是否定式的关键词算否定（「未失效」「无空白」「不构成废标」）：
 # 它们紧挨着「不符合 / 未响应」时是「并不符合」这种别的词，或者「无不…」这种双重否定（下面单独认）。
 _NEGATOR_ANY = _NEGATOR_EXPLICIT + r"|未|无|不"
-# 否定词与关键词之间允许的衬字：「无任何遗漏」「未发现存在缺失」「没有出现空白」「不构成废标」。
+# 否定词与关键词之间允许的衬字：「无任何遗漏」「未发现存在缺失」「没有出现空白」「不构成废标」「不列为不符合项」。
 # 只认这些词——中间隔了别的成分（「未盖章处缺失」「未逐条响应存在遗漏」「无日期的承诺函遗漏了」）
 # 否定词说的就不是这个关键词，仍按命中。
 _FILLER = (
     r"任何|一处|一项|存在|出现|发现|发生|构成|导致|属于|触及|达到|造成|认定为|视为|所谓|明显|实质"
-    r"|有|的|了"
+    r"|作为|列为|算作|作|算|有|的|了"
 )
 _EXPLICIT_NEGATION_RE = re.compile(r"(?:%s)(?:%s){0,3}$" % (_NEGATOR_EXPLICIT, _FILLER))
 _ANY_NEGATION_RE = re.compile(r"(?:%s)(?:%s){0,3}$" % (_NEGATOR_ANY, _FILLER))
+# 双重否定：「无不符合要求」「无未响应情形」「没有未盖章的页面」= 没有这个问题
+_DOUBLE_NEGATION_RE = re.compile(r"(?:无|没有|并无|均无|都没有|都无|全无)(?:%s){0,3}$" % _FILLER)
 _NEGATION_PREFIX = ("未", "不", "无", "非")
+# 被否定的关键词后面用这些连着的关键词，说的是同一件事：「未发现缺失或空白占位」「无遗漏和不完整」
+_CONNECTOR_RE = re.compile(r"^[或和及与、,，/／\s]{1,4}$")
 
 
 def _is_negated(blob: str, start: int, keyword: str) -> bool:
@@ -263,53 +280,173 @@ def _is_negated(blob: str, start: int, keyword: str) -> bool:
     if not ctx:
         return False
     if keyword.startswith(_NEGATION_PREFIX):
-        if ctx.endswith("无") and keyword.startswith("不"):
-            return True                           # 「无不符合要求」= 没有不符合的
+        if keyword.startswith(("不", "未")) and _DOUBLE_NEGATION_RE.search(ctx):
+            return True                           # 「无不符合要求」「无未响应情形」= 没有这个问题
         return bool(_EXPLICIT_NEGATION_RE.search(ctx))
     return bool(_ANY_NEGATION_RE.search(ctx))
+
+
+def _negation_mask(blob: str) -> dict:
+    """全部关键词在 ``blob`` 里的每次命中 → 是否处在否定语境里.
+
+    除了紧前面的否定词，还认「并列承接」：前一个命中已被否定、两者之间只有连接词
+    （「未发现缺失或空白占位」里的"空白占位"），后一个说的也是同一件事。
+    """
+    mask: dict = {}
+    prev_neg_end = None
+    for m in _ALL_KEYWORDS_RE.finditer(blob):
+        start, end = m.span()
+        if prev_neg_end is not None and _CONNECTOR_RE.match(blob[prev_neg_end:start]):
+            negated = True
+        else:
+            negated = _is_negated(blob, start, m.group(0))
+        mask[start] = negated
+        prev_neg_end = end if negated else None
+    return mask
 
 
 # 合规说明行：标题以「…未发现不符合项」这类纯合规表述结尾。原子化会把检查项说明里的
 # 「已全部响应，未发现不符合项」也拆成一行（顶层问题行必须被覆盖），它不是修改事项——
 # 既不该按表定级，也不该标「待确认」让用户去核对一个没问题的点。
-# 三个条件都要满足（见 is_compliant_statement）：标题是纯合规表述；标题和问题描述里没有任何一张表认得的
+# 三个条件都要满足（见 statement_kind）：标题是纯合规表述（或无问题陈述）；标题和问题描述里没有任何一张表认得的
 # 问题措辞（引用里对上不算——引用的常是招标文件的要求原文，如「未提供承诺函的作否决处理」）；
 # 问题和引用里没有转折 / 建议 / 待办类标志（「…均已满足，但第 3 页未盖章」仍按问题处理）。
 _COMPLIANT_TITLE = re.compile(
     r"(?:未发现(?:任何)?(?:不符合项?|不符合情形|问题|异常|异常情形|违规|违规情形)"
     r"|无不符合项?|没有不符合项?|不存在不符合项?)$"
 )
+# 无问题陈述行（2026-12-04，38 号复盘实句）：标题本身就是在说这一项没问题——
+# 「其余重点项经比对均符合要求」「无★▲*类重点项未响应」「本类重点项总扣分：0 分（无扣分项）」
+# 「扣分情况汇总：★条款及否决条款未设扣分分值」。这些行以前被当成 critical（子代理给检查项
+# 定了 critical，行继承下来），表外降级后才落到 major。
+#   1. 「其余…均符合」；肯定词后面紧跟名词（「其余材料响应情况」「符合性检查」）的不是在说没问题
+#   2. 否定词后面的缺失 / 偏离 / 遗漏等直接跟着材料名（「未见偏离表」「未见缺失证明」）说的是缺失，不是没问题
+#   3. 总扣分 / 失分为 0
+#   4. 招标文件（或某条款）没有设置分值 / 得分项 / 扣分项——否定词在分句开头（「…，未设置任何★项
+#      扣分分值」）或前面有主体词（「★条款及否决条款未设扣分分值」）都认
+_NON_ISSUE_TITLE = re.compile(
+    r"(?P<rest>^(?:其余|其它|其他|剩余)[^，。；,;]{0,200}?(?:均|皆|全部|都)?"
+    r"(?:符合|满足|响应|一致|无误|正常|齐全)(?!性|情况|说明|如下|见|表|页|内容|证明|材料|清单))"
+    r"|(?P<negated>^(?:无|没有|不存在|未发现|未见)[^，。；,;]{0,16}"
+    r"(?:未响应|未回复|不符合|不符|问题|异常|偏离|偏差|遗漏|扣分项|缺项)(?!表|函|证书|证明|材料|文件|报告|章|单|书|页))"
+    r"|(?P<zero>[^，。；,;\d]{0,12}(?:总)?(?:扣分|扣分合计|失分)[^，。；\d]{0,8}(?:为|是|合计)?\s*[：:=]*\s*0\s*(?:分|项))"
+    r"|(?P<noscore_clause>(?:^|[，,；;：:])(?:因此|故|所以)?(?:(?:招标文件|条款|项|重点项|评分项|评审因素)[^，。；,;]{0,24})?"
+    r"(?:未设|不设|未设置|无)[^，。；,;]{0,10}(?:分值|得分项|扣分项))"
+    r"|(?P<noscore_subject>(?:招标文件|条款|项|重点项|评分项|评审因素)[^，。；,;]{0,24}"
+    r"(?:未设|不设|未设置|无)[^，。；,;]{0,10}(?:分值|得分项|扣分项))"
+    # 「…等评分点未加★标识，不属本次重点项（加星项）扣分范畴」：某个分句在说"不在本次检查 / 评分的范围内"
+    # （分句开头，或标题被截断时问题原文里那一句的后半句）。只认范围是检查 / 评分本身的——
+    # 「不属于形式瑕疵范畴」是在说严重程度，不是范围
+    r"|(?P<outofscope>(?:^|[，,；;：:])[（(]?(?:不属|不属于|不在|不计入|不纳入|不涉及)[）)]?[：:]?\s*"
+    r"(?:(?:本次|本类|本项|该项|此项)[^，。；,;]{0,10}|(?:重点项|评分|得分|扣分|评审|核查|检查|评分标准)[^，。；,;]{0,10})"
+    r"(?:范畴|范围))"
+)
+# 无问题陈述的主语：句子第一个分句说的就是没问题的那一批 / 那一项。命中的分句不在句首时，句子必须以这些词
+# 开头，而且命中之前的部分里没有问题措辞 / 转折建议——「投标函未按要求填写落款，总扣分 0 分」不是无问题陈述
+_NO_ISSUE_OPENER = re.compile(
+    r"^(?:其余|其它|其他|剩余|无|没有|不存在|未发现|未见|(?:本类|本章|本项|该类)?(?:总)?扣分|扣分情况|失分"
+    r"|招标文件|条款|第[一二三四五六七八九十百\d]+章|不属|不属于|不在|不计入|不纳入|不涉及)"
+)
+# 汇总行自己没扣分、但点了废标 / 否决风险的条数（「总扣分：0 分；废标风险项：1 项」）：
+# 不是无问题陈述——按原样留在清单里，免得它引用的那一项在别处被滤掉之后没人看得见
+_RISK_COUNT_RE = re.compile(r"(?:废标|否决|无效投标|拒绝)[^，。；\n]{0,6}风险[^，。；\n]{0,8}[1-9１-９]")
+# 无问题陈述里本来就会说到"扣分""分值"：认这类行时先把它们摘掉再找问题措辞
+_SCORING_WORDS_RE = re.compile(r"扣[一二三四五六七八九十0-9.]*分|失分|得分项|分值")
 _TITLE_TAIL_PUNCT = re.compile(r"[。．.!！；;，,\s]+$")
+_TITLE_TRUNCATED_MARK = ("…", "...")
+# 「须 / 需要」不认「无须 / 无需 / 不需要」；「仍」只在后面跟着「未 / 无法 / 存在…」时才算
+# （「总扣分仍为 0 分」不是待办）。
 _ISSUE_MARKERS = re.compile(
     r"但|然而|不过|却未|却仍|却没有|却将|除[^，。；,;]{1,12}外"
-    r"|建议|需要|须|应当|应该|应予|需[补核完整改注说明确进]"
-    r"|无法|未能|尚未|仍|待[补确核完改提明]"
+    r"|建议|(?<!不)需要|(?<!无)须|应当|应该|应予|需[补核完整改注说明确进]"
+    r"|无法|未能|尚未|仍(?:未|无法|不能|存在|缺|有|不见)|待[补确核完改提明]"
 )
 
 
 def has_issue_phrase(text_value: Any) -> bool:
     """文本里有没有任何一张判定表认得的「问题措辞」（不在否定语境里）."""
     blob = re.sub(r"[\*`_]+", "", str(text_value or ""))
-    return any(not _is_negated(blob, m.start(), m.group(0)) for m in _ALL_KEYWORDS_RE.finditer(blob))
+    return any(not negated for negated in _negation_mask(blob).values())
 
 
-def is_compliant_statement(title: Any, problem: Any, source_quote: Any) -> bool:
-    """这一行是否只是「说明某处合规」，而不是一个需要修改的问题.
+def _no_issue_hit(sentence: str) -> Optional[re.Match]:
+    """这句话是不是无问题陈述（_NON_ISSUE_TITLE）；不是返回 None.
 
+    命中在句首的（「其余…均符合」「无★类重点项未响应」）直接算；命中在后半句的
+    （「…等评分点未加★标识，不属…范畴」「…，未设置任何★项扣分分值」）要求句子以无问题陈述的主语开头，
+    且命中之前没有问题措辞 / 转折建议。
+    """
+    hit = _NON_ISSUE_TITLE.search(sentence)
+    if hit is None:
+        return None
+    if hit.start() > 0 and not _NO_ISSUE_OPENER.match(sentence):
+        return None
+    lead = sentence[:hit.start()]
+    # 这类句子里本来就有"扣分 / 分值"（「扣分情况汇总：…」）：和后面查问题措辞一样先摘掉
+    lead = _SCORING_WORDS_RE.sub("", lead)
+    if lead and (has_issue_phrase(lead) or _ISSUE_MARKERS.search(lead)):
+        return None
+    return hit
+
+
+def statement_kind(title: Any, problem: Any, source_quote: Any) -> Optional[str]:
+    """这一行是否只是「说明某处没问题」，而不是一个需要修改的问题.
+
+    返回 "compliant"（标题以纯合规表述结尾）/"non_issue"（无问题陈述）/ None。
     三个条件都要满足，缺一个就按普通行走判定表：
-    1. 标题以纯合规表述结尾（「…未发现不符合项」）；
+    1. 标题是纯合规表述（「…未发现不符合项」）或无问题陈述（见 _NON_ISSUE_TITLE）；标题落库时被截断，
+       就看问题原文里以它开头的那一句的完整形式（「其余信息（…）在身份证、毕业证…之间均一致，未发现问题」）；
     2. 标题和问题描述里没有任何一张表认得的问题措辞——按**全部判定表的关键词并集**查，不只查本检查项的表
        （「承诺函未按要求盖章」只在 A009 的表里，出现在 B001 的行里同样是问题，不能因为本表没有这个词就当合规；
-       纯话题名词不算，见 _TOPIC_NOUNS）；
+       纯话题名词不算，见 _TOPIC_NOUNS；无问题陈述里的"扣分 / 分值"也不算）；
     3. 问题和引用里没有转折 / 建议 / 待办类标志（「…均已满足，但第 3 页未盖章」仍按问题处理）。
     引用里对上判定表不算（第 2 条不看引用）：引用的常是招标文件的要求原文，如「未提供承诺函的作否决处理」。
     """
     t = _TITLE_TAIL_PUNCT.sub("", str(title or ""))
-    if not _COMPLIANT_TITLE.search(t):
-        return False
-    if has_issue_phrase(f"{t}\n{problem or ''}"):
-        return False
-    return not _ISSUE_MARKERS.search(f"{problem or ''}\n{source_quote or ''}")
+    problem_text = str(problem or "")
+    hit = hit_in = None
+    if _COMPLIANT_TITLE.search(t):
+        kind = "compliant"
+    else:
+        candidates = [(t, "title")]
+        if t.endswith(_TITLE_TRUNCATED_MARK):
+            # 标题 = 那一条说明的前 40 字：决定性的半句（「…之间均一致，未发现问题」）在后半句里。
+            # 只认问题原文里以它开头的那一句——不拿别的句子来给这一行开脱
+            continued = continued_sentence(t, problem_text)
+            if continued:
+                candidates.append((continued, "continuation"))
+        for candidate, where in candidates:
+            hit = _no_issue_hit(candidate)
+            if hit:
+                hit_in = where
+                break
+        if hit is None:
+            return None
+        kind = "non_issue"
+    t_for_check, p_for_check = t, problem_text
+    if hit is not None and hit.group("negated"):
+        # 「无★▲*类重点项未响应」：标题自己这句就是在说"没有未响应的"，它里面的"未响应"不算问题措辞
+        phrase = hit.group(0)
+        if hit_in == "title":
+            t_for_check = t[:hit.start()] + t[hit.end():]
+        else:
+            # 承接句里命中的：标题的可见部分里没有这句完整的话（有就先在标题上命中了），只从问题原文里摘掉
+            p_for_check = problem_text.replace(phrase, "\n", 1)
+    blob = f"{t_for_check}\n{p_for_check}"
+    if kind == "non_issue":
+        blob = _SCORING_WORDS_RE.sub("", blob)
+    if has_issue_phrase(blob):
+        return None
+    if _ISSUE_MARKERS.search(f"{problem_text}\n{source_quote or ''}"):
+        return None
+    if _RISK_COUNT_RE.search(f"{t}\n{problem_text}"):
+        return None
+    return kind
+
+
+def is_compliant_statement(title: Any, problem: Any, source_quote: Any) -> bool:
+    """这一行是否只是「说明某处没问题」（合规说明行或无问题陈述），见 statement_kind."""
+    return statement_kind(title, problem, source_quote) is not None
 
 
 @dataclass(frozen=True)
@@ -379,23 +516,40 @@ def match_symptom(
     *,
     ignore_seal_terms: bool = False,
 ) -> Symptom:
-    """文本按顺序匹配判定表的第一条 symptom.
+    """文本按顺序匹配判定表的第一条 symptom（只要 Symptom 时用）."""
+    return match_symptom_detail(table, text_value, ignore_seal_terms=ignore_seal_terms)[0]
+
+
+def match_symptom_detail(
+    table: SeverityTable,
+    text_value: Any,
+    *,
+    ignore_seal_terms: bool = False,
+) -> tuple[Symptom, Optional[str]]:
+    """文本按顺序匹配判定表的第一条 symptom，并返回命中的关键词（落到兜底行时为 None）.
 
     匹配文本 = 清单行的标题 + 问题 + 引用（调用方拼好传入），去掉 markdown 强调标记。
     处在否定语境里的命中不算（见 _is_negated）：一条 symptom 的全部命中都被否定，就当它没命中。
     ignore_seal_terms=True（任务未勾选 E001）时，跳过签字/盖章类触发词。
     表里最后一个 symptom 是兜底行（没有 match），所以总有返回。
+
+    关键词记到清单行上（severity_table_keyword）：表把等级改了时能直接看出是哪个词改的，
+    调表时按它统计（38 号复盘里「一般」「轻微」被"不一致"升成 critical 的那类）。
     """
     blob = re.sub(r"[\*`_]+", "", str(text_value or ""))
+    mask = _negation_mask(blob)
     for s, pattern in table.symptoms:
         if pattern is None:
-            return s
+            return s, None
         for m in pattern.finditer(blob):
             if ignore_seal_terms and m.group(0) in _SEAL_CRITICAL_TERMS:
                 continue
-            if not _is_negated(blob, m.start(), m.group(0)):
-                return s
-    return table.symptoms[-1][0]                  # 理论上到不了：兜底行总在最后
+            negated = mask.get(m.start())
+            if negated is None:
+                negated = _is_negated(blob, m.start(), m.group(0))
+            if not negated:
+                return s, m.group(0)
+    return table.symptoms[-1][0], None               # 理论上到不了：兜底行总在最后
 
 
 def resolve_severity(
@@ -408,32 +562,38 @@ def resolve_severity(
     source_quote: Any = None,
     ignore_seal_terms: bool = False,
 ) -> dict:
-    """按判定表给一条清单行定级；没有表返回 {source: None}（维持现状）.
+    """按判定表给一条清单行定级；没有表也没有合规/无问题陈述返回 {source: None}（维持现状）.
 
     text_value 是判定用的全文（标题 + 问题 + 引用）；title / problem / source_quote 单独传，
-    用来认「合规说明行」——不传就不认（一律按 text_value 匹配）。
+    用来认「合规说明行 / 无问题陈述行」——不传就不认（一律按 text_value 匹配）。
+    这类陈述行对没有判定表的规则同样认（38 号复盘：守卫只盖了四条有表的规则）。
 
     source：
     - "table"               对上了表里某条有措辞的 symptom（不在否定语境里）：level 是表定的等级或是 "keep"（不动），
-                             confirm 表示要人工核对；
-    - "compliant_statement"  合规说明行（见 is_compliant_statement）：按 minor 列出、不标待确认；
-    - "table_unmatched"      该检查项有表、措辞一条都没对上 → 待确认，且不许以 critical 出现。
+                             confirm 表示要人工核对；keyword 是命中的词；
+    - "compliant_statement"  合规说明行 / 无问题陈述行（见 statement_kind）：按 minor 列出、不标待确认；
+    - "table_unmatched"      该检查项有表、措辞一条都没对上 → 待确认，等级不动（keyword 为 None）。
     max_severity 是该检查项的严重度上限，几种来源都适用。
     """
     table = table_for(rule_code, check_item)
-    if table is None:
-        return {"matched": None, "level": None, "source": None}
-    s = match_symptom(table, text_value, ignore_seal_terms=ignore_seal_terms)
-    if is_compliant_statement(title, problem, source_quote):
+    if statement_kind(title, problem, source_quote) is not None:
+        matched = keyword = None
+        if table is not None:
+            matched, keyword = match_symptom_detail(table, text_value, ignore_seal_terms=ignore_seal_terms)
         return {
-            "matched": s,
+            "matched": matched,
+            "keyword": keyword,
             "level": MINOR,
             "confirm": False,
             "source": "compliant_statement",
             "max_severity": MAJOR,
         }
+    if table is None:
+        return {"matched": None, "keyword": None, "level": None, "source": None}
+    s, keyword = match_symptom_detail(table, text_value, ignore_seal_terms=ignore_seal_terms)
     return {
         "matched": s,
+        "keyword": keyword,
         "level": s.level,
         "confirm": s.confirm,
         "source": "table" if s.match else "table_unmatched",
