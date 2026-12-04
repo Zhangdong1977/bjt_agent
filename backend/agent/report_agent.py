@@ -210,10 +210,13 @@ def build_report_input(
 
     action_items 是汇总层的清单行（可选）。某个检查项有清单行时，风险组的
     issue 用该组各行的标题拼接（每行 ≤60 字，最多 5 条），取代"说明前 200 字"；
-    同时把行键记到返回值的 item_keys（供涉废标回填，不进 LLM 输入）。
+    等级取该组清单主行里最高的——清单行已按判定表定过级、矛盾调和也可能降过级，
+    比子代理当初写在明细里的等级准（38 号复盘：严重段用的是定级前的等级，16 条
+    critical 落错了段）；同时把行键记到返回值的 item_keys（供涉废标回填，不进 LLM 输入）。
     """
     titles_by_unit: dict[tuple[str, str], list[str]] = {}
     keys_by_unit: dict[tuple[str, str], list[str]] = {}
+    severity_by_unit: dict[tuple[str, str], str] = {}
     if action_items is not None:
         for row in action_items:
             if not isinstance(row, dict) or not row.get("group_primary", True):
@@ -221,6 +224,9 @@ def build_report_input(
             unit = (str(row.get("rule_code") or ""), norm_name(row.get("check_item")))
             titles_by_unit.setdefault(unit, []).append(str(row.get("title") or ""))
             keys_by_unit.setdefault(unit, []).append(str(row.get("key") or ""))
+            row_severity = _normalize_severity(row.get("severity"))
+            if unit not in severity_by_unit or _SEVERITY_RANK[row_severity] > _SEVERITY_RANK[severity_by_unit[unit]]:
+                severity_by_unit[unit] = row_severity
 
     # 1) 非合规 findings → 按大类+检查项分组
     groups_by_category: dict[str, list[dict]] = {}
@@ -246,6 +252,8 @@ def build_report_input(
                 )
                 titles = titles_by_unit.get(unit, [])
                 unit_keys = keys_by_unit.get(unit, [])
+                if titles:
+                    severity = severity_by_unit[unit]
             g = {
                 "id": None,  # 稍后统一编号
                 "severity": severity,
@@ -257,11 +265,13 @@ def build_report_input(
                 ),
                 "count": 0,
                 "_item_keys": unit_keys if titles else [],
+                "_from_rows": bool(titles),
             }
             identity_map[key] = g
             groups_by_category.setdefault(cat_name, []).append(g)
         g["count"] += 1
-        if _SEVERITY_RANK[severity] > _SEVERITY_RANK[g["severity"]]:
+        # 等级取自清单行的组不再按明细的等级上调
+        if not g.get("_from_rows") and _SEVERITY_RANK[severity] > _SEVERITY_RANK[g["severity"]]:
             g["severity"] = severity
 
     # 2) 大类清单：以 todo 为主（保持 created_at 顺序），findings 兜底没跑 todo 的大类
@@ -309,6 +319,7 @@ def build_report_input(
         for i, g in enumerate(cat["risk_groups"], start=1):
             g["id"] = f"{cat['code']}#{i}"
             keys = g.pop("_item_keys", [])
+            g.pop("_from_rows", None)
             if keys:
                 item_keys[g["id"]] = keys
             dist[g["severity"]] += 1
@@ -605,6 +616,32 @@ def _primary_action_keys(action_items: Optional[list]) -> set[str]:
     }
 
 
+def _final_severity_by_group(
+    categories: list,
+    item_keys: dict,
+    action_items: Optional[list],
+) -> dict[str, str]:
+    """各风险条目的最终等级：其清单主行里最高的等级；条目下没有清单行的返回里没有它.
+
+    组装输入之后清单行还可能被矛盾调和降级，条目的等级要跟着最终清单走
+    （38 号复盘：严重段与清单口径不一）。没给清单行时返回空字典（按组装输入的等级）。
+    """
+    if action_items is None:
+        return {}
+    by_key = {str(r.get("key") or ""): r for r in action_items if isinstance(r, dict)}
+    out: dict[str, str] = {}
+    for cat in categories:
+        for g in cat["risk_groups"]:
+            levels = [
+                _normalize_severity(by_key[k].get("severity"))
+                for k in item_keys.get(g["id"], [])
+                if k in by_key and by_key[k].get("group_primary", True)
+            ]
+            if levels:
+                out[g["id"]] = max(levels, key=lambda s: _SEVERITY_RANK[s])
+    return out
+
+
 def assemble_report(
     report_input: dict,
     llm_output: Optional[dict],
@@ -619,7 +656,8 @@ def assemble_report(
 
     action_items：清单行（可选）。给了就给每个风险条目加 action_count（该条目
     下各检查项的清单主行数 = item_keys 里的主行数；原 count = 检查项数不动），
-    并带上 item_keys 供回填涉废标标记。
+    并带上 item_keys 供回填涉废标标记；风险条目归到哪个严重段，以它名下清单主行的
+    最终等级为准（见 _final_severity_by_group）。
     action_checklist / score_table：给了才是 schema_version 2。
     """
     categories = report_input["categories"]
@@ -627,19 +665,27 @@ def assemble_report(
     primary_keys = _primary_action_keys(action_items) if action_items is not None else set()
     summaries = _validated_summaries(llm_output or {})
     judgments = _validated_judgments(llm_output or {})
+    final_severity = _final_severity_by_group(categories, item_keys, action_items)
 
     sections: dict[str, list[dict]] = {sev: [] for sev in SEVERITY_ORDER}
+    dist = {sev: 0 for sev in SEVERITY_ORDER}
     for cat in categories:
+        # 组装输入之后又被调和降过级的条目：模型写的段落摘要没覆盖它（或提到了已挪走的条目），
+        # 这一个大类的各段都用原文摘录
+        reworded = any(
+            final_severity.get(g["id"], g["severity"]) != g["severity"] for g in cat["risk_groups"]
+        )
         for sev in SEVERITY_ORDER:
-            groups = [g for g in cat["risk_groups"] if g["severity"] == sev]
+            groups = [g for g in cat["risk_groups"] if final_severity.get(g["id"], g["severity"]) == sev]
             if not groups:
                 continue
-            summary = summaries.get(cat["code"], {}).get(sev) or _fallback_summary(groups)
+            dist[sev] += len(groups)
+            summary = None if reworded else summaries.get(cat["code"], {}).get(sev)
             entry = {
                 "rule_doc": cat["name"],
                 "rule_doc_code": cat["code"],
                 "count": len(groups),
-                "summary": summary,
+                "summary": summary or _fallback_summary(groups),
             }
             keys = [k for g in groups for k in item_keys.get(g["id"], [])]
             if action_items is not None:
@@ -665,7 +711,8 @@ def assemble_report(
         "schema_version": SCHEMA_VERSION if action_checklist is not None else 1,
         "generated_at": (generated_at or datetime.now(timezone.utc)).isoformat(),
         "degraded": degraded,
-        "summary": report_input["summary"],
+        # 严重段分布按最终等级重算（与 risk_sections 一致）
+        "summary": {**report_input["summary"], "severity_dist": dist},
         "rejection_risk": {
             "level": level, "reason": reason,
             "level_source": level_source, "level_basis": level_basis,
@@ -803,6 +850,7 @@ async def generate_overall_report(
         p0_rows,
         run_stage1,
         run_stage2,
+        table_pass,
     )
 
     def _emit(event_type: str, data: dict):
@@ -962,6 +1010,10 @@ async def generate_overall_report(
                 except Exception as e:
                     logger.exception(f"[OverallReport] consolidation stage 1 failed: {e}")
                     ctx.rows = p0_rows(ctx)
+                    try:
+                        table_pass(ctx)        # 兜底行同样按判定表定级，下面的总体报告才看得到最终等级
+                    except Exception as e2:  # noqa: BLE001 — 判定表失败只是不重写等级
+                        logger.warning(f"[OverallReport] severity table on fallback rows failed: {e2}")
             action_items = ctx.rows if ctx is not None else None
             report_input = build_report_input(todos, findings, action_items=action_items)
             # 废标风险等级由代码按清单判定；先按手头的清单行预判一次写进提示词

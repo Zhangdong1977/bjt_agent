@@ -8,6 +8,7 @@ import io
 
 from backend.agent.report_agent import (
     REJECTION_RULE_DOC_CODES,
+    _final_severity_by_group,
     _parse_json,
     assemble_report,
     build_report_input,
@@ -224,6 +225,90 @@ def test_assemble_rule_based_rejection_codes():
     assert "A009" in REJECTION_RULE_DOC_CODES
     assert "B001" in REJECTION_RULE_DOC_CODES
     assert "C001" in REJECTION_RULE_DOC_CODES
+
+
+# ---------------------------------------------------------------------------
+# 严重段与清单最终等级对齐（38 号复盘 P1-2）
+# ---------------------------------------------------------------------------
+
+def _row(rule_code, check_item, key, severity, *, primary=True, title="清单行标题"):
+    return {
+        "key": key, "rule_code": rule_code, "check_item": check_item, "severity": severity,
+        "title": title, "problem": "问题描述", "group_primary": primary,
+    }
+
+
+def test_build_input_takes_group_severity_from_checklist_rows():
+    """给了清单行：风险组的等级取该组清单主行里最高的，不再被明细里的等级上调。"""
+    todos = [_todo("A009 明确否决条款检查.md"), _todo("A010 标点规范检查.md")]
+    findings = [
+        # 明细写的是 critical，判定表已把它定成 major
+        _finding("A009 明确否决条款检查.md", "否决条款响应", "critical", "承诺函仅响应3/5项"),
+        # 这条没有清单行（清单里被滤掉了）→ 仍按明细
+        _finding("A010 标点规范检查.md", "标点", "critical", "逗号使用不规范"),
+    ]
+    rows = [
+        _row("A009", "否决条款响应", "A009-01-01", "major"),
+        _row("A009", "否决条款响应", "A009-01-02", "minor", title="同项另一条"),
+    ]
+    report_input = build_report_input(todos, findings, action_items=rows)
+    by_code = {c["code"]: c for c in report_input["categories"]}
+    a009 = by_code["A009"]["risk_groups"][0]
+    assert a009["severity"] == "major"
+    assert a009["issue"] == "清单行标题；同项另一条" and a009["count"] == 1
+    assert report_input["item_keys"] == {"A009#1": ["A009-01-01", "A009-01-02"]}
+    assert by_code["A010"]["risk_groups"][0]["severity"] == "critical"
+    assert report_input["item_keys"].get("A010#1", []) == []
+    assert report_input["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 0}
+
+
+def test_final_severity_by_group_uses_primary_rows_only():
+    assert _final_severity_by_group(
+        [{"risk_groups": [{"id": "A010#1"}, {"id": "A010#2"}]}],
+        {"A010#1": ["a", "b", "gone"], "A010#2": ["c"]},
+        [
+            _row("A010", "标点", "a", "minor"),
+            _row("A010", "标点", "b", "major", primary=False),   # 同组其余行不参与
+            _row("A010", "金额", "c", "weird-level"),              # 未知等级按 major
+        ],
+    ) == {"A010#1": "minor", "A010#2": "major"}
+    assert _final_severity_by_group([{"risk_groups": [{"id": "A010#1"}]}], {"A010#1": ["a"]}, None) == {}
+
+
+def test_assemble_report_follows_the_final_checklist_severity():
+    """条目归哪个严重段以清单行的最终等级为准；组装输入之后又被调和降级的条目跟着挪，
+    严重段分布同步重算，摘要不用模型写给原段落的文字。"""
+    todos = [_todo("A010 标点规范检查.md")]
+    findings = [
+        _finding("A010 标点规范检查.md", "标点", "critical", "逗号使用不规范"),
+        _finding("A010 标点规范检查.md", "金额", "major", "大小写不一致"),
+    ]
+    rows = [
+        _row("A010", "标点", "A010-01-01", "critical", title="全文逗号误用"),
+        _row("A010", "金额", "A010-02-01", "major", title="报价大小写不一致"),
+    ]
+    report_input = build_report_input(todos, findings, action_items=rows)
+    llm_output = {
+        "category_summaries": {
+            "A010": {"critical": "标点使用不规范", "major": "金额大小写不一致"},
+        },
+        "rejection_judgments": {},
+    }
+    before = assemble_report(report_input, llm_output, action_items=rows)
+    assert [e["item_keys"] for e in before["risk_sections"]["critical"]] == [["A010-01-01"]]
+    assert [e["item_keys"] for e in before["risk_sections"]["major"]] == [["A010-02-01"]]
+    assert before["risk_sections"]["major"][0]["summary"] == "金额大小写不一致"
+    assert before["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 0}
+
+    # 组装输入之后，矛盾调和把「标点」那行降成了 major
+    final_rows = [dict(rows[0], severity="major"), rows[1]]
+    report = assemble_report(report_input, llm_output, action_items=final_rows)
+    keys = lambda sev: [k for e in report["risk_sections"][sev] for k in e["item_keys"]]  # noqa: E731
+    assert keys("critical") == [] and keys("major") == ["A010-01-01", "A010-02-01"]
+    assert report["summary"]["severity_dist"] == {"critical": 0, "major": 2, "minor": 0}
+    assert report["risk_sections"]["major"][0]["count"] == 2
+    assert report["risk_sections"]["major"][0]["summary"] == "全文逗号误用；报价大小写不一致"
+    assert report["rejection_risk"]["level"] == "中"
 
 
 # ---------------------------------------------------------------------------
