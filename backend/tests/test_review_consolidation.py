@@ -1631,13 +1631,19 @@ def test_generate_overall_report_end_to_end_v2(monkeypatch, tmp_path):
     assert member["score_refs"] == ["S01"] and checklist["items"][0]["score_refs"] == []
     # 总体报告：风险条目带清单行数与行键；原 count（检查项数）不动
     crit = report["risk_sections"]["critical"][0]
-    # A009 只有一个检查项（等级取最重 = 严重）：action_count = 该检查项下的 3 条清单主行
-    assert crit["rule_doc_code"] == "A009" and crit["count"] == 1 and crit["action_count"] == 3
-    assert crit["item_keys"] == ["A009-01-01", "A009-01-02", "A009-01-03"]
-    (major,) = report["risk_sections"]["major"]
+    # A009 只有一个检查项（等级取最重 = 严重）：条目里只列严重的 2 条主行；同一检查项下
+    # 那条 major 行按自己的等级在 major 段另列一条（38 号 P1-2：每一行只出现在与自己等级相同的段）
+    assert crit["rule_doc_code"] == "A009" and crit["count"] == 1 and crit["action_count"] == 2
+    assert crit["item_keys"] == ["A009-01-01", "A009-01-02"]
+    a009_major, major = report["risk_sections"]["major"]
+    assert a009_major["rule_doc_code"] == "A009" and a009_major["count"] == 1 and a009_major["action_count"] == 1
+    assert a009_major["item_keys"] == ["A009-01-03"]
     # D001 唯一的一行是同组次要行：不计入 action_count，原 count（检查项数）不动
     assert major["rule_doc_code"] == "D001" and major["count"] == 1 and "action_count" not in major
     assert major["item_keys"] == ["D001-01-01"]
+    # 分布按"检查项×等级"计：A009 那个检查项在 critical、major 各计 1；风险项数仍按检查项计
+    assert report["summary"]["severity_dist"] == {"critical": 1, "major": 2, "minor": 0}
+    assert report["summary"]["risk_item_count"] == 2
     assert report["rejection_risk"]["reason"] == "承诺函未响应触及否决条款"
     # 总体报告的输入用了清单标题，没用说明前 200 字
     report_prompt = next(c for c in client.calls if "category_summaries" in c)
@@ -2554,11 +2560,12 @@ def test_e2e_retro38_table_decisions_seal_conflict_and_report_sections(monkeypat
     assert "判定表" in seal["confirm_reason_before_seal_conflict"]
     assert report["action_checklist"]["stats"]["seal_conflicts"] == 1
     assert any("E001 的印章检出结果" in d for d in report["action_checklist"]["degraded"])
-    # 严重段 = 名下清单主行的最终等级：汇总条目（封顶 major）不再出现在 critical 段
+    # 严重段 = 名下清单主行的最终等级：汇总条目（封顶 major）不再出现在 critical 段；
+    # 条目里只列与本段等级相同的行：行文自带「（轻微）」的那一条在 minor 段另列一条
     keys = lambda sec: sorted(k for e in report["risk_sections"][sec] for k in e["item_keys"])  # noqa: E731
-    assert keys("critical") == sorted([unseen["key"], seal["key"], low["key"]])
-    assert keys("major") == [over["key"]] and keys("minor") == []
-    assert report["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 0}
+    assert keys("critical") == sorted([unseen["key"], seal["key"]])
+    assert keys("major") == [over["key"]] and keys("minor") == [low["key"]]
+    assert report["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 1}
     # 涉废标的两个 critical 都待确认：废标风险等级为中（表外 critical 不算已坐实）
     assert report["rejection_risk"]["level"] == "中"
 
