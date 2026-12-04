@@ -468,6 +468,11 @@ def _apply_e001_filter(ctx: ConsolidationContext, rows: list) -> list:
     return kept
 
 
+_RANK = {"critical": 3, "major": 2, "minor": 1}
+# 与前端清单的等级名一致（confirm_reason 是给用户看的）
+_SEVERITY_LABEL_ZH = {"critical": "严重", "major": "重要", "minor": "一般"}
+
+
 def apply_severity_table(
     rows: list,
     *,
@@ -478,11 +483,14 @@ def apply_severity_table(
     """按严重度判定表重写清单行的等级（doc 33 的 3.3）；返回统计.
 
     - 表命中：severity 用表的值，severity_source="table"；needs_confirmation 表示"看不清、要核对原件"；
-    - 该检查项有表、措辞没对上任何 symptom：needs_confirmation=True，且不许以 critical 出现
-      （降为 major），severity_source="table_unmatched"；
-    - 该检查项有表、措辞没对上、而且这一行只是在说明「…未发现不符合项」：不是修改事项——
-      按 minor 列出、不标待确认，severity_source="compliant_statement"（2026-11-29 预发布任务 B：
-      「已全部响应，未发现不符合项…无遗漏」被关键词"遗漏"判成 critical）；
+      命中的词记在 severity_table_keyword（调表时看是哪个词改的等级）；
+    - 表想把等级定到 minor 以上、而行文里自带「（轻微）/（minor）」标签：以行里的标签为准，不往上调，
+      severity_source="table_low_label"（38 号复盘：「表述不一致（轻微）」被"不一致"升成 critical）；
+    - 该检查项有表、措辞没对上任何 symptom（表外）：等级不动、needs_confirmation=True，
+      severity_source="table_unmatched"（2026-12-04 起不再降成 major——被降的行里「报价超最高限价」
+      「全文未见投标人公章」这类真废标项有二十多行，降级把它们藏了起来）；
+    - 合规说明行 / 无问题陈述行（对没有表的规则同样认）：不是修改事项——按 minor 列出、不标待确认，
+      severity_source="compliant_statement"；
     - 该规则没有表：不动，severity_source 按 "llm" / "inherited" 标注现状。
     等级被改写的行保留 severity_before_table。任何异常都由调用方兜住（只是不重写等级）。
 
@@ -497,7 +505,10 @@ def apply_severity_table(
         table_for,
     )
 
-    stats = {"table": 0, "table_unmatched": 0, "compliant_statement": 0, "changed": 0, "capped": 0, "confirm": 0, "llm": 0, "inherited": 0, "skipped": 0}
+    stats = {
+        "table": 0, "table_unmatched": 0, "compliant_statement": 0, "table_low_label": 0,
+        "changed": 0, "capped": 0, "confirm": 0, "llm": 0, "inherited": 0, "skipped": 0,
+    }
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -510,13 +521,10 @@ def apply_severity_table(
             continue
         try:
             table = table_for(row.get("rule_code"), row.get("check_item"))
-            r = (
-                resolve_severity(
-                    row.get("rule_code"), row.get("check_item"), _row_text(row),
-                    title=row.get("title"), problem=row.get("problem"), source_quote=row.get("source_quote"),
-                    ignore_seal_terms=ignore_seal_terms,
-                )
-                if table else None
+            r = resolve_severity(
+                row.get("rule_code"), row.get("check_item"), _row_text(row),
+                title=row.get("title"), problem=row.get("problem"), source_quote=row.get("source_quote"),
+                ignore_seal_terms=ignore_seal_terms,
             )
         except Exception:  # noqa: BLE001 — 单行判定失败只跳过这一行
             logger.exception("[Consolidation] severity table lookup failed: %s", row.get("key"))
@@ -525,38 +533,58 @@ def apply_severity_table(
             row["severity_source"] = "inherited" if row.get("severity_inherited") else "llm"
             stats[row["severity_source"]] += 1
             continue
-        stats[r["source"]] = stats.get(r["source"], 0) + 1
-        row["severity_source"] = r["source"]
+        source, level = r["source"], r["level"]
+        low_label = False
+        # 只看这一条的标题句：整检查项合成的行（兜底路径）问题描述里有好几条，其中一条的「（轻微）」代表不了整行
+        if source in ("table", "table_unmatched") and (level not in _RANK or _RANK[level] > 1) and (
+            row_inline_severity(row.get("title"), row.get("problem")) == MINOR
+        ):
+            # 表没给等级（表外 / keep），或给的比 minor 高，而行文里自带「（轻微）/（minor）」：
+            # 以行里的标签为准
+            if level in _RANK:
+                source = "table_low_label"
+            level = MINOR
+            low_label = True
+        stats[source] = stats.get(source, 0) + 1
+        row["severity_source"] = source
+        if source != "compliant_statement":
+            row["severity_table_keyword"] = r["keyword"]
         before = row.get("severity")
 
-        # 1) 表定了等级就用表的；keep = 严重度不动
-        if r["level"] in (CRITICAL, MAJOR, MINOR):
-            row["severity"] = r["level"]
+        # 1) 定了等级就用定下来的（表的等级 / 行内标签 / 合规陈述的 minor）；keep = 严重度不动
+        if level in (CRITICAL, MAJOR, MINOR):
+            row["severity"] = level
             row["severity_inherited"] = False
-        if r["source"] == "compliant_statement":
+        if source == "compliant_statement":
             # 合规说明行：只是信息，不是待办；把上一次（若有）留下的待确认标记也撤掉
             row["compliant_note"] = True
             row["needs_confirmation"] = False
             row["confirm_reason"] = None
-        # 2) 表外：措辞不在判定表里，无论这个检查项的上限是多少都不许以 critical 出现
-        if r["source"] == "table_unmatched" and row.get("severity") == CRITICAL:
-            row["severity"] = MAJOR
-            stats["capped"] += 1
-        # 3) 检查项的严重度上限（"只能人工确认"的检查项封顶在 major）
-        capped = table.cap(row.get("severity"))
+        # 2) 检查项的严重度上限（"只能人工确认"的检查项封顶在 major）
+        capped = table.cap(row.get("severity")) if table is not None else row.get("severity")
         if capped != row.get("severity"):
             row["severity"] = capped
             stats["capped"] += 1
         if row.get("severity") != before:
             row["severity_before_table"] = before
             stats["changed"] += 1
-        # 3) 待确认：表里说要核对原件 / 表外
+        # 3) 待确认：表里说要核对原件 / 表外（等级不动，但要说明没按表定的原因）
         if r["confirm"]:
             row["needs_confirmation"] = True
-            if r["source"] == "table_unmatched":
+            if source == "table_unmatched":
+                judged = _SEVERITY_LABEL_ZH.get(row.get("severity_before_table") or row.get("severity"))
+                shown = _SEVERITY_LABEL_ZH.get(row.get("severity"))
+                if judged and judged != shown and low_label:
+                    kept = f"子代理判定为「{judged}」，但行文里自带的等级标签是「{shown}」，按「{shown}」列出"
+                elif judged and judged != shown:
+                    # 只做人工确认的检查项封顶 major：写明「子代理判的」和「列出的」不是一档
+                    kept = f"子代理判定为「{judged}」，该检查项只做人工确认、按「{shown}」列出"
+                elif judged:
+                    kept = f"按子代理判定的「{judged}」保留"
+                else:
+                    kept = "按子代理的判定保留"
                 row["confirm_reason"] = (
-                    f"该问题不在「{row.get('check_item') or ''}」的严重度判定表里，已按待确认给出；"
-                    f"请人工核对其性质"
+                    f"该问题不在「{row.get('check_item') or ''}」的严重度判定表里，{kept}；请人工核对其性质"
                 )
             elif not row.get("confirm_reason"):
                 row["confirm_reason"] = "问题性质需要人工核对原件才能定性（如印章模糊、无法辨认）"
