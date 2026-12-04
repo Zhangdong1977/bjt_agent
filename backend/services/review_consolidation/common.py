@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from backend.utils.review_report_md import inline_severity
+
 # 与 report_agent 同口径：规则直接判定"涉及废标条款"的大类 / 评分类大类
 REJECTION_RULE_DOC_CODES = ("A009", "B001", "C001")
 SCORE_RULE_DOC_CODES = ("D001", "D002", "D003")
@@ -128,6 +130,35 @@ def first_sentence(text_value: Any, limit: int) -> str:
     m = _SENTENCE_END_RE.search(s)
     head = (s[:m.start()] if m else s).strip(" ：:，,、-—")
     return truncate(head, limit)
+
+
+def continued_sentence(head: Any, text_value: Any) -> str:
+    """`head` 是 `text_value` 里第一句的前半截（结尾带省略号）时，返回那一句的完整形式；对不上返回空串.
+
+    拆分出来的清单行：标题 = 那一条说明的前 40 字（first_sentence(…, 40)），后半句落在问题描述里。
+    只认以这段标题开头的那一句（标题前最多 12 个字的编号 / 标记），不拿别的句子来补。
+    """
+    visible = str(head or "").rstrip("…").rstrip()
+    if len(visible) < 8:
+        return ""
+    s = strip_md(text_value)
+    m = _SENTENCE_END_RE.search(s)
+    sentence = (s[:m.start()] if m else s).strip()
+    idx = sentence.find(visible)
+    return sentence[idx:] if 0 <= idx <= 12 else ""
+
+
+def row_inline_severity(title: Any, problem: Any) -> Optional[str]:
+    """清单行自带的等级标签（「…（轻微）」「2（minor）：…」「（严重程度：minor）」）→ critical / major / minor.
+
+    只看这一条的标题句：标题里的标签；标题被截断时再看问题原文里以它开头的那一句的完整形式
+    （标签常写在这一句的末尾）。不看问题描述的其余部分——整个检查项合成的一行里有好几条，
+    其中一条的「（轻微）」代表不了整行。
+    """
+    label = inline_severity(title)
+    if label is not None or not str(title or "").rstrip().endswith("…"):
+        return label
+    return inline_severity(continued_sentence(title, problem))
 
 
 # ---------------------------------------------------------------------------

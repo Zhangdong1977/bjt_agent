@@ -221,6 +221,41 @@ def parse_section_severity(section: str) -> Optional[str]:
     return max(levels, key=lambda lv: _SEVERITY_RANK[lv])
 
 
+# 行文里自带的等级标签：「…表述不一致（轻微）」「2（轻微）：…」「（minor）资质证书扫描件…」「严重程度：轻微」。
+# 括号里只认一个等级词（可带「/形式缺项」这类补充）；句子里的"轻微"（"轻微差异"）不算。
+_INLINE_LABEL_RE = re.compile(
+    r"[（(]\s*(?P<bracket>严重|重大|较重|较大|重要|一般|轻微|次要|critical|major|minor)"
+    r"(?:\s*[/／、,，]\s*(?:形式缺项|形式瑕疵|形式问题|形式|缺项|瑕疵|问题|不符))?\s*[）)]"
+    r"|(?:严重程度|级别|等级|定级)\s*[:：]\s*(?P<label>严重|重大|较重|较大|重要|一般|轻微|次要|critical|major|minor)",
+    re.IGNORECASE,
+)
+
+
+def _label_level(word: str) -> Optional[str]:
+    w = (word or "").lower()
+    if w in _SEVERITY_RANK:
+        return w
+    return _ZH_SEVERITY_LEVEL.get(w)
+
+
+def inline_severity(text_value: Optional[str]) -> Optional[str]:
+    """一段文字里自带的等级标签 → critical / major / minor；没有标签为 None.
+
+    拆分出来的行没写等级时原本继承整个检查项的等级——检查项是 critical，行里明明写着
+    「（轻微）」也成了 critical（38 号复盘）。多个标签取最高的。
+    清单行用哪个文字来认标签见 review_consolidation.common.row_inline_severity（只认这一条的标题句）。
+    """
+    blob = re.sub(r"[\*`_]+", "", str(text_value or ""))
+    levels = [
+        lv
+        for m in _INLINE_LABEL_RE.finditer(blob)
+        if (lv := _label_level(m.group("bracket") or m.group("label")))
+    ]
+    if not levels:
+        return None
+    return max(levels, key=lambda lv: _SEVERITY_RANK[lv])
+
+
 # ---------------------------------------------------------------------------
 # 页码段
 # ---------------------------------------------------------------------------

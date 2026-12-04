@@ -11,6 +11,7 @@ from backend.agent import bid_review_agent as review_agent_module
 from backend.agent.bid_review_agent import BidReviewAgent
 from backend.utils.review_report_md import (
     extract_field,
+    inline_severity,
     parse_section_severity,
     parse_severity_text,
     split_check_item_sections,
@@ -737,6 +738,26 @@ class TestNoIssueSeverityParsing:
         assert len(findings) == 1
         assert findings[0]["is_compliant"] is False and findings[0]["severity"] == "critical"
         assert findings[0]["location_page"] == 12 and findings[0]["suggestion"] == "调整报价。"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("投标函日期与授权委托书日期表述不一致（轻微）", "minor"),
+        ("2（轻微）：业绩表与合同金额不一致", "minor"),
+        ("（minor）资质证书扫描件模糊", "minor"),
+        ("严重程度：轻微", "minor"),
+        ("承诺函落款处未盖公章（严重）", "critical"),
+        ("（轻微/形式缺项）投标函格式与模板不一致", "minor"),
+        ("1（轻微）：A 处表述不一致；2（重大）：B 处未提供", "critical"),
+        # 句子里的"轻微""一般""严重"不是标签
+        ("格式存在轻微差异", None),
+        ("一般而言应当提供", None),
+        ("可能严重影响评审", None),
+        ("（一般格式）文件排版", None),
+        ("", None),
+        (None, None),
+    ])
+    def test_inline_severity_labels(self, text, expected):
+        assert inline_severity(text) == expected
+
 
 class TestTaskPromptRequirements:
     """任务提示词里的硬要求（38 号复盘 P0-1 / P1-5）：只能靠提示词单测 + 预发布 E2E + 上线后观察来验证."""

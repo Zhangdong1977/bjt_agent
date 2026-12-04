@@ -28,6 +28,7 @@ from backend.services.review_consolidation.common import (
     norm_name,
     normalize_for_match,
     pages_from_location_page,
+    row_inline_severity,
     strip_md,
     text,
     truncate,
@@ -125,6 +126,7 @@ class AtomizeResult:
     degraded: list[str] = field(default_factory=list)
     dropped: int = 0                                    # 因引用对不上被丢弃的模型行
     parent_page_dropped: int = 0                         # 因只有整个检查项的页码而页码未知的行（drop_parent_page）
+    inline_severity: int = 0                             # 等级取自行文自带标签（「（轻微）」）、没有继承检查项等级的行
 
 
 def load_report_sections(report_path: Any) -> list[CheckItemSection]:
@@ -622,14 +624,18 @@ def apply_rule_cap(resolved: list[tuple[PackSource, list[dict]]]) -> tuple[list[
     return out, notes
 
 
-def _materialize(source: PackSource, raw_rows: list[dict]) -> list[dict]:
-    """把包内行补上公共字段（规则、检查项、来源明细）；按首个覆盖行号排包内行序."""
+def _materialize(source: PackSource, raw_rows: list[dict]) -> tuple[list[dict], int]:
+    """把包内行补上公共字段（规则、检查项、来源明细）；按首个覆盖行号排包内行序.
+
+    返回 (行, 其中等级取自行内标签的行数)。
+    """
     finding = source.pack.top_finding()
     order = sorted(
         range(len(raw_rows)),
         key=lambda i: (min(raw_rows[i]["covers"]) if raw_rows[i]["covers"] else _NO_LINE, i),
     )
     out: list[dict] = []
+    inline = 0
     for i in order:
         raw = raw_rows[i]
         row = base_row(source.pack, finding)
@@ -651,9 +657,17 @@ def _materialize(source: PackSource, raw_rows: list[dict]) -> list[dict]:
             row["severity"] = raw["severity"]
             row["severity_inherited"] = False
         else:
-            row["severity_inherited"] = True
+            # 报告没给这一条单独定级：标题句里自带等级标签（「…（轻微）…」「2（minor）：…」）就以标签为准；
+            # 都没有才继承整个检查项的等级（检查项是 critical、行里写着"轻微"的也成了 critical——38 号复盘）
+            label = row_inline_severity(raw["title"], raw["problem"])
+            if label:
+                row["severity"] = label
+                row["severity_inherited"] = False
+                inline += 1
+            else:
+                row["severity_inherited"] = True
         out.append(row)
-    return out
+    return out, inline
 
 
 # ---------------------------------------------------------------------------
@@ -753,7 +767,11 @@ async def atomize_all(
         for s, rows in resolved:
             # resolve_pack_rows 里已经清过；这里再过一遍是为了把 apply_rule_cap 降级后的行也算上，并计数
             result.parent_page_dropped += drop_parent_page(s, rows)
-            result.rows.extend(_materialize(s, rows))
+            new_rows, inline = _materialize(s, rows)
+            result.rows.extend(new_rows)
+            result.inline_severity += inline
     for s in blank:
-        result.rows.extend(_materialize(s, check_item_rows_for(s)))
+        new_rows, inline = _materialize(s, check_item_rows_for(s))
+        result.rows.extend(new_rows)
+        result.inline_severity += inline
     return result
