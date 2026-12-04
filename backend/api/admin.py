@@ -131,6 +131,7 @@ def _serialize_task(t: AiUsageTaskSummary) -> dict:
     """
     return {
         "task_id": t.id,
+        "task_type": t.task_type,
         "task_status": t.task_status,
         "started_at": t.started_at.isoformat() if t.started_at else None,
         "completed_at": t.completed_at.isoformat() if t.completed_at else None,
