@@ -13,6 +13,9 @@ B001 / C001 / A004 识别了全部 3 张，结论相反。B 归组只处理"同�
 2. 图片取证门禁（check_image_evidence）：这类指控若是建立在"该位置上的同类图片只识别了
    一部分"的取证之上，同样只能判待确认（25 号"硬门禁"的同款做法）。
 
+第三条（find_seal_conflicts，2026-12-04，38 号复盘）：E001 在某页检出了印章、别的规则却说
+同一份文书没盖章——同一事实两个相反的结论，标待确认并把冲突写进原因，等级不动。
+
 宁可漏调和、不可乱降级：主体、属性、相反结论三者必须同时成立才动一行；任何一行
 读不懂就不动它。全部是纯函数，取数与编排见 pipeline。
 """
@@ -22,7 +25,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 from backend.services.review_consolidation.common import get, text
 
@@ -415,3 +418,159 @@ def image_gate_reason(verdict: ImageEvidenceVerdict) -> str:
         f"取证不完整：{verdict.reason}。下结论前须先识别该位置上的全部同类图片；"
         f"在此之前只能判为待确认"
     )
+
+
+# ---------------------------------------------------------------------------
+# 印章冲突（38 号复盘 P0-3）：E001 在某张图上检出了印章，别的规则却说同一份文书没盖章
+# ---------------------------------------------------------------------------
+
+# E001 的 understand_image 结果末尾的印章检测段：「共检出 N 个印章」后面逐个列出，
+# 每个一行，带章面文字；与本卷已识别印章相同的不重复展开，只给一句简述（「红色圆形「某某公司」」）——
+# 那也是这张图上检出的章。「未检出印章」「已收敛…跳过」「失败」「不可用」都不算"检出了印章"。
+_SEAL_DETECTED_RE = re.compile(r"【印章检测】共检出\s*(\d+)\s*个?印章")
+_SEAL_TEXT_RE = re.compile(
+    r"章面文字「(?P<major>[^」]*)」|[红蓝绿黑紫]色[^\s「，,；;（）()]{1,8}「(?P<dup>[^」]*)」"
+)
+# 图片路径里的文档名：`…/投标-101-技术文件_20261203174237_images/page_28_img_1.jpeg`
+_IMAGE_DOC_RE = re.compile(r"[\\/]([^\\/]+?)(?:_\d{8,17})?_images[\\/]")
+# PDF 抽出的图片名带页序；docx 抽出的（image_2.png）没有
+_IMAGE_PAGE_RE = re.compile(r"^page[_-]?(\d+)(?:[_-]|$)", re.IGNORECASE)
+# 会盖投标人公章的文书（长的在前，"投标函"不吞"投标函附录"）
+_SEAL_DOC_WORDS_RE = re.compile("|".join(sorted((
+    "法定代表人身份证明", "法定代表人授权委托书", "授权委托书", "投标函附录", "投标函", "开标一览表",
+    "投标一览表", "工程量清单", "报价汇总表", "报价表", "承诺函", "承诺书", "投标保函", "保证金",
+    "联合体协议", "投标文件封面", "封面", "投标书", "申请书", "基本情况表", "资格审查表", "响应函",
+    "报价函", "廉正承诺", "诚信承诺", "保密承诺",
+), key=len, reverse=True)))
+# 分册名：行里点了另一分册的，就不是同一份文件
+_BID_VOLUME_WORDS_RE = re.compile(r"技术文件|商务文件|价格文件|经济标|商务标|技术标|价格标|施工组织设计|资格审查文件")
+_GENERIC_DOC_TOKENS = {"投标", "文件", "招标", "标书", "投标文件", "招标文件", "副本", "正本"}
+# 这一行在说「没盖章 / 盖章处空白」
+_SEAL_ISSUE_RE = re.compile(
+    r"未加盖|未盖章|未盖(?:单位)?公章|未签章|未签字|未签署"
+    r"|未按(?:要求|规定|格式)?(?:加盖|盖章|签署|签章|签字)"
+    r"|无(?:投标人|单位)?(?:公章|印章|签章|签字)"
+    r"|缺少?(?:投标人|单位)?(?:公章|印章|签字|签章)"
+    rf"|[（(][^（）()\n]{{0,8}}(?:盖章|签章|签字|公章)[^（）()\n]{{0,4}}[）)][：:\s]*[_＿]{{2,}}"
+    rf"|(?:公章|印章|签字|签章|盖章|落款)[^，。；,;\n]{{0,14}}(?:空白|留空|未填|缺失|未盖)"
+    r"|未见[^，。；,;\n]{0,8}(?:公章|印章|签章)"
+)
+# 投标人公章的章面文字是单位名称。审批局 / 认证机构 / 检测机构的章也会被检出，但那不是投标人的章
+_SEAL_ENTITY_RE = re.compile(r"公司|集团|研究院|事务所|厂|银行|合作社|学会|协会|中心|局")
+_SEAL_AUTHORITY_RE = re.compile(r"审批|管理局|公安|税务|人力资源和社会保障|市场监督|认证|检验|检测中心|公证|财政|住建|人社")
+# PDF 页序（图片名）与行里写的页码（常是印刷页码）差着封面、目录的几页
+_SEAL_PAGE_TOLERANCE = 5
+
+
+@dataclass(frozen=True)
+class SealFact:
+    """E001 在一张图上检出的一枚印章."""
+
+    doc: str                     # 图片所属文档名（图片目录名去掉时间戳）
+    page: Any                    # PDF 页序（图片名 page_N_img_M）；docx 抽出的图没有，为 None
+    image: str                   # 图片文件名
+    seal_text: str               # 章面文字
+    words: tuple = ()            # 调用提示词 / 文档名里点到的文书（承诺函 / 投标函…）
+
+
+def seal_facts_from_tool_calls(tool_calls: list) -> list[SealFact]:
+    """从 E001 的工具调用里整理「检出了印章」的事实.
+
+    只收章面文字像单位名、且不像审批 / 认证 / 检测机构的章（那不是投标人的章）。
+    """
+    out: list[SealFact] = []
+    for call in tool_calls or []:
+        if not isinstance(call, dict) or _tool_call_name(call) not in ("understand_image", "get_image_ocr"):
+            continue
+        result = str(call.get("result") or "")
+        if not _SEAL_DETECTED_RE.search(result):
+            continue
+        seals = [
+            s for s in (m.group("major") or m.group("dup") for m in _SEAL_TEXT_RE.finditer(result))
+            if _SEAL_ENTITY_RE.search(s) and not _SEAL_AUTHORITY_RE.search(s)
+        ]
+        if not seals:
+            continue
+        args = _tool_call_args(call)
+        path = str(args.get("image_source") or args.get("image_path") or "")
+        m = _IMAGE_DOC_RE.search(path)
+        doc = m.group(1) if m else ""
+        pm = _IMAGE_PAGE_RE.match(_basename(path))
+        prompt = str(args.get("prompt") or "")
+        out.append(SealFact(
+            doc=doc,
+            page=int(pm.group(1)) if pm else None,
+            image=_basename(path),
+            seal_text=seals[0],
+            words=tuple(dict.fromkeys(_SEAL_DOC_WORDS_RE.findall(f"{prompt}\n{doc}"))),
+        ))
+    return out
+
+
+def _doc_tokens(doc: str) -> set[str]:
+    """文档名里能认出是哪份文件的片段（去掉"投标""文件"这类到处都是的词）."""
+    return {
+        t for t in re.split(r"[-_\s]+", doc or "")
+        if len(t) >= 3 and not t.isdigit() and t not in _GENERIC_DOC_TOKENS
+    }
+
+
+def _row_pages(row: dict) -> list:
+    loc = row.get("location")
+    pages = loc.get("pages") if isinstance(loc, dict) else None
+    return [p for p in (pages or []) if isinstance(p, int)]
+
+
+def _same_target(text_value: str, row: dict, fact: SealFact) -> bool:
+    """这一行说的「没盖章」和 E001 检出印章的位置，是不是同一份文书.
+
+    行里点了分册名而这张图不是那个分册的 → 不是。之后两种情况算同一份：
+    行与事实点到同一种文书（承诺函 / 投标函…）；或行里没点文书名、但说的是同一份文件的
+    同一页附近（页序差不超过 _SEAL_PAGE_TOLERANCE）。对不上的一律不动（宁可漏）。
+    """
+    volumes = set(_BID_VOLUME_WORDS_RE.findall(text_value))
+    if volumes and not any(v in fact.doc for v in volumes):
+        return False
+    row_words = set(_SEAL_DOC_WORDS_RE.findall(text_value))
+    if row_words & set(fact.words):
+        return True
+    if row_words or not ({t for t in _doc_tokens(fact.doc) if t in text_value}):
+        return False
+    pages = _row_pages(row)
+    if fact.page is None or not pages:
+        return False
+    return min(abs(p - int(fact.page)) for p in pages) <= _SEAL_PAGE_TOLERANCE
+
+
+def find_seal_conflicts(rows: list, facts: list[SealFact]) -> list:
+    """非 E001 的「未盖章」行，与 E001「检出了印章」的事实指向同一份文书 → 标待确认并写明冲突.
+
+    就地改行：needs_confirmation=True、seal_conflict_with=["E001"]、confirm_reason 写明冲突
+    （原有的待确认原因留在 confirm_reason_before_seal_conflict）。等级不动——两个子代理谁对
+    要看原件才知道。返回被标的行。
+    """
+    usable = [f for f in facts or [] if f.words or _doc_tokens(f.doc)]
+    flagged: list = []
+    for row in rows or []:
+        if not isinstance(row, dict) or (row.get("rule_code") or "").upper() == "E001":
+            continue
+        # 合规说明行 / 无问题陈述行不是指控（「不存在未加盖公章的情形」），不参与
+        if row.get("compliant_note") or row.get("severity_source") == "compliant_statement":
+            continue
+        text_value = _joined(row.get("title"), row.get("problem"))
+        if not _SEAL_ISSUE_RE.search(text_value):
+            continue
+        fact = next((f for f in usable if _same_target(text_value, row, f)), None)
+        if fact is None:
+            continue
+        if row.get("confirm_reason"):
+            row["confirm_reason_before_seal_conflict"] = row["confirm_reason"]
+        where = " ".join(x for x in (fact.doc, f"第{fact.page}页" if fact.page else "") if x)
+        row["needs_confirmation"] = True
+        row["seal_conflict_with"] = ["E001"]
+        row["confirm_reason"] = (
+            f"E001 签字盖章检查在「{where or '投标文件'}」的图片 {fact.image} 上检出印章"
+            f"（章面文字「{fact.seal_text}」），与本行「未盖章 / 无印章」的结论不一致；请人工核对原件"
+        )
+        flagged.append(row)
+    return flagged

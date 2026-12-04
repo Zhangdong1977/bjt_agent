@@ -462,6 +462,145 @@ def test_demotion_flows_into_rejection_level():
     assert rejection_level_from_items(rows)[0] == "高"            # 调和前：坐实的涉废标严重问题
     reconcile_step(_ctx(rows, [_todo(B001, GOOD_EVIDENCE)]))
     assert rejection_level_from_items(rows)[0] == "中"            # 调和后：只剩待确认
+
+
+# ---------------------------------------------------------------------------
+# 38 号复盘（2026-12-03 生产）P0-3 印章冲突 / P1-1 图片取证门禁计入预识别
+# 回归样例按 12-03 任务的形状构造（单位名称为虚构）：C001 说「承诺函落款未盖章」，
+# E001 在同一份技术文件第 28 页的图片上检出了投标人的公章。
+# ---------------------------------------------------------------------------
+
+from backend.services.review_consolidation.conflicts import (  # noqa: E402
+    SealFact,
+    find_seal_conflicts,
+    seal_facts_from_tool_calls,
+)
+
+TECH_DOC = "投标-101-技术文件"                 # 图片目录名去掉时间戳
+BIZ_DOC = "投标-101-商务文件"
+
+
+def _seal_result(*seal_texts):
+    """understand_image 返回末尾的印章检测段（baidu_ocr 的输出格式）."""
+    if not seal_texts:
+        return "图片文字：承诺单位（盖章）：____\n【印章检测】未检出印章"
+    lines = [f"【印章检测】共检出 {len(seal_texts)} 个印章："]
+    lines += [f"{i}. 红色圆形印章，置信度0.980：章面文字「{s}」" for i, s in enumerate(seal_texts, 1)]
+    return "图片文字：承诺单位（盖章）：____\n" + "\n".join(lines)
+
+
+def _image_call(doc, image, result, prompt=""):
+    args = {"image_path": f"/ws/{doc}_20261203174237_images/{image}"}
+    if prompt:
+        args["prompt"] = prompt
+    return _call("understand_image", args, result)
+
+
+E001_CALLS = lambda: [  # noqa: E731
+    _call("get_section_images", {"doc_type": "bid", "section_id": "6.1"}, _images_result("page_26_img_1.jpeg", "page_28_img_1.jpeg")),
+    _image_call(TECH_DOC, "page_28_img_1.jpeg", _seal_result(BIDDER), "识别承诺函落款处的盖章情况"),
+    _image_call(TECH_DOC, "page_26_img_1.jpeg", _seal_result()),                                # 未检出
+    _image_call(TECH_DOC, "page_30_img_1.jpeg", _seal_result("某市行政审批服务局"), "识别审批章"),  # 审批局
+    _image_call(TECH_DOC, "page_31_img_1.jpeg", "【印章检测】调用失败：quota exceeded"),          # 失败
+    _image_call(TECH_DOC, "page_32_img_1.jpeg", "（连续 8 张图片未检出新印章，本卷印章识别已收敛，后续图片将跳过印章检测）"),
+]
+
+
+def test_seal_facts_keep_bidder_seals_only():
+    facts = seal_facts_from_tool_calls(E001_CALLS())
+    assert len(facts) == 1
+    f = facts[0]
+    assert (f.doc, f.page, f.image, f.seal_text, f.words) == (TECH_DOC, 28, "page_28_img_1.jpeg", BIDDER, ("承诺函",))
+    # 与本卷已识别印章相同、不重复展开的简述行，也是这张图上检出的章
+    dup = [_image_call(TECH_DOC, "page_40_img_2.jpeg",
+                       "【印章检测】共检出 2 个印章：\n另有 2 个印章与本卷已识别印章一致（"
+                       f"红色圆形「{BIDDER}」；红色椭圆形「{BIDDER}合同专用章」），不重复展开。", "识别投标函落款")]
+    facts = seal_facts_from_tool_calls(dup)
+    assert [(f.page, f.image, f.seal_text) for f in facts] == [(40, "page_40_img_2.jpeg", BIDDER)]
+    # 没有文档名、页码的图片路径（docx 抽出的图）：页码为 None，照样是一条事实
+    facts = seal_facts_from_tool_calls([_call("get_image_ocr", {"image_path": "/x/image_7.png"}, _seal_result(AFFILIATE))])
+    assert facts == [SealFact(doc="", page=None, image="image_7.png", seal_text=AFFILIATE, words=())]
+    assert seal_facts_from_tool_calls([]) == seal_facts_from_tool_calls([None, "junk"]) == []
+
+
+SEAL_ROW_PROBLEM = ("投标文件技术文件第 24-25 页仅抄录承诺函正文，落款“承诺单位（盖章）：____”空白，"
+                    "未填写投标人单位名称与出具日期，承诺函不具备招标文件要求的生效要素。")
+
+
+def _seal_rows():
+    return [
+        _row("C001-02-01", "C001", "（★2 人员费用保障承诺函未按要求填写落款）", problem=SEAL_ROW_PROBLEM),
+        _row("A004-01-01", "A004", "投标函未加盖法人章", severity="major"),        # 说的是另一份文书
+        _row("E001-03-01", "E001", "其余落款位置均无公章", severity="critical"),    # E001 自己的行
+        _row("A006-04-01", "A006", "授权委托书未填写日期", severity="minor"),       # 不是盖章问题
+    ]
+
+
+def test_seal_conflict_marks_pending_without_changing_severity():
+    rows = _seal_rows()
+    rows[0]["confirm_reason"] = "落款处字迹模糊"
+    flagged = find_seal_conflicts(rows, seal_facts_from_tool_calls(E001_CALLS()))
+    assert flagged == [rows[0]]
+    r = rows[0]
+    assert r["severity"] == "critical" and r["needs_confirmation"] is True
+    assert r["seal_conflict_with"] == ["E001"]
+    assert r["confirm_reason"] == (
+        f"E001 签字盖章检查在「{TECH_DOC} 第28页」的图片 page_28_img_1.jpeg 上检出印章"
+        f"（章面文字「{BIDDER}」），与本行「未盖章 / 无印章」的结论不一致；请人工核对原件"
+    )
+    assert r["confirm_reason_before_seal_conflict"] == "落款处字迹模糊"      # 原有的待确认原因留着
+    for untouched in rows[1:]:
+        assert "seal_conflict_with" not in untouched and untouched["needs_confirmation"] is False, untouched
+    # 没有印章事实 / 事实不是投标人公章：什么都不标
+    for facts in ([], seal_facts_from_tool_calls(E001_CALLS()[2:])):
+        assert find_seal_conflicts(_seal_rows(), facts) == []
+
+
+def test_seal_conflict_skips_compliant_statements():
+    """合规说明行 / 无问题陈述行不是指控：「…不存在未加盖公章的情形」不标冲突."""
+    fact = seal_facts_from_tool_calls(E001_CALLS())[0]
+    note = _row("C001-02-02", "C001", "技术文件承诺函落款不存在未加盖公章的情形")
+    note.update(compliant_note=True, severity_source="compliant_statement", severity="minor")
+    statement = _row("C001-02-03", "C001", "技术文件承诺函落款未见公章缺失等情况")
+    statement["severity_source"] = "compliant_statement"
+    assert find_seal_conflicts([note, statement], [fact]) == []
+    for r in (note, statement):
+        assert r["needs_confirmation"] is False and "seal_conflict_with" not in r
+
+
+def test_seal_conflict_matches_same_document_or_nearby_page():
+    fact = seal_facts_from_tool_calls(E001_CALLS())[0]
+    # 行点了另一分册：不是同一份文件
+    rows = [_row("A009-03-01", "A009", "商务文件第 28 页承诺函落款处未加盖公章")]
+    assert find_seal_conflicts(rows, [fact]) == []
+    # 行里没点文书名：同一份文件的同一页附近（页序差 ≤ 5）才算；离得远的不算
+    near = _row("A009-03-01", "A009", "技术文件第 30 页落款处未加盖公章")
+    near["location"] = {"pages": [30]}
+    assert find_seal_conflicts([near], [fact]) == [near]
+    far = _row("A009-03-02", "A009", "技术文件第 60 页落款处未加盖公章")
+    far["location"] = {"pages": [60]}
+    assert find_seal_conflicts([far], [fact]) == []
+    # 事实的提示词和文档名里都没点文书：行里也不点文书名，才能靠同一份文件 + 页码附近对上
+    doc_only = SealFact(doc=BIZ_DOC, page=28, image="page_28_img_1.jpeg", seal_text=BIDDER, words=())
+    plain = _row("A009-04-01", "A009", "商务文件第 28 页落款空白")
+    plain["location"] = {"pages": [28]}
+    assert find_seal_conflicts([plain], [doc_only]) == [plain]
+    named = _row("A009-04-02", "A009", "商务文件第 28 页报价表落款空白")
+    named["location"] = {"pages": [28]}
+    assert find_seal_conflicts([named], [doc_only]) == []
+
+
+def test_reconcile_step_flags_seal_conflict_and_counts():
+    rows = _seal_rows()
+    ctx = _ctx(rows, tool_calls={"E001": E001_CALLS()})
+    reconcile_step(ctx)
+    assert ctx.stats["seal_conflicts"] == 1 and rows[0]["seal_conflict_with"] == ["E001"]
+    assert any("E001 的印章检出结果" in d and rows[0]["key"] in d for d in ctx.degraded)
+    assert rows[0]["severity"] == "critical"
+    # E001 的调用是别人的、这一行自己所属的调用里没有印章信息：不受影响
+    assert "image_evidence" not in rows[0] and "image_gated" not in ctx.stats
+
+
 def test_image_gate_counts_preannotated_images_as_seen():
     calls = [
         _call("get_section_images", {}, _images_result("image_10.png", "image_11.png", "image_12.png")),
