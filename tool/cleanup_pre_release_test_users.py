@@ -62,6 +62,13 @@ STATEMENTS = [
     ("experience_cases", "DELETE FROM experience_cases c WHERE c.project_id IN " + PROJECTS_SUB),
     ("project_review_results", "DELETE FROM project_review_results r WHERE r.project_id IN " + PROJECTS_SUB),
     ("blind_check_tasks", "DELETE FROM blind_check_tasks b WHERE b.user_id IN " + USERS_SUB),
+    # 两张没有外键的表不随项目 / 任务级联，按项目 / 任务显式删（2026-12-05 清理后扫描发现 36 + 2 行残留）：
+    # todo_items.session_id 是任务 id、project_id 是项目 id；task_dispatch_outbox.task_id 是任务 id
+    ("todo_items",
+     "DELETE FROM todo_items t WHERE t.project_id IN " + PROJECTS_SUB +
+     " OR t.session_id IN (SELECT r.id FROM review_tasks r WHERE r.project_id IN " + PROJECTS_SUB + ")"),
+    ("task_dispatch_outbox_review",
+     "DELETE FROM task_dispatch_outbox o WHERE o.task_id IN (SELECT r.id FROM review_tasks r WHERE r.project_id IN " + PROJECTS_SUB + ")"),
 ]
 
 
