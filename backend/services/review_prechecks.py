@@ -1,18 +1,20 @@
 """代码预检：审查开始前，程序对招标 / 投标文件解析结果做的确定性扫描（纯函数，零 LLM）.
 
 2026-12-05 用户反馈：招标文件里有 9 处否决条款，A009 子代理只核对了 4 处；4.3.6 的「分包书面说明」
-要求，子代理换了 14 种关键词都没搜到。靠模型自己想关键词去搜，覆盖面没有保证——程序先把"位置"
-找出来交给它逐条核实：
+要求，子代理换了 14 种关键词都没搜到；投标函报价栏空着、履约保证金只写了数没写单位、财务表加不平，
+报告里都没提。靠模型自己想关键词、自己发现异常，覆盖面没有保证——程序先把"位置"找出来交给它逐条核实：
 
 - 否决条款穷举（scan_rejection_clauses → A009）：招标文件里所有"否决 / 废标 / 无效 / 拒收 / 不通过
   评审 / 不得参加投标"类条款——前附表的表格行、正文条款、条款下的子项，以及条款引用的前附表条目
   （「有一项不符合前附表 2.1.1、2.1.2、2.1.3 评审标准的，作否决投标处理」→ 把这三条下的全部评审因素
   带出来）；
-- 其余扫描器（数值缺单位、财务表勾稽、必备声明缺失、近似重复段落、模板残留）见文件后半部分。
+- 关键数值机检（文件后半部分）：财务状况表逐年勾稽 / 缺年度 / 缺单位（→ B001）、投标函附录里缺单位的
+  数值（→ A004）、同一事项多处取值不一致（→ A003、A004）、招标文件要求提供的声明在投标文件里检索不到
+  （→ A009、A012）、项目名称 / 编号对不上（→ A011）、模板残留（→ A001、A013）、近似重复的段落（→ A013）。
 
 产出统一的"预检条目"：写进目标规则子代理的任务提示词（render_precheck_section）；子代理跑完后用
-它的报告做覆盖核对——报告里没提到的条款兜底成一条「预检提示（未经 AI 确认）」明细
-（fallback_findings），在清单里照常列出、待确认、不计涉废标。
+它的报告做覆盖核对——报告里没提到的兜底成一条「预检提示（未经 AI 确认）」明细（fallback_findings），
+在清单里照常列出、待确认、不计涉废标。
 
 程序只做定位，不下结论：每条都要求子代理核实，兜底行也一律"请人工确认"。
 """
@@ -81,6 +83,12 @@ def _clean(line: str) -> str:
     s = line.strip()
     s = re.sub(r"^(?:#{1,6}|>)\s*", "", s)
     return s.replace("**", "").replace("__", "").strip()
+
+
+def _plain(line: str) -> str:
+    """只去标题井号、引用符和加粗标记——保留下划线（「____年____月」是要查的空白线，_clean 会把它当强调标记删掉）."""
+    s = re.sub(r"^(?:#{1,6}|>)\s*", "", line.strip())
+    return s.replace("**", "").strip()
 
 
 def _chapter_heading(clean: str) -> Optional[tuple[int, str]]:
@@ -768,9 +776,21 @@ def clause_covered(entry_or_precheck: dict, report_text: str) -> bool:
     return hits >= 2
 
 
+def precheck_covered(precheck: dict, report_text: str) -> bool:
+    """子代理报告有没有"提过"这条预检线索.
+
+    否决条款按条款号 / 内容词组（见 clause_covered）；其余线索按 cover_groups——每一组里至少有一个词
+    出现在报告里才算提到（年份 + 财务 + "大于 / 不一致"）。没有可核对的键的线索不猜，按已覆盖算。
+    """
+    if precheck.get("code") == PRECHECK_REJECTION or not precheck.get("cover_groups"):
+        return clause_covered(precheck, report_text)
+    report = _norm_report(report_text)
+    return all(any(k in report for k in group) for group in precheck["cover_groups"])
+
+
 def uncovered_prechecks(prechecks: Iterable[dict] | None, report_text: str) -> list[dict]:
     """需要兜底、而报告没有覆盖的预检条目."""
-    return [p for p in (prechecks or []) if p.get("fallback") and not clause_covered(p, report_text)]
+    return [p for p in (prechecks or []) if p.get("fallback") and not precheck_covered(p, report_text)]
 
 
 def fallback_findings(
@@ -806,7 +826,11 @@ def fallback_findings(
         no = meta.get("clause_no") or ""
         where = meta.get("chapter") or ""
         basis = (p.get("basis") or "")[:170]
-        if no:
+        if p.get("code") != PRECHECK_REJECTION:
+            explanation = (
+                f"{p.get('title')}：{p.get('detail')} AI 审查报告未提及这一处，请人工对照原件确认。"
+            )
+        elif no:
             explanation = (
                 f"{where}第 {no} 条规定「{basis}」，AI 审查报告未提及该条款，投标文件是否满足未经核对。"
                 f"请人工对照原文逐条核对。"
@@ -926,8 +950,923 @@ def render_precheck_section(prechecks: Iterable[dict] | None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 关键数值机检（P2-8）：财务表勾稽、缺单位的数值、同一数值多处不一致、必备材料是否检索得到、
+# 项目名称 / 编号、模板残留、近似重复段落。都是定位线索，不下结论。
+# ---------------------------------------------------------------------------
+
+PRECHECK_FINANCE = "finance_table"
+PRECHECK_UNIT = "unit_missing"
+PRECHECK_NUMERIC = "numeric_consistency"
+PRECHECK_DOCUMENT = "required_document"
+PRECHECK_NAME_NUMBER = "name_number"
+PRECHECK_RESIDUE = "template_residue"
+PRECHECK_DUPLICATE = "duplicate_paragraph"
+
+_MAX_PER_SCANNER = 8
+_IMG_MD_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_FISCAL_WORDS = ("财务", "资产", "净资产", "负债", "营业收入", "净利润", "审计")
+_ISSUE_WORDS = ("不一致", "不符", "对不上", "大于", "超过", "小于", "低于", "不相等", "勾稽", "相等", "平衡",
+                "有误", "错误", "差额", "相差", "缺失", "缺", "未注明", "空白", "未填写")
+_MISSING_WORDS = ("缺", "未提供", "没有", "漏", "未附", "未填写", "完整", "齐全", "均有", "包含", "满足", "一致")
+
+
+def _precheck(
+    code: str,
+    rules: tuple,
+    title: str,
+    detail: str,
+    location: str,
+    basis: str,
+    fix: str,
+    cover_groups: list,
+    *,
+    severity: str = "major",
+    meta: Optional[dict] = None,
+) -> dict:
+    """各扫描器共用的预检条目。cover_groups：报告里每一组至少出现一个词才算"提过这条"."""
+    groups = [list(dict.fromkeys(k for k in g if k)) for g in cover_groups]
+    return {
+        "code": code,
+        "target_rules": list(rules),
+        "severity": severity,
+        "title": title,
+        "detail": detail,
+        "location": location,
+        "basis": _cut(basis, 400),
+        "fix": fix,
+        "match_keys": [k for g in groups for k in g],
+        "cover_groups": groups,
+        "fallback": bool(groups),
+        "meta": meta or {},
+    }
+
+
+def _iter_tables(lines: list[str]) -> list[list[tuple[int, list[str]]]]:
+    """markdown 表格 → [(行号, 单元格)…] 的列表；分隔线行不计."""
+    tables: list = []
+    cur: list = []
+    for i, raw in enumerate(lines):
+        if raw.strip().startswith("|"):
+            cells = _table_cells(_clean(raw))
+            if all(not c or _SEPARATOR_CELL_RE.match(c) for c in cells):
+                continue                      # 分隔线：不算一行，也不打断表格
+            if any(cells):
+                cur.append((i + 1, cells))
+                continue
+        if cur:
+            tables.append(cur)
+            cur = []
+    if cur:
+        tables.append(cur)
+    return tables
+
+
+def _num(value: Any) -> Optional[float]:
+    """单元格 / 文本里的数：千分位、全角数字、括号负数."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    neg = False
+    if re.fullmatch(r"[（(][^（）()]*[)）]", s):
+        neg, s = True, s[1:-1]
+    s = s.translate(str.maketrans("０１２３４５６７８９．，－", "0123456789.,-")).replace(",", "").replace(" ", "")
+    if not re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
+        return None
+    v = float(s)
+    return -v if neg else v
+
+
+def _fmt(v: float) -> str:
+    return f"{v:.2f}".rstrip("0").rstrip(".") if abs(v - round(v)) > 1e-9 else str(int(round(v)))
+
+
+def _past_project_lines(lines: list[str]) -> set[int]:
+    """业绩 / 类似项目表的行号：表里有「发包人 / 合同价格 / 开竣工日期」这类行的，里面的项目名称、工期
+    都是别的项目的，不能拿来跟招标文件比."""
+    out: set[int] = set()
+    for table in _iter_tables(lines):
+        if any(_PAST_PROJECT_WORDS.search(c) for _ln, cells in table for c in cells):
+            out.update(ln for ln, _c in table)
+    return out
+
+
+# ---- 财务表勾稽 ---------------------------------------------------------------
+
+_FIN_KIND_RE = re.compile(
+    r"(?P<assets>资产总计|资产总额|资产合计|总资产(?!率|报酬|周转|贡献|回报))"
+    r"|(?P<equity>所有者权益(?:合计|总额)?|股东权益(?:合计|总额)?|净资产)"
+    r"|(?P<liab>负债合计|负债总额|负债总计|总负债)"
+    r"|(?P<current>流动资产(?:合计|总额)?)"
+    r"|(?P<fixed>固定资产(?:净值|净额|合计)?)"
+)
+_FIN_UNIT_WORDS = ("万元", "亿元", "千元", "元", "人民币元", "人民币万元")
+# 表上方几行里要有这些字才算财务状况表（业绩表也有年份列）
+_FISCAL_WORD_RE = re.compile(r"财务|资产负债|经营状况|经营情况|资产状况|损益")
+# 勾稽允许的相对误差：数据保留两位小数、单位到万元时四舍五入的误差远小于这个数
+_FIN_TOL = 0.005
+
+
+_YEAR_RANGE_RE = re.compile(r"((?:19|20)\d{2})\s*(?:年|度)?\s*[—\-–～~至到]{1,2}\s*((?:19|20)\d{2})")
+
+
+def _finance_years(tender_text: str) -> list[int]:
+    """招标文件要求的财务年度：「财务状况 2023年—2025年」「2021-2023 年度审计报告」——年份区间要与"财务"
+    在同一行，取"财务"之后的第一个（没有就取这一行的第一个），跨度不超过 6 年."""
+    for raw in (tender_text or "").splitlines():
+        at = raw.find("财务")
+        if at < 0:
+            continue
+        ranges = [
+            (int(m.group(1)), int(m.group(2)), m.start())
+            for m in _YEAR_RANGE_RE.finditer(raw)
+            if 1990 <= int(m.group(1)) <= int(m.group(2)) <= int(m.group(1)) + 6
+        ]
+        if not ranges:
+            continue
+        after = [r for r in ranges if r[2] >= at]
+        a, b, _ = after[0] if after else ranges[0]
+        return list(range(a, b + 1))
+    return []
+
+
+def _cell_year(cell: str) -> Optional[int]:
+    m = re.match(r"^[\s\(（\[【]*((?:19|20)\d{2})\s*(?:年|度|$)", str(cell or ""))
+    return int(m.group(1)) if m else None
+
+
+def _fin_label(cell: str) -> str:
+    """行首格 → 指标名：去掉「二、」「3.」这类序号."""
+    return re.sub(r"^[一二三四五六七八九十百\d]+[、.．)）]\s*", "", str(cell or "").strip())
+
+
+def _fin_value(cell: str) -> tuple[Optional[float], bool]:
+    """数据格 → (数值, 格内是否自带单位)."""
+    s = str(cell or "").strip()
+    m = re.search(r"(亿元|万元|千元|人民币元|人民币万元|元)\s*$", s)
+    if m:
+        s = s[:m.start()].strip()
+    return _num(s), bool(m)
+
+
+def _scan_finance_table(table: list, above: list[str], required: list[int]) -> list[dict]:
+    """一张财务表 → 勾稽 / 缺年度 / 缺单位的线索；不是财务表返回空."""
+    rows = table
+    header_i, col_years = None, {}
+    for i, (_ln, cells) in enumerate(rows):
+        years = {j: y for j, c in enumerate(cells) if (y := _cell_year(c)) is not None}
+        if len(years) >= 2:
+            header_i, col_years = i, years
+            break
+    transposed = False
+    if header_i is None:
+        # 转置表：第一列是年份
+        if sum(1 for _ln, cells in rows if cells and _cell_year(cells[0]) is not None) >= 2:
+            transposed = True
+        else:
+            return []
+
+    data: dict[int, dict[str, float]] = {}
+    row_text: dict[str, str] = {}                  # 指标 → 原始行（写进依据）
+    unit_found = False
+
+    def take(year: int, kind: str, value: Optional[float], has_unit: bool, ln: int, cells: list) -> None:
+        nonlocal unit_found
+        unit_found = unit_found or has_unit
+        if value is not None:
+            data.setdefault(year, {}).setdefault(kind, value)
+            row_text.setdefault(kind, f"第 {ln} 行：" + " | ".join(c for c in cells if c))
+
+    if not transposed:
+        header = rows[header_i][1]
+        unit_col = next((j for j, c in enumerate(header) if c == "单位"), None)
+        for ln, cells in rows[header_i + 1:]:
+            label = _fin_label(cells[0])
+            m = _FIN_KIND_RE.search(label)
+            if not label or not m or re.search(r"负债[和及与]所有者权益", label):
+                continue
+            if unit_col is not None and unit_col < len(cells) and cells[unit_col] in _FIN_UNIT_WORDS:
+                unit_found = True
+            for j, year in col_years.items():
+                if j >= len(cells):
+                    continue
+                value, has_unit = _fin_value(cells[j])
+                take(year, m.lastgroup, value, has_unit, ln, cells)
+    else:
+        head_cells = rows[0][1]
+        kinds = {j: _FIN_KIND_RE.search(_fin_label(c)) for j, c in enumerate(head_cells) if j > 0}
+        for ln, cells in rows:
+            year = _cell_year(cells[0]) if cells else None
+            if year is None:
+                continue
+            for j, m in kinds.items():
+                if m is not None and j < len(cells):
+                    value, has_unit = _fin_value(cells[j])
+                    take(year, m.lastgroup, value, has_unit, ln, cells)
+    if len({k for d in data.values() for k in d}) < 2:
+        return []
+
+    caption = next((_fin_label(a) for a in reversed(above) if _FISCAL_WORD_RE.search(a)), "")
+    caption = _cut(caption, 30) or "财务状况表"
+    loc = f"投标文件 · {caption}（第 {rows[0][0]} 行起）"
+    years = sorted(data)
+
+    def basis_of(*kinds: str) -> str:
+        return "\n".join(row_text[k] for k in kinds if k in row_text)
+
+    out: list[dict] = []
+    if required:
+        missing = [y for y in required if y not in years]
+        if missing:
+            shown = "、".join(str(y) for y in missing)
+            out.append(_precheck(
+                PRECHECK_FINANCE, ("B001",), f"财务状况表缺 {shown} 年度",
+                f"招标文件要求 {required[0]}—{required[-1]} 年的财务状况，表里只有 {'、'.join(map(str, years))} 年"
+                f"（公司成立于所缺年份之后的，按招标文件说明即可）。",
+                loc, basis_of(*row_text), "按招标文件要求的年度补齐财务数据，或说明成立时间。",
+                [[str(y) for y in missing], list(_FISCAL_WORDS), list(_MISSING_WORDS)],
+                meta={"years": missing, "table_line": rows[0][0]},
+            ))
+    for year in years:
+        d = data[year]
+        if all(k in d for k in ("assets", "liab", "equity")):
+            total = d["liab"] + d["equity"]
+            diff = d["assets"] - total
+            if abs(diff) > _FIN_TOL * max(abs(d["assets"]), 1.0):
+                out.append(_precheck(
+                    PRECHECK_FINANCE, ("B001",), f"财务状况表 {year} 年度资产不等于负债加净资产",
+                    f"资产 {_fmt(d['assets'])}，负债 {_fmt(d['liab'])} + 净资产 {_fmt(d['equity'])} = "
+                    f"{_fmt(total)}，相差 {_fmt(diff)}（{abs(diff) / max(abs(d['assets']), 1.0) * 100:.1f}%）。",
+                    loc, basis_of("assets", "liab", "equity"), "对照审计报告原件核实；录入有误的更正，口径不同的在表下注明。",
+                    [[str(year)], list(_FISCAL_WORDS), list(_ISSUE_WORDS)],
+                    meta={"year": year, "kind": "balance", "diff": diff},
+                ))
+        if all(k in d for k in ("assets", "current", "fixed")) and min(d["assets"], d["current"], d["fixed"]) >= 0:
+            total = d["current"] + d["fixed"]
+            if total > d["assets"] * (1 + _FIN_TOL):
+                out.append(_precheck(
+                    PRECHECK_FINANCE, ("B001",), f"财务状况表 {year} 年度流动资产加固定资产大于总资产",
+                    f"流动资产 {_fmt(d['current'])} + 固定资产 {_fmt(d['fixed'])} = {_fmt(total)}，大于资产总计 "
+                    f"{_fmt(d['assets'])}（超出 {100 * (total / d['assets'] - 1):.1f}%）。",
+                    loc, basis_of("assets", "current", "fixed"), "对照审计报告原件核实三处数据；录入有误的更正。",
+                    [[str(year)], ("流动资产", "固定资产", "总资产", "资产总计"), list(_ISSUE_WORDS)],
+                    meta={"year": year, "kind": "composition", "diff": total - d["assets"]},
+                ))
+        if d.get("equity") is not None and d["equity"] < 0:
+            out.append(_precheck(
+                PRECHECK_FINANCE, ("B001",), f"财务状况表 {year} 年度净资产为负",
+                f"{year} 年度净资产 / 所有者权益为 {_fmt(d['equity'])}，可能资不抵债。",
+                loc, basis_of("equity"), "核对审计报告；招标文件对净资产有要求的，判断是否满足。",
+                [[str(year)], ("净资产", "所有者权益"), ("为负", "负", "资不抵债", "小于", "低于")],
+                meta={"year": year, "kind": "negative_equity"},
+            ))
+    if not unit_found:
+        out.append(_precheck(
+            PRECHECK_FINANCE, ("B001",), "财务状况表未注明金额单位",
+            "表里没有单位栏，数据后面也没写「万元 / 元」，无法判断数据是元还是万元。",
+            loc, basis_of(*row_text), "在表头或表下注明金额单位。",
+            [("单位", "元", "万元"), list(_FISCAL_WORDS), ("未注明", "缺失", "空白", "无法", "不清", "未填写")],
+            meta={"kind": "unit"},
+        ))
+    return out
+
+
+def scan_finance_tables(bid_text: str, tender_text: str = "") -> list[dict]:
+    """投标文件里的财务状况表：逐年勾稽、要求年度齐不齐、单位注明没有（→ B001）."""
+    lines = (bid_text or "").splitlines()
+    required = _finance_years(tender_text or "")
+    out: list[dict] = []
+    for table in _iter_tables(lines):
+        first = table[0][0] - 1
+        # 表上方最近几个非空行（表格常以一个空行开头）
+        above = [_clean(x) for x in lines[max(0, first - 8):first] if x.strip()][-4:]
+        if not any(_FISCAL_WORD_RE.search(a) for a in above):
+            continue
+        try:
+            out.extend(_scan_finance_table(table, above, required))
+        except Exception as e:  # noqa: BLE001 — 单张表出错不影响其它表
+            logger.warning("[Precheck] finance table scan failed at line %s: %s", table[0][0], e)
+        if len(out) >= _MAX_PER_SCANNER:
+            break
+    return out[:_MAX_PER_SCANNER]
+
+
+# ---- 投标函附录里缺单位的数值 ---------------------------------------------------
+
+_QTY_RE = re.compile(
+    r"(?<![\d.])(\d{1,9}(?:\.\d{1,4})?)\s*(%|％|日历天|工作日|万元|亿元|千元|元|个月|年|月|天|日|倍)"
+)
+_BARE_NUM_RE = re.compile(
+    r"(?<![\d.．,，:：A-Za-z×xX*/\-])(\d{1,7}(?:\.\d{1,4})?)"
+    r"(?!\s?[\d.．,，:：A-Za-z×xX*/%％元万亿千百角分天日周年月号个页次条份人米吨克秒‰])"
+)
+def _qty_family(unit: str) -> tuple[str, float, str]:
+    """单位 → (量纲, 换算系数, 同单位比较用的规范单位)."""
+    if unit in ("%", "％"):
+        return "percent", 1.0, "%"
+    if unit == "倍":
+        return "percent", 100.0, "%"
+    if unit == "元":
+        return "money", 1.0, "元"
+    if unit == "千元":
+        return "money", 1e3, "元"
+    if unit == "万元":
+        return "money", 1e4, "元"
+    if unit == "亿元":
+        return "money", 1e8, "元"
+    if unit in ("日历天", "工作日", "天", "日"):
+        return "time", 1.0, "天"
+    if unit in ("个月", "月"):
+        return "time", 30.0, "月"
+    return "time", 365.0, "年"
+
+
+def _qtys(text: str) -> list[tuple[float, str, str]]:
+    """一段文字里的「数值 + 单位」：[(数值, 单位, 量纲)]。日期里的年月日（2026年12月01日）不算量."""
+    out: list[tuple[float, str, str]] = []
+    for m in _QTY_RE.finditer(text or ""):
+        try:
+            v = float(m.group(1))
+        except ValueError:
+            continue
+        unit = m.group(2)
+        if (unit == "年" and 1900 <= v <= 2100) or (unit in ("月", "日") and v <= 31):
+            continue
+        out.append((v, unit, _qty_family(unit)[0]))
+    return out
+
+
+# 换算后相差超过这个比例才算两个不同的取值
+_NUMERIC_TOL = 0.05
+
+
+def _same_qty(a: tuple, b: tuple) -> bool:
+    """两个取值是不是同一个值：同单位（天 / 月 / 年 / 元 / %）必须相等；不同单位换算后比，留 5% 给月的换算."""
+    if a[3] == b[3]:
+        return abs(a[0] - b[0]) <= 1e-9
+    return abs(a[0] - b[0]) <= _NUMERIC_TOL * max(abs(a[0]), abs(b[0]), 1.0)
+
+
+def scan_appendix_units(bid_text: str, tender_text: str = "") -> list[dict]:
+    """投标函附录（条款名称 | 约定内容）里：招标文件写了带单位的量，投标文件只写了个数（→ A004）.
+
+    宣威标书：「履约担保金额：缴纳中标总金额 8 的履约保证金」，招标文件是「合同总价的8%」。
+    只在招标文件里能找到同一事项的带单位数值、且两边的数相等（或明显不等）时才报，不凭空猜。
+    """
+    lines = (bid_text or "").splitlines()
+    tender_lines = (tender_text or "").splitlines()
+    out: list[dict] = []
+    seen: set = set()
+    for table in _iter_tables(lines):
+        head_i = next((i for i, (_ln, cells) in enumerate(table) if any("条款名称" in c for c in cells)), None)
+        if head_i is None:
+            continue
+        for ln, cells in table[head_i + 1:]:
+            if len(cells) < 3 or not re.fullmatch(r"\d{1,2}", (cells[0] or "").strip()):
+                continue
+            name, content = cells[1].strip(), cells[2].strip()
+            core = re.sub(r"(?:金额|比例|期限|时间|名称|要求|费率|限额|利率|的|数)$", "", name) or name
+            if len(core) < 2 or (core, content) in seen:
+                continue
+            tender_qty, tender_snip = None, ""
+            for tl in tender_lines:
+                clean = _clean(tl)
+                if core not in clean:
+                    continue
+                # 招标文件里紧挨着这个事项的「数值 + 单位」
+                for qm in _QTY_RE.finditer(clean):
+                    qty = _qtys(qm.group(0))
+                    if qty and core in clean[max(0, qm.start() - 40):qm.start()]:
+                        tender_qty = qty[0]
+                        start = max(clean.rfind(core, 0, qm.start()), qm.start() - 30, 0)
+                        tender_snip = _cut(clean[start:qm.end()].strip("| "), 80)
+                        break
+                if tender_qty:
+                    break
+            if tender_qty is None:
+                continue
+            bare = [m for m in _BARE_NUM_RE.finditer(_IMG_MD_RE.sub("", content))]
+            own = _qtys(content)
+            if own:
+                continue                     # 自己带了单位：数值对不对交给 A004 的子代理
+            if not bare:
+                continue
+            seen.add((core, content))
+            value = float(bare[0].group(1))
+            same = abs(value - tender_qty[0]) < 1e-6
+            out.append(_precheck(
+                PRECHECK_UNIT, ("A004",),
+                f"投标函附录「{name}」只写了数 {bare[0].group(1)}，没有单位",
+                f"投标文件写作「{_cut(content, 60)}」；招标文件为「{tender_snip}」（{tender_qty[0]:g}{tender_qty[1]}）。"
+                + ("数值相同、疑似漏写单位" if same else "数值也与招标文件不同"),
+                f"投标文件 · 投标函附录第 {ln} 行（{name}）", content,
+                "按招标文件补写单位" + ("。" if same else "并核对取值。"),
+                [[core], ("单位", "%", "％", "百分", "比例", "不一致", "不符", "漏", "缺失")],
+                meta={"value": value, "tender": list(tender_qty[:2])},
+            ))
+            if len(out) >= _MAX_PER_SCANNER:
+                return out
+    return out
+
+
+# ---- 同一数值在投标文件里多处不一致 ---------------------------------------------
+
+_NUMERIC_FIELDS = (
+    ("工期", re.compile(r"(?:施工工期|计划工期|合同工期|工期)(?!偏差|违约)"), "time"),
+    ("投标有效期", re.compile(r"投标有效期|投标文件有效期"), "time"),
+    ("质保期", re.compile(r"质保期|保修期|质量保证期|质量保修期"), "time"),
+    ("履约担保比例", re.compile(r"履约保证金|履约担保|履约保函"), "percent"),
+    ("投标保证金金额", re.compile(r"投标保证金|投标担保"), "money"),
+)
+
+
+def scan_numeric_consistency(bid_text: str) -> list[dict]:
+    """同一事项（工期 / 投标有效期 / 质保期 / 履约担保比例 / 投标保证金）在投标文件里出现多个不同取值
+    （→ A003，兼给 A004）。业绩表里的工期是别的项目的，不算."""
+    lines = (bid_text or "").splitlines()
+    skip = _past_project_lines(lines)
+    values: dict[str, list[tuple[float, str, int, str]]] = {}     # 事项 → [(换算后的值, 单位, 行号, 规范单位)]
+    for i, raw in enumerate(lines):
+        line = _clean(_IMG_MD_RE.sub("", raw))
+        if not line or i + 1 in skip:
+            continue
+        for field, rx, family in _NUMERIC_FIELDS:
+            for m in rx.finditer(line):
+                # 事项与数值之间只允许冒号、「为 / 是 / 共」这类连接；隔着逗号、句号的不算
+                window = re.sub(r"^[\s:：]*", "", line[m.end():m.end() + 40])
+                head = re.split(r"[，。；、:：]", window, 1)[0]
+                qs = _qtys(head)
+                if not qs or qs[0][2] != family:
+                    continue
+                _family, factor, canon = _qty_family(qs[0][1])
+                bucket = values.setdefault(field, [])
+                entry = (qs[0][0] * factor, qs[0][1], i + 1, canon)
+                if all(not _same_qty(e, entry) for e in bucket):   # 同一个值换了写法、重复出现，只留第一次
+                    bucket.append(entry)
+    out: list[dict] = []
+    for field, bucket in values.items():
+        if len(bucket) < 2:
+            continue
+        distinct = sorted(bucket, key=lambda e: e[2])
+        shown_values = [f"{_fmt(v / _qty_family(u)[1])}{u}" for v, u, _ln, _c in distinct]
+        shown = "；".join(f"{s}（第 {ln} 行）" for s, (_v, _u, ln, _c) in zip(shown_values, distinct[:4]))
+        out.append(_precheck(
+            PRECHECK_NUMERIC, ("A003", "A004"), f"「{field}」在投标文件里有 {len(bucket)} 个不同取值",
+            shown + "。同一事项前后取值不同，以招标文件要求为准核对哪一处写错。",
+            "投标文件 · 多处", shown, "统一为招标文件要求的数值，并检查所有出现位置。",
+            [[field], shown_values + ["不一致", "不同", "前后"]],
+            meta={"values": [[v, u, ln] for v, u, ln, _c in distinct]},
+        ))
+    return out[:_MAX_PER_SCANNER]
+
+
+# ---- 招标文件要求提供的声明 / 承诺 / 材料，投标文件里检索得到吗 -----------------------
+
+# 只认名字具体、靠模型自己想关键词容易搜不到的那几类；证书 / 执照 / 证明这类泛称由子代理自己核对
+_COMMIT_TYPES = ("声明书", "声明函", "声明", "承诺书", "承诺函", "承诺", "保证书", "保证函", "保证", "说明书", "说明")
+_OTHER_TYPES = ("廉洁自律书", "自查表", "申报表", "查询记录", "查询截图", "审计报告")
+_REQ_DOC_RE = re.compile(
+    r"(?P<verb>提供|提交|出具|附上|递交|随附|附)"
+    r"(?P<gap>[^，。；、\n（）()【】\[\]]{0,14}?)"
+    r"(?P<doc>[\u4e00-\u9fff]{0,14}?(?:" + "|".join(_COMMIT_TYPES + _OTHER_TYPES) + r"))(?!金)"
+)
+_NEG_BEFORE_RE = re.compile(r"(?:无需|无须|毋须|不必|不需要|不得|不可|可以不|可不|不予|不再|禁止|拒绝接受)\s*$")
+# 不是对投标文件的要求：泛指（「对提交…的项目」）、转述（「规定 / 按 / 所」）、招标人 / 评标委员会的行为
+_INDIRECT_BEFORE_RE = re.compile(r"(?:对|对于|所|规定|按|按照|依据|根据)\s*$")
+_ISSUER_BEFORE_RE = re.compile(r"(?:招标人|招标代理|代理人|发包人|甲方|业主|评标委员会|监督部门)[^，。；]{0,6}$")
+# 文种前面只有修饰语、没有具体事项的（「书面说明」「相关承诺」），以及只剩泛称的事项（「网站查询截图」）
+_GENERIC_QUALIFIERS = {
+    "", "相关", "有关", "相应", "必要", "上述", "有效", "原件", "复印件", "扫描件", "全部", "其它", "其他", "各种",
+    "书面", "正式", "电子", "真实", "完整", "合法", "齐全", "本项目", "本工程", "该", "网站", "网页",
+}
+_QUALIFIER_PREFIX_RE = re.compile(r"^(?:上述|相关|有关|相应|各级|指定|以上|本项目|本工程)")
+_FILLER_SPLIT_RE = re.compile(r"书面|情况|有关|相关|相应|专项|正式|的")
+
+
+def _doc_core(doc: str, type_word: str) -> str:
+    """文种前面的事项：「提供的无拖欠承诺书」→「无拖欠」；「相关网站的查询截图」→「网站」."""
+    core = doc[:len(doc) - len(type_word)]
+    core = re.sub(r"^(?:提供|提交|出具|附上|递交|随附|附)?(?:的|了)", "", core)
+    core = re.sub(r"^(?:本|该|此项|上述|所述)", "", core).strip("的")
+    return _QUALIFIER_PREFIX_RE.sub("", core)
+
+
+_CONNECTOR_SPLIT_RE = re.compile(r"和|与|及|或")
+
+
+def _concept_pieces(core: str) -> list[str]:
+    """事项按修饰词切开，去掉否定前缀（「不分包」→ 也算「分包」）."""
+    pieces: list[str] = []
+    for piece in _FILLER_SPLIT_RE.split(core):
+        piece = piece.strip("的")
+        if len(piece) < 2:
+            continue
+        pieces.append(piece)
+        stripped = re.sub(r"^(?:无|不|未|非)", "", piece)
+        if len(stripped) >= 2 and stripped != piece:
+            pieces.append(stripped)
+    return pieces or [core]
+
+
+def _concept_tokens(core: str) -> list[str]:
+    """核对报告有没有提过这条要求：事项的各个说法，再按「和 / 与 / 及」拆开、长说法取末尾六个字
+    （「单位及法定代表人签章」→「单位」「法定代表人签章」）."""
+    tokens: list[str] = []
+    for piece in _concept_pieces(core):
+        tokens.append(piece)
+        if len(piece) >= 8:
+            tokens.append(piece[-6:])
+        tokens.extend(p for p in _CONNECTOR_SPLIT_RE.split(piece) if len(p) >= 2)
+    return list(dict.fromkeys(tokens))
+
+
+def _doc_needles(core: str, type_word: str) -> list[str]:
+    """在投标文件里检索哪些词：原文的全称、换了文种的写法（声明 ↔ 承诺 ↔ 说明）、去掉否定前缀的写法
+    （「不分包声明书」→「分包声明」）."""
+    if type_word == "廉洁自律书":
+        return ["廉洁自律"]
+    if type_word == "审计报告":
+        return ["审计报告", "审计"]
+    needles: list[str] = []
+    for piece in _concept_pieces(core):
+        variants = dict.fromkeys((type_word, "声明", "承诺", "保证", "说明")) if type_word in _COMMIT_TYPES \
+            else (type_word,)
+        needles.extend(piece + t for t in variants)
+    return needles
+
+
+def scan_required_documents(tender_text: str, bid_text: str) -> list[dict]:
+    """招标文件里「须提供 / 提交 / 附 X 声明（承诺、说明、记录…）」类要求，投标文件全文检索不到的
+    （→ A009，兼给 A012 承诺与声明检查）。检索不到不等于没提供（可能换了说法、可能是扫描件）——
+    只列出来请子代理核实."""
+    if not tender_text or not bid_text:
+        return []
+    recs, seen_chapter = _parse_lines((tender_text or "")[:_SCAN_CHAR_LIMIT].splitlines())
+    bid_norm = _WS_RE.sub("", _IMG_MD_RE.sub("", bid_text or ""))
+    out: list[dict] = []
+    emitted: set = set()
+    for r in recs:
+        if seen_chapter and _OUT_CHAPTER_RE.search(r.chapter_title):
+            continue
+        text = r.text if r.kind == "para" else " ".join(c for c in (r.label, r.text) if c)
+        for m in _REQ_DOC_RE.finditer(text):
+            before = text[max(0, m.start() - 10):m.start()]
+            if (_NEG_BEFORE_RE.search(before) or _INDIRECT_BEFORE_RE.search(before)
+                    or _ISSUER_BEFORE_RE.search(before)):
+                continue
+            doc = m.group("doc")
+            type_word = next(t for t in _COMMIT_TYPES + _OTHER_TYPES if doc.endswith(t))
+            core = _doc_core(doc, type_word)
+            if (core in _GENERIC_QUALIFIERS and type_word not in ("审计报告", "廉洁自律书")) or len(core) < 2:
+                continue
+            key = (type_word, core)
+            if key in emitted:
+                continue
+            needles = _doc_needles(core, type_word)
+            if not needles or any(n in bid_norm for n in needles):
+                continue
+            emitted.add(key)
+            where = " · ".join(x for x in (r.chapter_label, r.section, f"第 {r.number} 条" if r.number else "") if x)
+            # 依据从这句的开头引起（上一句的句号之后），到文种后 30 个字
+            start = max(text.rfind(ch, 0, m.start()) for ch in "。；;\n") + 1
+            snippet = _cut(text[start:m.end() + 30].strip(), 160)
+            out.append(_precheck(
+                PRECHECK_DOCUMENT, ("A009", "A012"),
+                f"招标文件要求提供「{core + type_word}」，投标文件里没有检索到",
+                f"「{snippet}」。程序按「{'」「'.join(needles[:3])}」在投标文件全文里没有找到；换了说法或是"
+                f"扫描件的请以原文为准。",
+                f"招标文件 · {where or '正文'}", snippet,
+                "确认投标文件是否附了这份材料；没有的补上，换了说法的在报告里写明实际位置。",
+                [_concept_tokens(core)],
+                severity="minor",
+                meta={"needles": needles, "line": r.idx + 1},
+            ))
+            if len(out) >= _MAX_PER_SCANNER:
+                return out
+    return out
+
+
+# ---- 项目名称 / 编号一致性 ------------------------------------------------------
+
+_NAME_LABELS = ("项目名称", "工程名称")
+_NUMBER_LABELS = ("项目编号", "招标编号", "采购编号", "标段编号", "招标文件编号")
+# 表里有这些行的，是业绩 / 类似项目表：里面的项目名称、工期都是别的项目的
+_PAST_PROJECT_WORDS = re.compile(
+    r"发包人|委托人|委托方|建设单位|合同价格|合同金额|中标价|中标金额|开工日期|竣工日期|获奖|监理单位|"
+    r"设计单位|总承包单位|合同段"
+)
+_NAME_GENERIC = ("见投标人须知前附表", "见前附表", "项目名称）", "项目名称)")
+
+
+def _norm_ident(value: str) -> str:
+    return re.sub(r"[\s\*＿_（）()《》〈〉\-—–~·,，.。\"“”]+", "", str(value or ""))
+
+
+def scan_name_number(tender_text: str, bid_text: str) -> list[dict]:
+    """项目名称 / 招标（项目）编号：投标文件里的每一处取值与招标文件比对（→ A011）.
+
+    招标文件的取值取出现最多的那个；投标文件里带「项目名称：」「（项目名称）」的行逐处比，业绩表里的
+    不比。名称允许一边是另一边的子串（投标文件省略了"（一标段）"这类后缀的不算错）。
+    """
+    if not tender_text or not bid_text:
+        return []
+    t_lines = (tender_text or "").splitlines()
+    expected = [
+        (_NAME_LABELS, _most_common_ident(t_lines, _NAME_LABELS), False),
+        (_NUMBER_LABELS, _most_common_ident(t_lines, _NUMBER_LABELS, ident=True), True),
+    ]
+    if not any(value for _labels, value, _ident in expected):
+        return []
+    lines = (bid_text or "").splitlines()
+    skip = _past_project_lines(lines)
+    out: list[dict] = []
+    seen: set = set()
+    for i, raw in enumerate(lines):
+        line = _clean(_IMG_MD_RE.sub("", raw))
+        if not line:
+            continue
+        for labels, value, ident in expected:
+            if not value or (i + 1 in skip and not ident):
+                continue
+            exp_nv = _norm_ident(value)
+            for label, found in _label_values(line, labels):
+                nv = _norm_ident(found)
+                if len(nv) < (4 if ident else 6) or any(g in found for g in _NAME_GENERIC) or (label, nv) in seen:
+                    continue
+                seen.add((label, nv))
+                # 编号要完全相同；名称允许一边是另一边的子串（省略了"（一标段）"这类后缀的不算错）
+                ok = nv == exp_nv or (not ident and (nv in exp_nv or exp_nv in nv))
+                if ok:
+                    continue
+                out.append(_precheck(
+                    PRECHECK_NAME_NUMBER, ("A011",),
+                    f"投标文件「{label}」写作「{_cut(found, 40)}」，与招标文件不一致",
+                    f"招标文件{label}为「{_cut(value, 40)}」。逐处核对：这一处是写错了，还是在引用别的项目（如业绩）。",
+                    f"投标文件 第 {i + 1} 行", line[:300],
+                    "统一为招标文件的项目名称 / 编号（逐字，含括号、年份、标段号）。",
+                    # 报告里要出现写错的那个（名称取末尾六个字），只说"与招标文件一致"不算核对了这一处
+                    [[nv]] if ident else [[nv[-6:]]],
+                    meta={"expected": value, "value": nv},
+                ))
+    return out[:_MAX_PER_SCANNER]
+
+
+def _most_common_ident(lines: list[str], labels: tuple, *, ident: bool = False) -> str:
+    """招标文件里「项目名称：X」「| 项目名称 | X |」出现最多的取值（原文写法）."""
+    counts: dict[str, list] = {}       # 归一后的取值 → [次数, 原文]
+    for raw in lines:
+        for _label, value in _label_values(_clean(raw), labels):
+            nv = _norm_ident(value)
+            if len(nv) >= (4 if ident else 6) and not any(g in value for g in _NAME_GENERIC):
+                slot = counts.setdefault(nv, [0, value])
+                slot[0] += 1
+    if not counts:
+        return ""
+    return max(counts.values(), key=lambda s: s[0])[1]
+
+
+def _label_values(line: str, labels: tuple) -> list[tuple[str, str]]:
+    """一行里的「标签：取值」「| 标签 | 取值 |」「X（项目名称）」."""
+    out: list[tuple[str, str]] = []
+    for label in labels:
+        for m in re.finditer(re.escape(label) + r"\s*[:：]\s*([^\n|]{6,80})", line):
+            out.append((label, m.group(1).strip(" *")))
+        for m in re.finditer(re.escape(label) + r"\s*\|\s*([^|]{6,80})\|", line):
+            out.append((label, m.group(1).strip(" *")))
+        for m in re.finditer(r"([\u4e00-\u9fff0-9（）()A-Za-z\-]{6,60}?)\s*[（(]" + re.escape(label) + r"[)）]", line):
+            out.append((label, m.group(1).strip(" *,， ")))
+    return out
+
+
+# ---- 模板残留 ------------------------------------------------------------------
+
+_RESIDUE_PATTERNS = (
+    ("斜杠 / 空括号占位", re.compile(
+        r"(?<![\w/])/\s*[（(]\s*[^）)\n]{1,14}[)）]"
+        r"|[（(]\s*(?:大写|小写|¥\s*|人民币\s*(?:大写|小写)?|金额|盖章|签字|名称)\s*[)）]"
+        r"|[（(]\s*[)）]"
+        r"|[：:]\s*[（(]\s*[^）)\n]{2,16}[)）]\s*[。．.]?\s*$")),
+    ("字母 / 叉号占位", re.compile(r"[XxＸｘ×*＊]{3,}")),
+    ("待处理标记", re.compile(
+        r"【待[^】]{0,12}】|\[待[^\]]{0,12}\]|待填写|待补充|待完善|TODO|TBD|此处填写|此处附|请填写|请输入|"
+        r"填写说明|示例[:：]|样例")),
+    ("下划线空白", re.compile(r"[_＿]{4,}")),
+    ("文件名残留", re.compile(r"(?=[^\s]*[\u4e00-\u9fff])[\w\-\u4e00-\u9fff（）()]{4,}\.(?:docx?|xlsx?|pdf|jpe?g|png)\b")),
+)
+# 报告里可能用的别的说法（核对报告有没有提过这一处）
+_RESIDUE_WORDS = {
+    "斜杠 / 空括号占位": ("占位", "括号", "留空", "未填"),
+    "字母 / 叉号占位": ("叉号", "星号", "占位"),
+    "待处理标记": ("待填", "待补", "模板", "提示文字", "占位"),
+    "下划线空白": ("下划线", "空白线", "未填", "留空"),
+    "文件名残留": ("文件名", "残留"),
+}
+# 几处合在一条时的说法
+_RESIDUE_WORDS_MULTI = ("占位", "括号", "留空", "未填", "下划线", "空白", "模板", "待填", "文件名", "残留")
+_RESIDUE_FIX_MULTI = (
+    "按招标文件格式把这一段填全（名称 / 金额 / 日期 / 签字），模板提示文字和不适用的占位行删掉；"
+    "确无内容的写「无」或「/」并注明。"
+)
+# 相隔不超过这么多行的几处残留合成一条（一份没填的表格、授权委托书不拆成好几条）
+_RESIDUE_GROUP_GAP = 4
+_RESIDUE_FIX = {
+    "斜杠 / 空括号占位": "按招标文件格式把这一处填全（名称 / 金额 / 日期 / 签字），没有内容的写「无」或「/」并注明。",
+    "字母 / 叉号占位": "把占位符换成实际内容，或删掉不适用的整行。",
+    "待处理标记": "删掉模板里的提示文字，填上实际内容。",
+    "下划线空白": "在空白线上填写内容；确无内容的写「无」。",
+    "文件名残留": "删掉残留的文件名 / 附件说明，改成正文的表述。",
+}
+
+
+def _blank_after(after: str) -> bool:
+    """提示语括号后面是空的（「（大写） 元」「（盖章）」），还是已经填了内容（「（大写） 捌万元整」）."""
+    rest = re.sub(r"^[\s:：]+", "", after[:12])
+    return not rest or rest[0] in "元¥（(）)，,。;；的"
+
+
+_NONE_MARKS = {"无", "/", "略", "不适用", "否", "见附件", "见附表", "见扫描件"}
+
+
+# 签字 / 盖章类提示语是电子招投标系统的固定格式（签名是图片或电子签名，正文里看不出来），归 E001 按图片核对
+_SIGN_HINT_RE = re.compile(r"电子签名|电子签章|电子印章|签字|签章|签名|盖章|公章|手印")
+
+
+def _residue_hits(line: str) -> list[tuple[str, str]]:
+    """一行里的模板残留。「（大写） 捌万捌仟元整」这种括号后面已经填了内容的提示语不算，
+    「（无）」「（/）」这类写明"此项不适用"的不算，签字盖章类提示语不算."""
+    hits: list[tuple[str, str]] = []
+    for label, rx in _RESIDUE_PATTERNS:
+        for m in rx.finditer(line):
+            hit = m.group(0).strip()
+            if hit.startswith((":", "：")):
+                hit = hit.lstrip("：: ")
+            if label == "斜杠 / 空括号占位":
+                inner = re.sub(r"^[（(]|[)）]", "", hit.strip("/ ")).strip()
+                if inner in _NONE_MARKS or _SIGN_HINT_RE.search(inner):
+                    continue
+                if not hit.startswith("/") and hit not in ("（）", "()") and not _blank_after(line[m.end():]):
+                    continue
+            hits.append((label, hit))
+    return hits
+
+
+def _residue_core(hit: str, label: str) -> str:
+    """这一处残留在报告里可能怎么写：括号 / 斜杠 / 占位符里面的字，文件名取主干."""
+    if label == "文件名残留":
+        return hit.split(".")[0][:10]
+    return _cut(hit.strip("/（）() *_×＊：: "), 8)
+
+
+def scan_template_residue(bid_text: str) -> list[dict]:
+    """投标文件里的模板残留：斜杠 / 空括号占位、XXX、待填写、下划线空白、文件名（→ A001，兼给 A013）.
+
+    图片的 markdown 先去掉（alt 里的文件名不算）。相邻几行内的几处合成一条（整份授权委托书没填的，
+    不拆成好几条）；同一种残留在一篇里反复出现的（每张表末尾的同一个空括号）也合成一条。
+    """
+    found: list[tuple[int, str, list[tuple[str, str]]]] = []
+    for i, raw in enumerate((bid_text or "").splitlines()):
+        line = _plain(_IMG_MD_RE.sub("", raw))
+        if not line or len(line) < 2:
+            continue
+        hits = _residue_hits(line)
+        if hits:
+            found.append((i + 1, line, hits))
+    runs: list[list] = []
+    for item in found:
+        if runs and item[0] - runs[-1][-1][0] <= _RESIDUE_GROUP_GAP:
+            runs[-1].append(item)
+        else:
+            runs.append([item])
+    groups: list[list] = []
+    index: dict[tuple, int] = {}
+    for run in runs:
+        signature = tuple(h for _ln, _l, hs in run for _label, h in hs)
+        if signature in index:
+            groups[index[signature]].extend(run)
+        else:
+            index[signature] = len(groups)
+            groups.append(list(run))
+    out: list[dict] = []
+    for g in groups:
+        first_ln, first_line, first_hits = g[0]
+        last_ln = g[-1][0]
+        # 每行去重后的残留（一行里同一个占位出现几次只列一次）
+        per_line = [(ln, list(dict.fromkeys(h for _label, h in hs))) for ln, _l, hs in g]
+        flat = [(ln, hit, label) for ln, _l, hs in g for label, hit in hs]   # (行号, 残留, 类别)
+        total = sum(len(hs) for _ln, hs in per_line)
+        contiguous = all(b[0] - a[0] <= _RESIDUE_GROUP_GAP for a, b in zip(g, g[1:]))
+        cores = list(dict.fromkeys(c for c in (_residue_core(h, label) for _ln, h, label in flat) if c))
+        if len(flat) == 1:
+            hit = flat[0][1]
+            label = flat[0][2]
+            at = first_line.find(hit)
+            snippet = _cut(first_line[max(0, at - 24):at + len(hit) + 24], 80)
+            title = f"疑似模板残留（{label}）：「{_cut(hit, 20)}」"
+            detail = f"{snippet}。"
+            where = f"投标文件 第 {first_ln} 行"
+            fix, words = _RESIDUE_FIX[label], _RESIDUE_WORDS[label]
+        elif len(g) == 1:
+            title = f"第 {first_ln} 行有 {total} 处疑似模板残留"
+            detail = "；".join(f"「{_cut(h, 20)}」（{label}）" for _ln, h, label in flat[:6]) + "。"
+            where = f"投标文件 第 {first_ln} 行"
+            fix, words = _RESIDUE_FIX_MULTI, _RESIDUE_WORDS_MULTI
+        elif contiguous:
+            title = f"第 {first_ln}–{last_ln} 行有 {total} 处疑似模板残留"
+            detail = "；".join(
+                f"第 {ln} 行" + "".join(f"「{_cut(h, 20)}」" for h in hs[:3]) + ("…" if len(hs) > 3 else "")
+                for ln, hs in per_line[:5]
+            ) + "。"
+            where = f"投标文件 第 {first_ln}–{last_ln} 行"
+            fix, words = _RESIDUE_FIX_MULTI, _RESIDUE_WORDS_MULTI
+        else:
+            line_list = "、".join(str(ln) for ln in [x[0] for x in g][:6]) + ("…" if len(g) > 6 else "")
+            title = f"第 {line_list} 行有 {total} 处同样的模板残留"
+            detail = f"「{_cut(flat[0][1], 20)}」等出现在第 {line_list} 行。"
+            where = "投标文件 · 多处"
+            fix, words = _RESIDUE_FIX_MULTI, _RESIDUE_WORDS_MULTI
+        out.append(_precheck(
+            PRECHECK_RESIDUE, ("A001", "A013"),
+            title, detail, where,
+            first_line[:300], fix,
+            [cores + list(words)] if cores else [list(words)],
+            severity="minor",
+            meta={"label": first_hits[0][0], "hits": [h for _ln, h, _l in flat][:8], "lines": [x[0] for x in g]},
+        ))
+        if len(out) >= _MAX_PER_SCANNER:
+            break
+    return out
+
+
+# ---- 近似重复的段落 ------------------------------------------------------------
+
+_N_GRAM = 5
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _ngrams(text: str, n: int = _N_GRAM) -> set:
+    s = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text or "")
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
+
+
+def scan_duplicate_paragraphs(bid_text: str, *, max_pairs: int = 5, min_len: int = 80) -> list[dict]:
+    """投标文件里内容近似重复的段落（→ A013）：同一份承诺书出现两次、整段文字被复制到另一章。
+    网址、编号这类没有汉字的行不算."""
+    paras: list[tuple[int, str]] = []
+    for i, raw in enumerate((bid_text or "").splitlines()):
+        s = _clean(_IMG_MD_RE.sub("", raw))
+        if s.startswith(("|", "#")) or len(s) < min_len or len(_CJK_RE.findall(s)) < len(s) * 0.5:
+            continue
+        paras.append((i + 1, s))
+        if len(paras) >= 800:
+            break
+    sigs = [_ngrams(s) for _ln, s in paras]
+    pairs: list[tuple[float, int, int]] = []
+    for a in range(len(paras)):
+        for b in range(a + 1, len(paras)):
+            A, B = sigs[a], sigs[b]
+            if not A or not B:
+                continue
+            inter = len(A & B)
+            if inter * 2 < min(len(A), len(B)):
+                continue
+            sim = max(inter / len(A | B), inter / min(len(A), len(B)))
+            if sim >= 0.8:
+                pairs.append((sim, a, b))
+    pairs.sort(reverse=True)
+    out: list[dict] = []
+    used: set = set()
+    for sim, a, b in pairs:
+        if a in used or b in used:
+            continue
+        used.update((a, b))
+        out.append(_precheck(
+            PRECHECK_DUPLICATE, ("A013",),
+            f"第 {paras[a][0]} 行与第 {paras[b][0]} 行两段内容近似重复",
+            f"（相似度 {sim:.0%}）{_cut(paras[a][1], 60)}",
+            f"投标文件 第 {paras[a][0]} 行、第 {paras[b][0]} 行", paras[a][1][:300],
+            "确认是否重复粘贴；重复的删掉一处，两处本该不同的（项目名称 / 日期 / 金额）改正。",
+            [[_cut(re.sub(r"[^\u4e00-\u9fff]", "", paras[a][1])[:10], 10), "重复"]],
+            severity="minor",
+            meta={"lines": [paras[a][0], paras[b][0]], "similarity": round(sim, 3)},
+        ))
+        if len(out) >= max_pairs:
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 入口：读文件、按勾选的规则筛选
 # ---------------------------------------------------------------------------
+
+def _read_all(docs: Iterable[tuple[str, str]] | None, what: str) -> list[tuple[str, str]]:
+    """[(文件名, 路径)] → [(文件名, 解析结果全文)]；读不了的跳过."""
+    parts: list[tuple[str, str]] = []
+    for name, path in (docs or []):
+        try:
+            parts.append((name, Path(path).read_text(encoding="utf-8", errors="replace")))
+        except Exception as e:  # noqa: BLE001 — 读不了就不扫这个文件
+            logger.warning("[Precheck] cannot read %s doc %s: %s", what, name, e)
+    return parts
+
 
 def build_prechecks(
     tender_docs: Iterable[tuple[str, str]] | None,
@@ -937,17 +1876,36 @@ def build_prechecks(
     """读招标 / 投标文件的解析结果，跑全部扫描器，返回预检条目.
 
     tender_docs / bid_docs：[(文件名, 解析后的 markdown 路径)]。selected_rules：用户勾选的规则文档名；
-    None = 不过滤。单个文件读不了只是少它的线索，不抛异常。
+    None = 不过滤。目标规则一个都没勾选的扫描器直接跳过；单个文件读不了、单个扫描器出错只是少它的
+    线索，不抛异常。
     """
+    allowed = None if selected_rules is None else {rule_code_of(r) for r in selected_rules}
+    tender_files = _read_all(tender_docs, "tender")
+    bid_files = _read_all(bid_docs, "bid")
+    tender = "\n\n".join(t for _n, t in tender_files)[:_SCAN_CHAR_LIMIT]
+    bid = "\n\n".join(t for _n, t in bid_files)[:_SCAN_CHAR_LIMIT]
     out: list[dict] = []
-    for name, path in (tender_docs or []):
+
+    def run(rules: tuple, fn, *args) -> None:
+        if allowed is not None and not (set(rules) & allowed):
+            return
         try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except Exception as e:  # noqa: BLE001 — 读不了就不扫这个文件
-            logger.warning("[Precheck] cannot read tender doc %s: %s", name, e)
-            continue
-        out.extend(to_precheck(e) for e in scan_rejection_clauses(text, source=name))
-    if selected_rules is not None:
-        allowed = {rule_code_of(r) for r in selected_rules}
-        out = [p for p in out if set(p.get("target_rules") or []) & allowed]
+            out.extend(p for p in fn(*args) if allowed is None or set(p["target_rules"]) & allowed)
+        except Exception as e:  # noqa: BLE001 — 一个扫描器出错不影响其它扫描器
+            logger.warning("[Precheck] scanner %s failed: %s", getattr(fn, "__name__", "rejection"), e, exc_info=True)
+
+    def rejection() -> list[dict]:
+        items: list[dict] = []
+        for name, text in tender_files:
+            items.extend(to_precheck(e) for e in scan_rejection_clauses(text[:_SCAN_CHAR_LIMIT], source=name))
+        return items
+
+    run(("A009",), rejection)
+    run(("B001",), scan_finance_tables, bid, tender)
+    run(("A004",), scan_appendix_units, bid, tender)
+    run(("A003", "A004"), scan_numeric_consistency, bid)
+    run(("A009", "A012"), scan_required_documents, tender, bid)
+    run(("A011",), scan_name_number, tender, bid)
+    run(("A001", "A013"), scan_template_residue, bid)
+    run(("A013",), scan_duplicate_paragraphs, bid)
     return out

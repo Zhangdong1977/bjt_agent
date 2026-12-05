@@ -11,15 +11,31 @@ from pathlib import Path
 
 import pytest
 
+from backend.services import review_prechecks as rp
 from backend.services.review_consolidation.common import PRECHECK_CHECK_ITEM
 from backend.services.review_prechecks import (
+    PRECHECK_DOCUMENT,
+    PRECHECK_DUPLICATE,
+    PRECHECK_FINANCE,
+    PRECHECK_NAME_NUMBER,
+    PRECHECK_NUMERIC,
     PRECHECK_REJECTION,
+    PRECHECK_RESIDUE,
+    PRECHECK_UNIT,
     build_prechecks,
     clause_covered,
     fallback_findings,
+    precheck_covered,
     prechecks_for_rule,
     render_precheck_section,
+    scan_appendix_units,
+    scan_duplicate_paragraphs,
+    scan_finance_tables,
+    scan_name_number,
+    scan_numeric_consistency,
     scan_rejection_clauses,
+    scan_required_documents,
+    scan_template_residue,
     to_precheck,
     uncovered_prechecks,
 )
@@ -360,12 +376,16 @@ def test_build_prechecks_reads_files_and_filters_by_selected_rules(tmp_path):
     missing = tmp_path / "missing.md"
 
     all_items = build_prechecks([("招标文件.pdf", str(tender)), ("没有解析结果.pdf", str(missing))], [("投标文件.pdf", str(bid))])
-    assert all(p["code"] == PRECHECK_REJECTION and p["target_rules"] == ["A009"] for p in all_items)
-    assert len(all_items) == len(_scan())                    # 读不了的文件只是少它的线索
-    assert all_items[0]["meta"]["source"] == "招标文件.pdf"
-    # 没勾 A009：一条都不投
-    assert build_prechecks([("t", str(tender))], selected_rules=["B001 资格要求检查.md", "E001 签字盖章检查.md"]) == []
-    assert build_prechecks([("t", str(tender))], selected_rules=["A009 明确否决条款检查.md", "B001 资格要求检查.md"]) != []
+    rejections = [p for p in all_items if p["code"] == PRECHECK_REJECTION]
+    assert all(p["target_rules"] == ["A009"] for p in rejections)
+    assert len(rejections) == len(_scan())                # 读不了的文件只是少它的线索
+    assert rejections[0]["meta"]["source"] == "招标文件.pdf"
+    # 招标文件要求「提供不分包声明书」，投标文件正文里检索不到 → 另一条线索，投给 A009 / A012
+    others = [p for p in all_items if p["code"] != PRECHECK_REJECTION]
+    assert [p["code"] for p in others] == [PRECHECK_DOCUMENT] and others[0]["target_rules"] == ["A009", "A012"]
+    # 没勾 A009 / A012：一条都不投
+    assert build_prechecks([("t", str(tender))], [("b", str(bid))], selected_rules=["B001 资格要求检查.md", "E001 签字盖章检查.md"]) == []
+    assert build_prechecks([("t", str(tender))], [("b", str(bid))], selected_rules=["A009 明确否决条款检查.md", "B001 资格要求检查.md"]) != []
     assert build_prechecks([]) == [] and build_prechecks(None) == []
 
 
