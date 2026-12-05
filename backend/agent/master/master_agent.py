@@ -33,6 +33,7 @@ class MasterAgent:
         on_sub_agent_result: Optional[Callable] = None,
         max_concurrency: Optional[int] = None,
         rule_doc_filter: Optional[list[str]] = None,
+        prechecks: Optional[list[dict]] = None,
     ):
         self.project_id = project_id
         self.rule_library_path = rule_library_path
@@ -46,6 +47,8 @@ class MasterAgent:
         self._max_concurrency = max_concurrency or get_settings().max_sub_agent_concurrency
         # 用户勾选的检查项大类（规则文档文件名列表）；None = 不过滤（检查全部）
         self.rule_doc_filter = set(rule_doc_filter) if rule_doc_filter is not None else None
+        # 代码预检线索（services/review_prechecks.build_prechecks）：各子代理按自己的规则大类取用
+        self.prechecks = list(prechecks or [])
 
         self.scanner = RuleLibraryScannerTool()
         self._todo_items = []
@@ -295,6 +298,7 @@ class MasterAgent:
                     session_id=self._session_id,
                     cancel_event=cancel_event,
                     task_has_e001=task_has_e001,
+                    prechecks=self.prechecks,
                 )
                 logger.info(f"[_run_single_sub_agent] Calling executor.execute() for todo {todo.id}")
                 # 步数上限统一从 settings 读取，确保运行上限 / 脑容量分母 / DB 回写三者一致

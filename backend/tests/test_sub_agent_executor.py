@@ -137,11 +137,33 @@ class TestSubAgentExecutor:
                 heartbeat_timeout=300,
                 heartbeat_session_factory=None,
                 task_has_e001=True,
+                prechecks=[],
             )
             mock_agent.initialize.assert_called_once()
             assert executor._agent == mock_agent
             assert agent == mock_agent
             assert agent._task_id == "todo_123"
+
+    @pytest.mark.asyncio
+    async def test_create_agent_passes_prechecks_through(self, executor, mock_todo_item):
+        """代码预检线索原样交给 BidReviewAgent（全量；由 BidReviewAgent 按规则大类筛选）."""
+        prechecks = [{"code": "rejection_clause", "target_rules": ["A009"], "title": "t"}]
+        executor = SubAgentExecutor(
+            todo_item=mock_todo_item,
+            tender_docs=[("tender.md", "/path/to/tender.md")],
+            bid_docs=[("bid.md", "/path/to/bid.md")],
+            user_id="user_789",
+            session_factory=None,
+            prechecks=prechecks,
+        )
+        with patch("backend.agent.master.sub_agent_executor.BidReviewAgent") as MockAgent:
+            mock_agent = AsyncMock()
+            mock_agent.initialize = AsyncMock()
+            MockAgent.return_value = mock_agent
+
+            await executor.create_agent()
+
+            assert MockAgent.call_args.kwargs["prechecks"] == prechecks
 
     @pytest.mark.asyncio
     async def test_create_agent_sets_task_id(self, executor):
