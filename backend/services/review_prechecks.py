@@ -803,7 +803,8 @@ def fallback_findings(
     """预检条目 → 兜底的 ReviewResult 明细（检查项名 = PRECHECK_CHECK_ITEM，由汇总层按提示性行承接）.
 
     这些行是"AI 没核对到的线索"，不是查出来的问题：等级取条目的 severity（汇总层封顶到 major）、
-    一律待确认。同一份招标文件分几处解析、或多份招标文件重复同一条款时按（条款号, 正文）去重；
+    一律待确认。同一条否决条款在几处解析、或多份招标文件里重复出现时去重——按（种类, 条款号, 标题, 正文）：
+    财务表各年度的勾稽、同一张表缺单位的线索正文相同，但说的是不同的事，不能合并；
     最多 max_items 条，超出部分在最后一条里说明还有几条。
     """
     from backend.services.review_consolidation.common import PRECHECK_CHECK_ITEM
@@ -812,7 +813,7 @@ def fallback_findings(
     seen: set = set()
     for p in uncovered_prechecks(prechecks, report_text):
         meta = p.get("meta") or {}
-        key = (meta.get("clause_no") or "", (p.get("basis") or "")[:40])
+        key = (p.get("code"), meta.get("clause_no") or "", p.get("title") or "", (p.get("basis") or "")[:40])
         if key not in seen:
             seen.add(key)
             unique.append(p)

@@ -508,6 +508,27 @@ def test_fallback_rows_are_deduped_across_copies_of_the_same_clause():
     assert len({r["explanation"] for r in rows}) == len(rows)
 
 
+def test_fallback_rows_keep_findings_that_share_the_same_basis_text():
+    """财务表各年度的勾稽线索正文是同一张表（依据相同），缺单位的线索也在同一张表里——说的是三件事，不能并成一条."""
+    bid = (
+        "（三）财务状况\n\n"
+        "| 项目 | 2022年 | 2023年 |\n| --- | --- | --- |\n"
+        "| 一、资产总计 | 1000 | 1200 |\n| 流动资产 | 700 | 800 |\n| 固定资产 | 500 | 600 |\n"
+        "| 二、负债合计 | 400 | 450 |\n| 三、所有者权益合计 | 600 | 750 |\n"
+    )
+    prechecks = scan_finance_tables(bid, "")
+    assert len(prechecks) == 3 and len({p["basis"] for p in prechecks[:2]}) == 1
+    rows = fallback_findings(prechecks, "财务表已核对，无问题。", rule_doc_name="B001 资格项检查.md")
+    assert [r["requirement_key"] for r in rows] == [
+        "precheck_finance_table_B001_001", "precheck_finance_table_B001_002", "precheck_finance_table_B001_003"]
+    assert all(r["check_item_name"] == "预检提示（未经 AI 确认）" and not r["is_compliant"] for r in rows)
+    assert [r["explanation"].split("：", 1)[0] for r in rows] == [
+        "财务状况表 2022 年度流动资产加固定资产大于总资产", "财务状况表 2023 年度流动资产加固定资产大于总资产", "财务状况表未注明金额单位"]
+    # 同一年的同一条线索重复出现（多份投标文件各有一张相同的表）仍然去重
+    doubled = fallback_findings(prechecks * 2, "", rule_doc_name="B001 资格项检查.md")
+    assert len(doubled) == 3
+
+
 # ---------------------------------------------------------------------------
 # 接线：子代理任务提示词、兜底明细落库
 # ---------------------------------------------------------------------------
