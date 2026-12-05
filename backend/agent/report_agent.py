@@ -38,6 +38,7 @@ from backend.services.llm_factory import create_llm_client
 from backend.services.review_consolidation.common import (
     UNNAMED_CHECK_ITEM,
     build_check_item_rows,
+    is_hint_finding,
     norm_name,
     page_limit_from_counts,
 )
@@ -180,6 +181,8 @@ def _score_evidence(todo: Any) -> list[dict]:
     for f in findings:
         if not isinstance(f, dict):
             continue
+        if is_hint_finding(f):
+            continue          # 其他观察 / 预检提示不是得分依据
         note = f.get("explanation") or f.get("bid_content") or ""
         if not str(note).strip():
             continue
@@ -249,6 +252,8 @@ def build_report_input(
     for f in findings:
         if bool(_get(f, "is_compliant")):
             continue  # review_results 只存非合规，防御性过滤
+        if is_hint_finding(f):
+            continue  # 其他观察 / 预检提示：不进风险条目（报告里另有 hints）
         cat_name = _get(f, "rule_doc_name") or "未分类"
         named = bool(_get(f, "check_item_name"))
         ident = _get(f, "check_item_name") or _get(f, "requirement_key") or ""
@@ -947,6 +952,7 @@ async def generate_overall_report(
         ConsolidationContext,
         collect_tool_calls,
         finish,
+        hint_entries,
         log_line,
         options_from_settings,
         p0_rows,
@@ -1175,6 +1181,14 @@ async def generate_overall_report(
                 score_table_enabled=_wants_score_table(ctx),
                 page_limit=getattr(ctx, "page_limit", None) if ctx is not None else None,
             )
+        # 补充提示（其他观察 / 预检提示）：不进风险条目与废标风险评级，单独列在报告里供前端展示
+        try:
+            report["hints"] = hint_entries(
+                (report.get("action_checklist") or {}).get("items")
+                or (ctx.rows if ctx is not None else [])
+            )
+        except Exception as e:  # noqa: BLE001 — 只是少一块提示
+            logger.warning(f"[OverallReport] hint entries failed: {e}")
         logger.info(
             "[OverallReport] generated for task=%s: level=%s, risks=%d, degraded=%s",
             task_id,

@@ -84,6 +84,7 @@ def test_check_item_rows_one_row_per_finding_with_three_part_keys():
     assert checklist["stats"] == {
         "total": 3, "critical": 1, "major": 2, "minor": 0,
         "rejection_related": 3, "needs_confirmation": 0, "grouped_duplicates": 0,
+        "hints": 0,
     }
     assert checklist["rule_modes"] == {"A009": "check_item"}
 
@@ -165,6 +166,7 @@ def test_check_item_rows_sort_order_and_stats():
     assert checklist["stats"] == {
         "total": 7, "critical": 4, "major": 1, "minor": 2,
         "rejection_related": 2, "needs_confirmation": 1, "grouped_duplicates": 0,
+        "hints": 0,
     }
 
 
@@ -202,7 +204,8 @@ def test_check_item_rows_empty():
     assert checklist == {
         "mode": "check_item", "rule_modes": {}, "degraded": [],
         "stats": {"total": 0, "critical": 0, "major": 0, "minor": 0,
-                  "rejection_related": 0, "needs_confirmation": 0, "grouped_duplicates": 0},
+                  "rejection_related": 0, "needs_confirmation": 0, "grouped_duplicates": 0,
+                  "hints": 0},
         "items": [],
     }
 
@@ -947,6 +950,7 @@ def test_grouped_layout_members_follow_primary_and_stats():
     assert checklist["stats"] == {
         "total": 3, "critical": 2, "major": 1, "minor": 0,
         "rejection_related": 1, "needs_confirmation": 0, "grouped_duplicates": 1,
+        "hints": 0,
     }
     # 行键在归组前后一致（assign_keys 幂等），四行一行不少
     assert sorted(r["key"] for r in checklist["items"]) == [
@@ -1614,7 +1618,7 @@ def test_generate_overall_report_end_to_end_v2(monkeypatch, tmp_path):
     assert checklist["stats"] == {
         "total": 3, "critical": 2, "major": 1, "minor": 0,
         "rejection_related": 3, "needs_confirmation": 1, "grouped_duplicates": 1,
-        "e001_filtered": 0, "seal_conflicts": 0,
+        "hints": 0, "e001_filtered": 0, "seal_conflicts": 0,
     }
     # 评分表：台账逐项对账，合计由代码算
     score = report["score_table"]
