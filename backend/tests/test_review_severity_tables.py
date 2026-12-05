@@ -50,6 +50,7 @@ A009 = {
 B001 = {
     "提取": "资格项要求提取与确认", "图片": "仅需图片型证明材料检查",
     "图文": "图片+文字型证明材料检查", "文字": "仅需文字型信息检查", "有效期": "资格项有效期检查",
+    "截图": "截图证明力核对", "财务": "财务表逐年核对",
 }
 C001 = {"识别": "招标文件重点项识别与确认", "响应": "重点项响应情况检查", "汇总": "重点项检查结果汇总输出"}
 E001 = {"公章": "投标人公章检查", "签字": "法定代表人或委托代理人签字检查", "完整": "签字盖章完整性检查"}
@@ -59,7 +60,7 @@ REVIEW_ONLY = {  # 只能人工确认的检查项：对检查过程 / 汇总的�
     ("C001", C001["识别"]), ("C001", C001["汇总"]),
 }
 # 正则型关键词单独送入时要用的示例文本（每个有正则型 symptom 的规则一句；见 test_table_structure…）
-_REGEX_SAMPLE = {"C001": "扣5分", "A004": "投标报价未填写"}
+_REGEX_SAMPLE = {"C001": "扣5分", "A004": "投标报价未填写", "B001": "缺 2023 年"}
 
 
 def _judge(rule, item, text, *, severity="critical", ignore_seal_terms=False):
@@ -95,7 +96,7 @@ def test_at_most_two_real_severity_kinds_per_check_item(rule):
 
 
 def test_substantive_check_items_have_exactly_two_kinds():
-    """12 个有实质定级的检查项：恰好两档 = critical（坐实的不符合）+ major（形式瑕疵 / 待核对 或 扣分项）.
+    """14 个有实质定级的检查项：恰好两档 = critical（坐实的不符合）+ major（形式瑕疵 / 待核对 或 扣分项）.
 
     5 个"只能人工确认"的检查项：只有 major 一档。没有单档、没有三档。
     """
@@ -103,7 +104,7 @@ def test_substantive_check_items_have_exactly_two_kinds():
     for key, kinds in kinds_by_item.items():
         expected = [MAJOR] if key in REVIEW_ONLY else [MAJOR, CRITICAL]
         assert kinds == expected, (key, kinds)
-    assert sum(1 for k in kinds_by_item if k not in REVIEW_ONLY) == 12
+    assert sum(1 for k in kinds_by_item if k not in REVIEW_ONLY) == 14
 
 
 def test_table_structure_catch_all_last_and_symptoms_reachable():
@@ -182,6 +183,40 @@ def test_review_only_check_items_cap_severity_at_major():
     # 本来就不超过 major 的不动
     row, _ = _judge("B001", B001["提取"], "遗漏关键资格项", severity="major")
     assert row["severity"] == "major" and "severity_before_table" not in row
+
+
+@pytest.mark.parametrize(
+    "item, text, level, confirm",
+    [
+        # 截图证明力（2026-12-05 用户反馈 P0-4）：宣威标书里查询时间早于公告发布之日的截图被放过
+        ("截图", "所附「信用中国」截图显示的查询时间早于公告发布之日", CRITICAL, False),
+        ("截图", "截图只截了网站首页，看不到查询结果", CRITICAL, False),
+        ("截图", "截图的查询对象名称与投标人名称不一致", CRITICAL, False),
+        ("截图", "未提供国家企业信用信息公示系统的查询截图", CRITICAL, False),
+        ("截图", "截图上的查询时间无法辨认", MAJOR, True),
+        ("截图", "截图上看不到查询时间，无法确认查询时点", MAJOR, True),
+        # 财务表逐年核对：缺年份、勾稽对不上都是坐实的不符合
+        ("财务", "财务状况表只有 2024、2025 两个年度，缺 2023 年", CRITICAL, False),
+        ("财务", "2023 年度资产总计 5000 万元，负债合计与所有者权益合计之和为 3800 万元，不一致", CRITICAL, False),
+        ("财务", "财务状况表单位一栏未填写", CRITICAL, False),
+        ("财务", "财务数据单位未注明，无法判断是元还是万元", MAJOR, True),
+    ],
+)
+def test_b001_screenshot_and_finance_items(item, text, level, confirm):
+    row, stats = _judge("B001", B001[item], text, severity="minor")
+    assert row["severity"] == level and row["needs_confirmation"] is confirm
+    assert row["severity_source"] == "table" and stats["table"] == 1
+
+
+@pytest.mark.parametrize("item", [B001["截图"], B001["财务"]])
+def test_b001_new_items_keep_positive_statements_out(item):
+    """合规陈述不是不符合项：两个新检查项沿用全表共用的合规陈述识别."""
+    for text in ("三个年度的资产总计与负债及所有者权益之和一致，与审计报告相符",
+                 "查询截图时间在公告发布之日后，查询对象与投标人名称一致，未发现失信记录"):
+        row = _row("B001", item, text, severity="critical")
+        apply_severity_table([row])
+        assert row["severity"] == "minor" and row["severity_source"] == "compliant_statement", text
+        assert row["needs_confirmation"] is False
 
 
 def test_rule_without_table_keeps_llm_or_inherited_severity():
