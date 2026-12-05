@@ -25,6 +25,8 @@ from backend.services.review_consolidation.common import (
     check_item_row,
     finalize_checklist,
     get,
+    hint_row,
+    split_hint_packs,
     index_check_item_packs,
     row_inline_severity,
     rule_doc_code,
@@ -124,9 +126,13 @@ class ConsolidationContext:
 def p0_rows(ctx: ConsolidationContext) -> list:
     """P0 粒度的清单行（一个不合规明细一行），已分配行键."""
     rows: list[dict] = []
-    for pack in index_check_item_packs(ctx.findings, ctx.todos):
+    packs, hint_packs = split_hint_packs(index_check_item_packs(ctx.findings, ctx.todos))
+    for pack in packs:
         for f in pack.findings:
             rows.append(check_item_row(pack, f))
+    for pack in hint_packs:
+        for f in pack.findings:
+            rows.append(hint_row(pack, f))
     assign_keys(rows)
     return rows
 
@@ -149,7 +155,8 @@ def _make_llm(ctx: ConsolidationContext) -> ConsolidationLlm:
 
 
 async def _atomize(ctx: ConsolidationContext) -> None:
-    packs = index_check_item_packs(ctx.findings, ctx.todos)
+    # 提示性包（其他观察 / 预检提示）不拆分：一个明细一行，直接挂在拆分结果后面
+    packs, hint_packs = split_hint_packs(index_check_item_packs(ctx.findings, ctx.todos))
     md_by_rule: dict[str, list] = {}
     for pack in packs:
         todo = pack.todo
@@ -158,6 +165,10 @@ async def _atomize(ctx: ConsolidationContext) -> None:
             md_by_rule[pack.rule_name] = await asyncio.to_thread(load_report_sections, report_path)
     result = await atomize_all(packs, llm=ctx.llm, budget=ctx.budget, md_by_rule=md_by_rule)
     assign_keys(result.rows)
+    if hint_packs:
+        hint_rows = [hint_row(pack, f) for pack in hint_packs for f in pack.findings]
+        assign_keys(hint_rows)
+        result.rows.extend(hint_rows)
     ctx.rows = result.rows
     ctx.degraded.extend(result.degraded)
     ctx.stats["dropped"] = result.dropped
@@ -526,6 +537,10 @@ def apply_severity_table(
     for row in rows or []:
         if not isinstance(row, dict):
             continue
+        if row.get("severity_source") == "hint":
+            # 提示性行（其他观察 / 预检提示）：等级由 hint_row 定，不按表重写，也不标表外待确认
+            stats["hint"] = stats.get("hint", 0) + 1
+            continue
         if only_new and row.get("severity_source"):
             stats["skipped"] += 1
             continue
@@ -698,6 +713,8 @@ def reconcile_step(ctx: ConsolidationContext) -> None:
         gated = 0
         gate_rows = ctx.rows if _image_gate_enabled() else []
         for row in gate_rows:
+            if row.get("hint"):
+                continue                            # 提示性行本来就不是取证结论
             if not needs_image_gate(_row_text(row)) or row.get("conflicts_with"):
                 continue
             calls = ctx.tool_calls_by_rule.get(row.get("rule_code") or "")
@@ -776,6 +793,8 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
         if entry.get("rejection_related"):
             judged.update(entry.get("item_keys") or [])
     for row in rows:
+        if row.get("hint"):
+            continue                # 提示性行不计涉废标（它们的行键本就不会进风险条目，这里再拦一道）
         if row["key"] in judged:
             row["rejection_related"] = True
 
@@ -806,6 +825,30 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
     return checklist
 
 
+def hint_entries(rows: list) -> list[dict]:
+    """总体报告里的「补充提示」：清单里提示性行的精简版（其他观察 / 预检提示），按规则与种类排列."""
+    entries: list[dict] = []
+    for row in rows or []:
+        kind = row.get("hint") if isinstance(row, dict) else None
+        if not kind or not row.get("group_primary", True):
+            continue
+        loc = row.get("location") or {}
+        entries.append({
+            "key": row.get("key"),
+            "kind": kind,
+            "rule_code": row.get("rule_code"),
+            "rule_name": row.get("rule_name"),
+            "severity": row.get("severity"),
+            "title": row.get("title"),
+            "problem": row.get("problem"),
+            "fix": row.get("fix"),
+            "needs_confirmation": bool(row.get("needs_confirmation")),
+            "confirm_reason": row.get("confirm_reason"),
+            "location_text": str(loc.get("location_text") or ""),
+        })
+    return entries
+
+
 def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
     """每个任务一行汇总日志（上线后按它跟踪 mode / degraded / 评分表分布）."""
     stats = checklist.get("stats") or {}
@@ -820,7 +863,7 @@ def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
     return (
         f"task={ctx.task_id} mode={checklist.get('mode')} items={stats.get('total')} "
         f"rule_modes={checklist.get('rule_modes')} dropped={ctx.stats.get('dropped', 0)} "
-        f"e001_filtered={ctx.stats.get('e001_filtered', 0)} "
+        f"e001_filtered={ctx.stats.get('e001_filtered', 0)} hints={stats.get('hints', 0)} "
         f"parent_page_unknown={ctx.stats.get('parent_page_dropped', 0)} "
         f"inline_sev={ctx.stats.get('inline_severity', 0)} "
         f"table={table.get('table', 0)}/unmatched={table.get('table_unmatched', 0)}"

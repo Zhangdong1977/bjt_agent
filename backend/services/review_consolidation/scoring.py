@@ -18,6 +18,7 @@ from typing import Any, Optional
 from backend.services.review_consolidation.common import (
     SCORE_RULE_DOC_CODES,
     get,
+    hint_kind,
     normalize_for_match,
     rule_doc_code,
     text,
@@ -384,7 +385,11 @@ def build_score_evidence(todos: list, findings: list, rows: list[dict]) -> dict[
         if code not in SCORE_RULE_DOC_CODES or str(get(todo, "status") or "") != "completed":
             continue
         result = get(todo, "result") or {}
-        all_findings = [f for f in (result.get("findings") or []) if isinstance(f, dict)]
+        # 其他观察 / 预检提示不是得分依据（它们挂在某个评分类大类下，但不是该大类的不符合项）
+        all_findings = [
+            f for f in (result.get("findings") or [])
+            if isinstance(f, dict) and hint_kind(get(f, "check_item_name")) is None
+        ]
         non_compliant = [f for f in all_findings if not bool(get(f, "is_compliant"))]
 
         def _body(f: dict) -> str:
@@ -396,7 +401,7 @@ def build_score_evidence(todos: list, findings: list, rows: list[dict]) -> dict[
         summary_text = "\n".join(filter(None, (_body(f) for f in summary)))[:_SUMMARY_TEXT_MAX]
         item_titles = [
             f"{r['key']} {r['title']}" for r in rows
-            if r.get("rule_code") == code and r.get("group_primary", True)
+            if r.get("rule_code") == code and r.get("group_primary", True) and not r.get("hint")
         ][:_ITEM_TITLES_MAX]
         pack[code] = {
             "summary": summary_text,

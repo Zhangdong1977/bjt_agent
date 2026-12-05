@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from backend.utils.review_report_md import inline_severity
+from backend.utils.review_report_md import OBSERVATION_CHECK_ITEM, inline_severity
 
 # 与 report_agent 同口径：规则直接判定"涉及废标条款"的大类 / 评分类大类
 REJECTION_RULE_DOC_CODES = ("A009", "B001", "C001")
@@ -26,6 +26,29 @@ SEVERITY_RANK = {"critical": 3, "major": 2, "minor": 1}
 # 行的来源：模型拆分 / 规则切分 / 检查项一行（P0 粒度）
 ROW_ORIGINS = ("atomic", "rule_split", "check_item")
 CHECKLIST_MODES = ("atomic", "mixed", "check_item")
+
+# 提示性明细（2026-12-05）：不是本规则的不符合项，在清单里照常列出，但不进风险条目、不计涉废标、
+# 不参与原子化与判定表（pipeline.hint_row）。两种：
+# - observation：子代理「其他观察（非本规则范围）」小节里的条目（bid_review_agent._parse_md_findings）；
+# - precheck：代码预检的兜底提示（tasks.review_tasks._emit_precheck_fallbacks——子代理报告没覆盖到的线索）。
+#   检查项名是约定值，落在 ReviewResult.check_item_name 上（不加新列：ReviewResult(**finding_data)）。
+PRECHECK_CHECK_ITEM = "预检提示（未经 AI 确认）"
+HINT_CHECK_ITEMS = (OBSERVATION_CHECK_ITEM, PRECHECK_CHECK_ITEM)
+
+
+def hint_kind(check_item: Any) -> Optional[str]:
+    """检查项名是提示性明细的约定名 → "observation" / "precheck"；普通检查项 → None."""
+    name = str(check_item or "").strip()
+    if name == OBSERVATION_CHECK_ITEM:
+        return "observation"
+    if name == PRECHECK_CHECK_ITEM:
+        return "precheck"
+    return None
+
+
+def is_hint_finding(finding: Any) -> bool:
+    """一条明细是不是提示性明细（其他观察 / 预检提示）."""
+    return hint_kind(get(finding, "check_item_name")) is not None
 
 # 报告未逐条标注"待确认"时按关键词判定
 NEEDS_CONFIRMATION_RE = re.compile(r"无法确认|待确认|未能确认|无法核实|未能核实|待核实")
@@ -398,16 +421,61 @@ def check_item_row(pack: CheckItemPack, finding: Any) -> dict:
     return row
 
 
+# 提示性行的定级说明（待确认理由）
+HINT_CONFIRM_REASON = "程序预检发现的线索，未经 AI 核实，请人工确认"
+
+
+def hint_row(pack: CheckItemPack, finding: Any) -> dict:
+    """提示性行（其他观察 / 预检提示）：一个明细一行，不拆分.
+
+    - 其他观察（observation）：子代理顺带注意到的、非本规则范围的事——一律 minor、不待确认；
+    - 预检提示（precheck）：程序扫描出来、子代理报告没覆盖到的线索——等级不超过 major（代码只做定位，
+      不下 critical 的结论）、一律待确认。
+    两种都不计涉废标（一条带否决字样的提示不该把废标风险等级抬成「中」）、severity_source="hint"
+    （判定表不重写它的等级）、hint=<种类>。
+    """
+    kind = hint_kind(pack.check_item)
+    row = check_item_row(pack, finding)
+    severity = normalize_severity(get(finding, "severity"))
+    if kind == "observation" or SEVERITY_RANK[severity] > SEVERITY_RANK["major"]:
+        severity = "minor" if kind == "observation" else "major"
+    row.update(
+        severity=severity,
+        severity_inherited=False,
+        severity_source="hint",
+        rejection_related=False,
+        needs_confirmation=kind == "precheck",
+        confirm_reason=HINT_CONFIRM_REASON if kind == "precheck" else None,
+        hint=kind,
+    )
+    return row
+
+
+def split_hint_packs(packs: list) -> tuple[list, list]:
+    """把检查项包分成 (普通包, 提示性包)."""
+    normal: list = []
+    hints: list = []
+    for p in packs:
+        is_hint = p.named and hint_kind(p.check_item) is not None
+        (hints if is_hint else normal).append(p)
+    return normal, hints
+
+
 def build_check_item_rows(findings: Any, todos: Any, *, page_limit: Optional[int] = None) -> dict:
     """P0：不依赖 LLM 的整体修改清单，一个不合规明细一行。
 
     同时是 P1 的最终兜底和旧任务（schema_version=1）的展示口径。
     page_limit：给了就把超过文档页数的页码置空（见 clamp_out_of_range_pages）。
+    提示性明细（其他观察 / 预检提示）走 hint_row：兜底路径与汇总层主路径的口径一致。
     """
     items: list[dict] = []
-    for pack in index_check_item_packs(findings, todos):
+    packs, hint_packs = split_hint_packs(index_check_item_packs(findings, todos))
+    for pack in packs:
         for f in pack.findings:
             items.append(check_item_row(pack, f))
+    for pack in hint_packs:
+        for f in pack.findings:
+            items.append(hint_row(pack, f))
     return finalize_checklist(items, degraded=[], page_limit=page_limit)
 
 
@@ -470,11 +538,19 @@ def compute_stats(items: list[dict]) -> dict:
         "rejection_related": sum(1 for r in primary if r.get("rejection_related")),
         "needs_confirmation": sum(1 for r in primary if r.get("needs_confirmation")),
         "grouped_duplicates": len(items) - len(primary),
+        # 提示性行（其他观察 / 预检提示）：已计入相应的等级，这里单列出来便于巡检
+        "hints": sum(1 for r in primary if r.get("hint")),
     }
 
 
 def _derive_modes(items: list[dict]) -> tuple[str, dict[str, str]]:
-    """mode：全部行来自模型拆分=atomic，没有任何模型拆分行=check_item，其余=mixed。"""
+    """mode：全部行来自模型拆分=atomic，没有任何模型拆分行=check_item，其余=mixed.
+
+    提示性行（其他观察 / 预检提示，hint=True）不参与：它们本来就不做拆分，计进去会把一个
+    全部拆分成功的任务记成 mixed。
+    """
+    all_rows = items
+    items = [r for r in items if not r.get("hint")]
     rule_rank = {"atomic": 0, "rule_split": 1, "check_item": 2}
     rule_modes: dict[str, str] = {}
     for row in items:
@@ -482,6 +558,10 @@ def _derive_modes(items: list[dict]) -> tuple[str, dict[str, str]]:
         origin = row.get("origin", "check_item")
         if code not in rule_modes or rule_rank[origin] < rule_rank[rule_modes[code]]:
             rule_modes[code] = origin
+    if not items and all_rows:
+        # 只有提示性行：记成 check_item，规则口径按提示行所属的规则列出来（照常有一列）
+        for row in all_rows:
+            rule_modes[row["rule_code"]] = "check_item"
     origins = {r.get("origin", "check_item") for r in items}
     if not items:
         mode = "check_item"
