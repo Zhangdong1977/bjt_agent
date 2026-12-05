@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from types import SimpleNamespace
 
 from backend.agent.report_agent import (
@@ -446,3 +447,63 @@ def test_generate_overall_report_hints_failure_does_not_break_report(monkeypatch
     ))
     assert report is not None and "hints" not in report
     assert report["action_checklist"]["stats"]["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# PDF：清单里的提示行带标记，总体报告另出「补充提示」章
+# ---------------------------------------------------------------------------
+
+def test_pdf_marks_hint_rows_and_adds_hints_chapter():
+    from backend.services.pdf_export import build_review_pdf
+    from backend.services.review_consolidation.common import finalize_checklist
+
+    todos = _with_e001([_todo(A009, _items("集中列出否决条款的响应检查"))])
+    ctx = _stage1(
+        [_finding(A009, "集中列出否决条款的响应检查", "critical", "承诺书I未加盖公章。", fid="f1"),
+         _observation(A009, "第 12 页一处错别字。", fid="o1", suggestion="更正"),
+         _precheck(A009, "3.5.2 否决条款疑似未响应。", fid="p1")],
+        todos,
+    )
+    checklist = finalize_checklist(ctx.rows, degraded=[])
+    overall = {
+        "schema_version": 2, "generated_at": "2026-12-05T00:00:00+00:00", "degraded": False,
+        "summary": {"category_count": 1, "check_item_count": 1, "risk_item_count": 1,
+                    "severity_dist": {"critical": 1, "major": 1, "minor": 1}, "failed_categories": []},
+        "rejection_risk": {"level": "高", "reason": "承诺书未加盖公章"},
+        "risk_sections": {"critical": [], "major": [], "minor": []},
+        "score_items": [], "hints": hint_entries(ctx.rows),
+    }
+    pdf_bytes = build_review_pdf(
+        "提示项目", None, overall["summary"],
+        [{"label": "A009 明确否决条款检查", "is_compliant": False, "non_compliant_count": 1, "findings": []}],
+        overall_report=overall, checklist=checklist["items"],
+    )
+    assert pdf_bytes[:5] == b"%PDF-"
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    titles = [it.title for it in reader.outline if not isinstance(it, list)]
+    assert "四、修改清单" in titles and "五、补充提示" in titles and "附录：各大类检查明细" in titles
+    body = "".join("".join((p.extract_text() or "").split()) for p in reader.pages)
+    # 清单：两种提示行的等级栏各带种类标记（预检提示行还带"待确认"）；补充提示章：种类 / 规则 / 内容 / 建议
+    assert body.count("预检提示") >= 3 and body.count("其他观察") >= 3
+    assert "3.5.2否决条款疑似未响应" in body and "更正" in body
+    # 补充提示不是问题：章首说明 + 预检行"未经 AI 核实"的提醒
+    assert "不是查出来的问题" in body and "未经AI核实" in body
+
+
+def test_pdf_without_hints_has_no_hints_chapter():
+    from backend.services.pdf_export import build_review_pdf
+
+    overall = {
+        "schema_version": 2, "generated_at": "2026-12-05T00:00:00+00:00", "degraded": False,
+        "summary": {"category_count": 1, "check_item_count": 1, "risk_item_count": 1,
+                    "severity_dist": {"critical": 1, "major": 0, "minor": 0}, "failed_categories": []},
+        "rejection_risk": {"level": "高", "reason": "承诺书未加盖公章"},
+        "risk_sections": {"critical": [], "major": [], "minor": []},
+        "score_items": [], "hints": [],
+    }
+    pdf_bytes = build_review_pdf("无提示", None, overall["summary"], [], overall_report=overall, checklist=[])
+    from pypdf import PdfReader
+    titles = [it.title for it in PdfReader(io.BytesIO(pdf_bytes)).outline if not isinstance(it, list)]
+    # 没有清单 / 评分 / 提示：三大风险节之后直接是附录
+    assert titles == ["一、严重风险", "二、重要风险", "三、一般风险", "附录：各大类检查明细"]

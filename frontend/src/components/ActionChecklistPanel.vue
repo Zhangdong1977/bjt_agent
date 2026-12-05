@@ -31,6 +31,7 @@ const SEVERITIES: ChecklistSeverity[] = ['critical', 'major', 'minor']
 
 const severityFilter = ref<ChecklistSeverity | 'all'>('all')
 const onlyConfirm = ref(false)
+const onlyHints = ref(false)
 const ruleFilter = ref('all')
 const keyword = ref('')
 const expanded = ref<Set<string>>(new Set())
@@ -39,6 +40,9 @@ const stats = computed(() => props.checklist.stats)
 
 // 主行（统计条按主行计数）；同组其余行折叠在主行里
 const primaryRows = computed(() => props.checklist.items.filter((r) => r.group_primary))
+
+// 提示性行（其他观察 / 预检提示）：不是本规则的不符合项；旧报告的 stats 里没有 hints，按行数
+const hintCount = computed(() => primaryRows.value.filter((r) => r.hint).length)
 
 function membersOf(row: ActionChecklistItem): ActionChecklistItem[] {
   if (!row.group_id) return []
@@ -56,7 +60,12 @@ const ruleOptions = computed(() => {
 })
 
 const isFiltered = computed(
-  () => severityFilter.value !== 'all' || onlyConfirm.value || ruleFilter.value !== 'all' || keyword.value.trim() !== '',
+  () =>
+    severityFilter.value !== 'all' ||
+    onlyConfirm.value ||
+    onlyHints.value ||
+    ruleFilter.value !== 'all' ||
+    keyword.value.trim() !== '',
 )
 
 const visibleRows = computed(() => {
@@ -64,6 +73,7 @@ const visibleRows = computed(() => {
   return primaryRows.value.filter((r) => {
     if (severityFilter.value !== 'all' && r.severity !== severityFilter.value) return false
     if (onlyConfirm.value && !r.needs_confirmation) return false
+    if (onlyHints.value && !r.hint) return false
     if (ruleFilter.value !== 'all' && r.rule_code !== ruleFilter.value) return false
     if (kw) {
       const hay = `${r.title}\n${r.problem}\n${r.fix}\n${r.check_item}\n${r.location?.doc ?? ''}`.toLowerCase()
@@ -80,8 +90,15 @@ function toggleSeverity(sev: ChecklistSeverity) {
 function resetFilters() {
   severityFilter.value = 'all'
   onlyConfirm.value = false
+  onlyHints.value = false
   ruleFilter.value = 'all'
   keyword.value = ''
+}
+
+const HINT_LABELS: Record<string, string> = { precheck: '预检', observation: '观察' }
+
+function hintLabel(row: ActionChecklistItem): string {
+  return HINT_LABELS[row.hint ?? ''] ?? '提示'
 }
 
 function toggle(key: string) {
@@ -167,9 +184,14 @@ function findPrimaryKey(groupId: string): string | null {
         <span v-if="stats.grouped_duplicates" class="cl-muted">
           已折叠 {{ stats.grouped_duplicates }} 条跨大类重复
         </span>
+        <span
+          v-if="hintCount"
+          class="cl-muted"
+          title="「观察」= 子代理顺带注意到的、不属于本规则范围的事；「预检」= 程序扫出来、报告没有覆盖到的线索。它们不计涉废标、不进风险条目。"
+        >含 {{ hintCount }} 条补充提示（不是查出来的问题）</span>
       </div>
 
-      <!-- 统计条即筛选：等级分段 + 待确认开关 -->
+      <!-- 统计条即筛选：等级分段 + 待确认开关 + 提示开关 -->
       <div class="cl-filters">
         <button
           v-for="sev in SEVERITIES"
@@ -185,6 +207,13 @@ function findPrimaryKey(groupId: string): string | null {
           @click="onlyConfirm = !onlyConfirm"
         >
           待确认 {{ stats.needs_confirmation }}
+        </button>
+        <button
+          v-if="hintCount"
+          :class="['cl-chip', 'chip-hint', { active: onlyHints }]"
+          @click="onlyHints = !onlyHints"
+        >
+          补充提示 {{ hintCount }}
         </button>
         <select v-model="ruleFilter" class="cl-select">
           <option value="all">全部大类</option>
@@ -223,6 +252,11 @@ function findPrimaryKey(groupId: string): string | null {
                 <div class="cl-sev-marks">
                   <span v-if="row.rejection_related" class="cl-mark mark-reject">涉废标</span>
                   <span v-if="row.needs_confirmation" class="cl-mark mark-confirm">待确认</span>
+                  <span
+                    v-if="row.hint"
+                    class="cl-mark"
+                    :class="row.hint === 'precheck' ? 'mark-precheck' : 'mark-observe'"
+                  >{{ hintLabel(row) }}</span>
                 </div>
               </td>
               <td class="c-loc">
@@ -296,6 +330,14 @@ function findPrimaryKey(groupId: string): string | null {
                   <div v-if="row.severity_inherited" class="cl-detail-block">
                     <span class="cl-label">等级</span>
                     <span>报告未逐条标注，取所属检查项的等级（{{ SEV_META[row.severity].label }}）</span>
+                  </div>
+                  <div v-if="row.hint" class="cl-detail-block">
+                    <span class="cl-label">性质</span>
+                    <span>{{
+                      row.hint === 'precheck'
+                        ? '程序预检发现的线索，未经 AI 核实——不是查出来的不符合项，请人工对照原件确认'
+                        : '子代理顺带注意到的、不属于本规则范围的事——不是查出来的不符合项，仅供参考'
+                    }}</span>
                   </div>
                   <div v-if="membersOf(row).length" class="cl-detail-block">
                     <span class="cl-label">同组来源</span>
@@ -549,6 +591,24 @@ function findPrimaryKey(groupId: string): string | null {
   color: #8957c7;
   border-color: #d9c2f5;
   background: #f9f0ff;
+}
+
+.mark-precheck {
+  color: #8957c7;
+  border-color: #d3adf7;
+  background: #f9f0ff;
+}
+
+.mark-observe {
+  color: #08979c;
+  border-color: #87e8de;
+  background: #e6fffb;
+}
+
+.chip-hint {
+  color: #08979c;
+  background: #e6fffb;
+  border-color: #87e8de;
 }
 
 .cl-row-title {

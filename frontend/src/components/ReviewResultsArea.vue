@@ -343,6 +343,7 @@ onBeforeUnmount(stopOverallPolling)
       :can-regenerate="canRegenerateOverall"
       :regenerating="overallRegenerating"
       @regenerate="regenerateOverallReport"
+      @open-checklist="openChecklist"
     />
 
     <!-- 页签：修改清单（默认）/ 预估评分表 / 分大类明细 -->

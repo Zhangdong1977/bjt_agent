@@ -1189,6 +1189,20 @@ async def generate_overall_report(
             )
         except Exception as e:  # noqa: BLE001 — 只是少一块提示
             logger.warning(f"[OverallReport] hint entries failed: {e}")
+        # 检查范围（没勾选的规则）+ 要求覆盖对照表（评审因素逐条对到检查记录）：只做索引，失败只是少这两块
+        try:
+            from backend.config import get_settings
+            from backend.services.review_coverage import build_scope_and_coverage
+
+            report["scope"], report["requirement_coverage"] = build_scope_and_coverage(
+                todos=todos,
+                rows=(report.get("action_checklist") or {}).get("items")
+                or (ctx.rows if ctx is not None else []),
+                tender_docs=tender_docs,
+                rule_library_path=get_settings().rule_library_path,
+            )
+        except Exception as e:  # noqa: BLE001 — 只是少一张对照表
+            logger.warning(f"[OverallReport] scope / coverage table failed: {e}")
         logger.info(
             "[OverallReport] generated for task=%s: level=%s, risks=%d, degraded=%s",
             task_id,
