@@ -601,7 +601,7 @@ def apply_severity_table(
                     f"该问题不在「{row.get('check_item') or ''}」的严重度判定表里，{kept}；请人工核对其性质"
                 )
             elif not row.get("confirm_reason"):
-                row["confirm_reason"] = "问题性质需要人工核对原件才能定性（如印章模糊、无法辨认）"
+                row["confirm_reason"] = "问题性质需要人工核对原件才能定性（如印章模糊、无法辨认，或单位、数值存疑）"
             stats["confirm"] += 1
     return stats
 
