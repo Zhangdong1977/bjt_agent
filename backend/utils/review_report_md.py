@@ -149,6 +149,11 @@ def split_check_item_sections(md_content: str) -> list[CheckItemSection]:
         if not m:
             continue
         cut = _NEXT_H2_RE.search(section)
+        # 文末的「其他观察」小节（任何级别的标题）不属于最后一个检查项
+        cut_obs = _OBSERVATION_HEADING_RE.search(section)
+        for earlier in (cut_obs,):
+            if earlier and (not cut or earlier.start() < cut.start()):
+                cut = earlier
         text = section[:cut.start()] if cut else section
         out.append(CheckItemSection(no=int(m.group(1)), name=m.group(2).strip(), text=text))
     return out
@@ -438,3 +443,198 @@ def strip_issue_marker(text: str) -> str:
     s = re.sub(r"^[（(]\d{1,2}[)）]\s*", "", s, count=1)
     s = re.sub(r"^\d{1,2}\s*[.、)）]\s*", "", s, count=1)
     return s.strip()
+
+
+# ---------------------------------------------------------------------------
+# 其他观察（非本规则范围）
+# ---------------------------------------------------------------------------
+# 子代理在审查中顺带注意到、但不属于本规则检查范围的问题（错别字、疑似重复内容、别的规则管的
+# 数值不一致……）。以前没有出口：规则文档写着「合规项不输出」，模型又怕多报，注意到的事就咽回去了
+# （2026-12-05 用户反馈：投标函附录「履约担保 8」被看出缺单位，以「可能是格式问题」放过）。现在报告末尾
+# 可以有一个 `## 其他观察（非本规则范围）` 小节；它不属于任何检查项，解析成检查项名为
+# OBSERVATION_CHECK_ITEM 的明细——汇总层按「一般」列出、不进风险条目（见 review_consolidation.common）。
+OBSERVATION_SECTION_TITLE = "其他观察（非本规则范围）"
+# 这类明细 / 清单行上的检查项名（汇总层据此识别，见 review_consolidation.common）
+OBSERVATION_CHECK_ITEM = OBSERVATION_SECTION_TITLE
+# 每份报告最多收几条观察（防跑题；多出来的不进清单，原文仍在分报告里）
+OBSERVATION_MAX_ITEMS = 5
+
+_OBSERVATION_H2_RE = re.compile(r"^[ \t]*##+[ \t]*其他观察[^ \t\n]*[^\n]*\n?", re.MULTILINE)
+# 任何级别标题的「其他观察」：检查项小节到它为止（模型把它写成三级标题时不能并进最后一个检查项）
+_OBSERVATION_HEADING_RE = re.compile(r"\n[ \t]*#+[ \t]*其他观察")
+_OBSERVATION_SUB_RE = re.compile(r"^[ \t]*###+[ \t]*观察[ \t]*\d*[ \t]*[：:、.)）]?[ \t]*(.*)$", re.MULTILINE)
+# 顶层条目：`1.` `1、` `（1）` `-`；缩进 2 格以上的是上一条的子要点（位置 / 现象 / 建议）
+_OBSERVATION_ITEM_RE = re.compile(r"^[ \t]{0,1}(?:(?:\d{1,2}[.、)）]|[（(]\d{1,2}[)）])\s*(?:\*\*)?(?:观察|事项)?[ \t]*\d*[ \t]*[：:、.)）]?[ \t]*\S|[-*+•]\s+\S)")
+_OBSERVATION_LABEL_RE = re.compile(r"^[ \t]{0,3}(?:[-*+•]\s+)?(?:\*\*)?(位置|所在位置|出处|页码|现象|问题|说明|情况|建议|整改建议|处理建议)(?:\*\*)?\s*[：:]")
+# 字段行：标签在行首，后面只有这个字段的值
+_OBSERVATION_FIELD_RES = {
+    "location": re.compile(r"^(?:[-*+•]\s+)?(?:\*\*)?(?:所在)?(?:位置|出处|页码)\s*(?:\*\*)?\s*[：:]\s*(?:\*\*)?\s*([^\n]+)"),
+    "suggestion": re.compile(r"^(?:[-*+•]\s+)?(?:\*\*)?(?:整改建议|处理建议|修改建议|建议)\s*(?:\*\*)?\s*[：:]\s*(?:\*\*)?\s*([^\n]+)"),
+}
+# 一行里「位置：…；现象：…；建议：…」连着写（任务提示词给的示例写法）
+_OBSERVATION_INLINE_RE = re.compile(
+    r"(?:所在位置|位置|出处|页码|现象|问题|说明|情况|整改建议|处理建议|修改建议|建议)\s*[：:]"
+)
+
+
+def extract_observation_section(md_content: str) -> str:
+    """报告里「其他观察」小节的全文（含标题行，到下一个一级 / 二级标题为止）；没有返回空串."""
+    m = _OBSERVATION_H2_RE.search(md_content or "")
+    if not m:
+        return ""
+    cut = _NEXT_H2_RE.search(md_content, m.end())
+    return md_content[m.start():cut.start() if cut else len(md_content)]
+
+
+def strip_observation_section(md_content: str) -> str:
+    """去掉其他观察小节（交给 LLM 抽取 / 关键词兜底之前用：观察不是不符合项，不能被它们捞成问题）."""
+    section = extract_observation_section(md_content)
+    return md_content.replace(section, "", 1) if section else (md_content or "")
+
+
+def _clean_observation_line(line: str) -> str:
+    s = line.strip()
+    s = re.sub(r"^(?:\*\*)?(?:观察|事项)\s*[一二三四五六七八九十\d]+\s*[：:、.)）]?\s*(?:\*\*)?\s*", "", s, count=1)
+    s = re.sub(r"^(?:[-*+•]\s+)?(?:\d{1,2}[.、)）]|[（(]\d{1,2}[)）])\s*(?:\*\*)?\s*", "", s, count=1)
+    s = re.sub(r"^[-*+•]\s+", "", s, count=1)          # 纯项目符号（后面直接是「位置：」）
+    s = re.sub(r"^#{2,}\s*", "", s)
+    return s.replace("**", "").strip()
+
+
+def _parse_inline_observation(text_value: str) -> Optional[dict]:
+    """「位置：…；现象：…；建议：…」连着写的一行 → 条目；标签不足两个返回 None（按普通条目处理）."""
+    text = str(text_value or "").strip()
+    labels = list(_OBSERVATION_INLINE_RE.finditer(text))
+    if len(labels) < 2:
+        return None
+    fields: dict[str, str] = {}
+    lead = text[:labels[0].start()].strip(" ；;，,")
+    for i, m in enumerate(labels):
+        name = re.sub(r"\s+", "", m.group(0)).rstrip("：:")
+        value = text[m.end():labels[i + 1].start() if i + 1 < len(labels) else len(text)].strip(" ；;，,")
+        if value:
+            fields.setdefault(name, value)
+    location = fields.get("位置") or fields.get("所在位置") or fields.get("出处") or fields.get("页码") or ""
+    suggestion = (fields.get("建议") or fields.get("整改建议") or fields.get("处理建议")
+                  or fields.get("修改建议") or "")
+    detail = (fields.get("现象") or fields.get("问题") or fields.get("说明") or fields.get("情况") or lead)
+    if not detail:
+        return None
+    return {
+        "title": first_sentence_like(detail, 60) or "其他观察",
+        "detail": detail,
+        "location": location,
+        "suggestion": suggestion,
+    }
+
+
+def _split_observation_blocks(body: str) -> list[str]:
+    """小节正文切成条目（每条一段文本）.
+
+    有顶层列表标记时：每个标记起一条，缩进的「位置：」「建议：」跟着所属条目走；第一个标记之前的
+    段落是引言，丢掉。没有标记时按空行分段，开头像引言的一段丢掉。
+    """
+    lines = body.splitlines()
+    has_marker = any(_OBSERVATION_ITEM_RE.match(ln) and not _OBSERVATION_LABEL_RE.match(ln) for ln in lines)
+    blocks: list[str] = []
+    if has_marker:
+        cur: list[str] = []
+        for raw in lines:
+            if not raw.strip():
+                continue
+            if _OBSERVATION_ITEM_RE.match(raw) and not _OBSERVATION_LABEL_RE.match(raw):
+                if cur:
+                    blocks.append("\n".join(cur))
+                cur = [raw]
+            elif cur:
+                cur.append(raw)
+            else:
+                cur = [raw]                      # 第一个列表项之前的段落
+        if cur:
+            blocks.append("\n".join(cur))
+        if len(blocks) > 1 and not _OBSERVATION_ITEM_RE.match(blocks[0].splitlines()[0]):
+            blocks = blocks[1:]
+        return blocks
+    for para in re.split(r"\n[ \t]*\n", body):
+        if para.strip():
+            blocks.append(para)
+    if len(blocks) > 1 and _looks_like_intro(blocks[0]):
+        blocks = blocks[1:]
+    return blocks
+
+
+def parse_observation_items(section: str) -> list[dict]:
+    """其他观察小节 → [{title, detail, location, suggestion}]；说明「没有」的小节返回空列表.
+
+    三种写法都认：`### 观察N：标题` 子标题；顶层编号 / 项目符号列表（缩进的「位置：」「建议：」
+    跟着所属条目走）；什么标记都没有时按空行分段。开头的引言（「以下是审查中注意到的问题」）和
+    「无」「未发现其他问题」这类陈述不算条目。
+    """
+    body = _OBSERVATION_H2_RE.sub("", section or "", count=1).strip()
+    if not body:
+        return []
+    if _OBSERVATION_SUB_RE.search(body):
+        raw_blocks = ["观察" + p for p in re.split(r"^[ \t]*###+[ \t]*观察", body, flags=re.MULTILINE)]
+        raw_blocks[0] = raw_blocks[0][2:]          # 第一个子标题之前的文字不在任何条目里
+    else:
+        raw_blocks = _split_observation_blocks(body)
+    out: list[dict] = []
+    for block in raw_blocks:
+        lines = [ln for ln in (_clean_observation_line(x) for x in block.splitlines()) if ln]
+        if not lines:
+            continue
+        if len(lines) == 1 and _is_empty_observation(lines[0]):
+            continue
+        location = suggestion = ""
+        kept: list[str] = []
+        for ln in lines:
+            # 一行里连着写「位置：…；现象：…；建议：…」：按字段拆开
+            inline_part = _parse_inline_observation(ln)
+            if inline_part is not None:
+                location = location or inline_part["location"]
+                suggestion = suggestion or inline_part["suggestion"]
+                kept.append(inline_part["detail"])
+                continue
+            hit_loc = _OBSERVATION_FIELD_RES["location"].match(ln)
+            hit_sug = _OBSERVATION_FIELD_RES["suggestion"].match(ln)
+            if hit_loc:
+                location = location or hit_loc.group(1).strip()
+            elif hit_sug:
+                suggestion = suggestion or hit_sug.group(1).strip()
+            else:
+                kept.append(ln)
+        if not kept or (len(kept) == 1 and _is_empty_observation(kept[0])):
+            continue
+        out.append({
+            "title": first_sentence_like(kept[0], 60) or "其他观察",
+            "detail": "\n".join(kept),
+            "location": location,
+            "suggestion": suggestion,
+        })
+    return out
+
+
+def first_sentence_like(text_value: str, limit: int) -> str:
+    """取第一句（到第一个句末标点或换行为止）并截断。"""
+    s = str(text_value or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"[。！？!?；;\n]", s)
+    head = (s[:m.start()] if m else s).strip(" ：:，,、-—")
+    return head[:limit]
+
+
+def _looks_like_intro(text_value: str) -> bool:
+    """「以下是审查过程中注意到的问题…」这类引言."""
+    return bool(re.match(
+        r"^(?:[-*•]\s+)?(?:以下|如下|下面|本节|此处|审查(?:过程)?中|本次|注[:：]|说明[:：])",
+        str(text_value or "").strip(),
+    ))
+
+
+def _is_empty_observation(text_value: str) -> bool:
+    """「无」「未发现其他问题」「没有需要提示的事项」：小节是空的."""
+    s = str(text_value or "").strip()
+    if len(s) > 40:
+        return False
+    return bool(_NONE_LEAD_RE.match(s)) or is_non_issue_line(s) or s in ("无。", "无", "暂无", "N/A", "-")
