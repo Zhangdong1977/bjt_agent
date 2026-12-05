@@ -554,3 +554,33 @@ def test_pdf_without_hints_has_no_hints_chapter():
     titles = [it.title for it in PdfReader(io.BytesIO(pdf_bytes)).outline if not isinstance(it, list)]
     # 没有清单 / 评分 / 提示：三大风险节之后直接是附录
     assert titles == ["一、严重风险", "二、重要风险", "三、一般风险", "附录：各大类检查明细"]
+
+
+def test_pdf_footer_export_time_is_beijing_time(monkeypatch):
+    """页脚「导出于」默认取 UTC 当前时间再换成北京时间.
+
+    以前取的是裸的 datetime.now()（服务器本地就是北京时间），被 _fmt_datetime 当成 UTC 再加 8 小时，
+    页脚比实际导出时间快 8 小时（真实任务 17:21 导出，页脚写着次日 01:21）。
+    """
+    from datetime import datetime, timezone
+
+    import backend.services.pdf_export as pdf_mod
+    from backend.services.pdf_export import build_review_pdf
+
+    seen_tz = []
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            seen_tz.append(tz)
+            return datetime(2026, 12, 5, 9, 21, 5, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(pdf_mod, "datetime", _FakeDatetime)
+    summary = {"category_count": 0, "check_item_count": 0, "risk_item_count": 0}
+    pdf_bytes = build_review_pdf("页脚时间", None, summary, [], overall_report=None, checklist=[])
+
+    from pypdf import PdfReader
+    body = "".join("".join((p.extract_text() or "").split()) for p in PdfReader(io.BytesIO(pdf_bytes)).pages)
+    assert seen_tz and seen_tz[0] is timezone.utc        # 要的是带时区的当前时间，不是裸的本地时间
+    assert "导出于2026-12-0517:21:05" in body
+    assert "2026-12-06" not in body
