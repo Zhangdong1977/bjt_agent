@@ -842,6 +842,57 @@ def _parse_findings_result(result) -> list[dict]:
         }]
 
 
+async def _emit_precheck_fallbacks(task_id: str, prechecks: list[dict] | None, session_factory) -> int:
+    """代码预检的覆盖兜底：子代理报告没提到的否决条款，各补一条「预检提示（未经 AI 确认）」明细.
+
+    只看跑完的子代理（有报告文件的）：某个大类整体失败时不出兜底行——那时缺的是整份报告，
+    任务结果里另有失败提示，不是"某几条没核对"。这些行在清单里照常列出、待确认、不计涉废标
+    （汇总层按提示性行承接）。任何失败只记日志，不影响任务收尾。返回写入的行数。
+    """
+    if not prechecks:
+        return 0
+    from sqlalchemy import select as _sel
+
+    from backend.models import TodoItem
+    from backend.services.review_prechecks import fallback_findings, prechecks_for_rule
+
+    written = 0
+    try:
+        async with session_factory() as db:
+            todos = (await db.execute(
+                _sel(TodoItem).where(TodoItem.session_id == task_id, TodoItem.status == "completed")
+            )).scalars().all()
+            rows: list[ReviewResult] = []
+            for todo in todos:
+                rule_doc_name = str(getattr(todo, "rule_doc_name", "") or "")
+                mine = prechecks_for_rule(prechecks, rule_doc_name)
+                if not any(p.get("fallback") for p in mine):
+                    continue
+                result = getattr(todo, "result", None)
+                report_path = result.get("report_path") if isinstance(result, dict) else None
+                if not report_path or not Path(report_path).exists():
+                    continue
+                try:
+                    report_text = await asyncio.to_thread(
+                        Path(report_path).read_text, encoding="utf-8", errors="replace",
+                    )
+                except Exception as e:  # noqa: BLE001 — 报告读不了就不对这个大类兜底
+                    logger.warning(f"[Precheck] cannot read sub-agent report {report_path}: {e}")
+                    continue
+                rows.extend(ReviewResult(task_id=task_id, **f) for f in fallback_findings(
+                    mine, report_text, rule_doc_name=rule_doc_name,
+                ))
+            if rows:
+                db.add_all(rows)
+                await db.commit()
+                written = len(rows)
+        if written:
+            logger.info(f"[Precheck] {written} uncovered precheck hint rows written for task {task_id}")
+    except Exception as e:  # noqa: BLE001 — 兜底行只是补充，不能影响任务收尾
+        logger.warning(f"[Precheck] fallback emission failed for task {task_id}: {e}", exc_info=True)
+    return written
+
+
 async def _run_agent_review(
     task_id: str,
     tender_docs: list[tuple[str, str]],
@@ -992,6 +1043,23 @@ async def _run_agent_review(
         except Exception as evt_err:
             logger.error(f"[run_review] publish preannotation failure event failed: {evt_err}")
 
+    # 代码预检（2026-12-05 用户反馈 P0-3）：审查前程序先扫一遍招标 / 投标文件的解析结果，把"位置"
+    # 交给子代理逐条核实（否决条款穷举 → A009 等）。零 LLM；失败只是少一段提示。
+    prechecks: list[dict] = []
+    if get_settings().review_prechecks_enabled:
+        try:
+            from backend.services.review_prechecks import build_prechecks
+
+            prechecks = await asyncio.to_thread(build_prechecks, tender_docs, bid_docs, selected_rule_docs)
+            if prechecks:
+                logger.info(
+                    f"[run_review] prechecks for task {task_id}: total={len(prechecks)} "
+                    f"fallback_candidates={sum(1 for p in prechecks if p.get('fallback'))}"
+                )
+        except Exception as e:  # noqa: BLE001 — 预检失败不阻塞审查
+            logger.warning(f"[run_review] build prechecks failed for task {task_id}: {e}", exc_info=True)
+            prechecks = []
+
     master = MasterAgent(
         project_id=project_id,
         rule_library_path=rule_library_path,
@@ -1003,6 +1071,7 @@ async def _run_agent_review(
         on_sub_agent_result=on_sub_agent_completed,
         max_concurrency=max_concurrency,
         rule_doc_filter=selected_rule_docs,
+        prechecks=prechecks,
     )
 
     try:
@@ -1035,6 +1104,10 @@ async def _run_agent_review(
             clear_annotation_store()
 
         if result.get("success"):
+            # 代码预检的覆盖兜底：子代理报告没提到的否决条款补成「预检提示」明细（在总体报告之前，
+            # 这样清单与 report["hints"] 里都有）
+            await _emit_precheck_fallbacks(task_id, prechecks, session_factory)
+
             # 总体报告生成（尽力而为）：在任务标记 completed 前汇总各子 agent 输出。
             # 失败不阻塞主流程——overall_report 保持 NULL，用户可在结果页补生成。
             overall_report = None

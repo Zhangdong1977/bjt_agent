@@ -376,6 +376,11 @@ class Settings(BaseSettings):
     # 图片取证完整性门禁（doc 33 §3.2）：指控「与所附证照不一致」而子代理列出的同类图片没有全部识别时，
     # 该清单行只能判待确认（等级不动）。零 LLM、确定性，默认开启。 REVIEW_IMAGE_EVIDENCE_GATE_ENABLED=false 关闭。
     review_image_evidence_gate_enabled: bool = True
+    # 代码预检（2026-12-05 用户反馈 P0-3 / P2-8）：审查前程序扫描招标 / 投标文件的解析结果，把定位线索
+    # （否决条款穷举等）写进目标规则子代理的任务提示词；子代理报告没覆盖到的否决条款兜底成
+    # 「预检提示（未经 AI 确认）」明细。零 LLM、确定性，默认开启。
+    # REVIEW_PRECHECKS_ENABLED=false 关闭（不再注入提示词，也不出兜底行）。
+    review_prechecks_enabled: bool = True
 
     # Heartbeat Fail-Closed
     heartbeat_fail_threshold: int = 3  # Consecutive heartbeat check failures before fail-closed (x5s poll ≈ 15s tolerance) (env: HEARTBEAT_FAIL_THRESHOLD)

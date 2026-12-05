@@ -53,6 +53,7 @@ class SubAgentExecutor:
         session_id: Optional[str] = None,
         cancel_event: Optional[asyncio.Event] = None,
         task_has_e001: bool = True,
+        prechecks: Optional[list[dict]] = None,
     ):
         self.todo_item = todo_item
         self.tender_docs = tender_docs
@@ -63,6 +64,8 @@ class SubAgentExecutor:
         self.session_id = session_id
         self.cancel_event = cancel_event
         self.task_has_e001 = task_has_e001
+        # 代码预检线索（全量；BidReviewAgent 按自己的规则大类取用）
+        self.prechecks = list(prechecks or [])
         self._agent: Optional[BidReviewAgent] = None
 
     def _send_event(self, event_type: str, data: dict):
@@ -138,6 +141,7 @@ class SubAgentExecutor:
             heartbeat_timeout=get_settings().sub_agent_heartbeat_timeout,
             heartbeat_session_factory=self.session_factory,
             task_has_e001=self.task_has_e001,
+            prechecks=self.prechecks,
         )
         # Set task_id for heartbeat tracking (ReviewTask.id, not TodoItem.id)
         agent._task_id = self.session_id
