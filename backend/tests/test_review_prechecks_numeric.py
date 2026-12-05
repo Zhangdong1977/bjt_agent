@@ -468,3 +468,23 @@ def test_precheck_items_are_json_like():
         assert p["target_rules"] and p["location"] and p["title"] and p["fix"] and p["detail"]
         assert p["severity"] in ("major", "minor") and p["fallback"] is True
         assert all(g for g in p["cover_groups"])
+
+
+def test_precheck_target_rules_are_real_rule_docs():
+    """线索投给的规则必须是规则库里真有的文档（A012 / A013 是 2026-12-05 新加的两条）."""
+    from pathlib import Path
+
+    url = "https://ggzy.yn.gov.cn/ynggfwpt-home-web/#/tradeHall/tradeDetail?guid=eedaf62f-80cd-424f-9a38-61493614a145&colCode=1"
+    items = [
+        *scan_finance_tables(FINANCE_BID, FINANCE_TENDER),
+        *scan_appendix_units(APPENDIX_BID, APPENDIX_TENDER),
+        *scan_numeric_consistency(NUMERIC_BID),
+        *scan_required_documents(DOCS_TENDER, "投标文件正文"),
+        *scan_name_number(IDENT_TENDER, IDENT_BID),
+        *scan_template_residue(RESIDUE_BID),
+        *scan_duplicate_paragraphs("\n\n".join([PARA, PARA.replace("国家现行", "国家现行有关"), url, url])),
+    ]
+    targeted = {rule for p in items for rule in p["target_rules"]}
+    assert targeted == {"A001", "A003", "A004", "A009", "A011", "A012", "A013", "B001"}
+    rule_codes = {path.name.split(" ", 1)[0] for path in (Path(__file__).resolve().parents[2] / "docs" / "rules-all").glob("*.md")}
+    assert targeted <= rule_codes
