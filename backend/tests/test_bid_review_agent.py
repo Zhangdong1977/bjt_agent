@@ -768,8 +768,8 @@ class TestTaskPromptRequirements:
 
     def test_missing_material_conclusion_must_check_bid_own_declaration(self):
         lines = review_agent_module._TASK_EXEC_REQUIREMENTS.splitlines()
-        assert len(lines) == 10 and lines[0] == "执行要求：" and lines[1] == "对上述每一个检查项，你必须："
-        # 25 号的硬门禁（第 6 条）原样保留；新增的第 7 条在它之后、"继续下一个检查项"之前
+        assert len(lines) == 13 and lines[0] == "执行要求：" and lines[1] == "对上述每一个检查项，你必须："
+        # 25 号的硬门禁（第 6 条）原样保留；新增的第 7 条在它之后
         assert lines[7].startswith("6. 判定\"未提供某证明材料图片\"前，必须先用 get_section_images 核对")
         rule7 = lines[8]
         assert rule7.startswith("7. 判定投标文件\"未提供/缺失\"某材料、印章或签字之前，先在投标文件中检索该材料自身有无声明或递交方式说明")
@@ -777,11 +777,16 @@ class TestTaskPromptRequirements:
         assert "材料未随投标文件附上（投标文件声明为 XX 方式递交）" in rule7
         assert "招标文件允许另行递交/现场递交的，不高于 minor" in rule7
         assert "招标文件要求随附而未附的，按缺失判定" in rule7
-        assert lines[9] == "8. 记录结果后，继续下一个检查项"
+        # 2026-12-05 用户反馈：第 8～10 条（数值单位 / 发现即报 / 定级口径）在第 7 条之后、"继续下一个检查项"之前
+        assert lines[9].startswith("8. 数值类逐项核对单位与量纲")
+        assert lines[10].startswith("9. 发现即报")
+        assert lines[11].startswith("10. 定级口径") and "至少定 major" in lines[11]
+        assert lines[12] == "11. 记录结果后，继续下一个检查项"
 
     def test_run_review_uses_these_constants(self):
         source = inspect.getsource(BidReviewAgent.run_review)
         assert "{_TASK_EXEC_REQUIREMENTS}" in source and "{_SEVERITY_FIELD_RULE}" in source
+        assert "{_OBSERVATION_SECTION_RULE}" in source and "{precheck_section}" in source
 
 
 class TestCheckItemNameAttribution:
