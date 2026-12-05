@@ -275,7 +275,11 @@ def build_coverage(
         states = [rule_status[c] for c in codes if c in rule_status]
         item["unselected"] = [c for c in codes if c not in rule_status]
         if matched:
-            issues = [r for r, _hit in matched if r.get("severity_source") != "compliant_statement"]
+            # 一条清单行命中这条要求的几个关键词（「财务」「类似项目」写在同一行里是常事）只算一条
+            issues = list({
+                r.get("key") or id(r): r
+                for r, _hit in matched if r.get("severity_source") != "compliant_statement"
+            }.values())
             uniq = {r.get("key") or id(r): r for r, _hit in matched}
             item["checked_by"] = sorted({r["rule_code"] for r in uniq.values() if r.get("rule_code")})
             if issues:

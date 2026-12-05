@@ -152,6 +152,21 @@ def test_coverage_status_by_matched_rows():
     assert duration["status"] == "issue" and duration["issue_count"] == 1 and duration["max_severity"] == "major"
 
 
+def test_coverage_counts_a_row_once_however_many_keywords_it_hits():
+    """一条要求的关键词「财务」「类似项目」都写在同一清单行里：只算一条、键只列一次."""
+    row = _row("B001-05-01", "B001", "财务状况表营业收入与业绩表不一致", problem="营业收入与业绩表对不上")
+    (item,) = _coverage([("资质及财务状况", "提供经审计的财务报告；有类似项目业绩的得满分")], rows=[row],
+                        status={"B001": "completed", "D001": "completed", "D002": "completed"})["items"]
+    assert item["status"] == "issue" and item["issue_count"] == 1
+    assert item["row_keys"] == ["B001-05-01"] and item["checked_by"] == ["B001"]
+    assert rc.status_label(item) == "有问题 1 条（最高 重要）"
+    # 合规陈述行命中两个关键词：同样只列一次
+    (ok,) = _coverage([("资质及财务状况", "提供经审计的财务报告；有类似项目业绩的得满分")],
+                      rows=[_row("B001-05-01", "B001", "财务报告已提供，业绩满足要求", severity_source="compliant_statement")],
+                      status={"B001": "completed", "D001": "completed", "D002": "completed"})["items"]
+    assert ok["status"] == "ok" and ok["row_keys"] == ["B001-05-01"]
+
+
 def test_coverage_unchecked_reasons():
     items = _coverage([("投标文件的电子签章", ""), ("施工组织措施 （15分）", ""), ("廉洁自律", ""), ("信誉要求", "")])["items"]
     seal, technical, integrity, credit = items
