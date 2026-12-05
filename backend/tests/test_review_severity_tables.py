@@ -53,15 +53,18 @@ B001 = {
 }
 C001 = {"识别": "招标文件重点项识别与确认", "响应": "重点项响应情况检查", "汇总": "重点项检查结果汇总输出"}
 E001 = {"公章": "投标人公章检查", "签字": "法定代表人或委托代理人签字检查", "完整": "签字盖章完整性检查"}
+A004 = {"函": "投标函检查", "附录": "投标函附录逐项核对"}
 REVIEW_ONLY = {  # 只能人工确认的检查项：对检查过程 / 汇总的评价，不是对投标文件的实质判定
     ("A009", A009["识别"]), ("A009", A009["汇总"]), ("B001", B001["提取"]),
     ("C001", C001["识别"]), ("C001", C001["汇总"]),
 }
+# 正则型关键词单独送入时要用的示例文本（每个有正则型 symptom 的规则一句；见 test_table_structure…）
+_REGEX_SAMPLE = {"C001": "扣5分", "A004": "投标报价未填写"}
 
 
-def _judge(rule, item, text, *, severity="critical"):
+def _judge(rule, item, text, *, severity="critical", ignore_seal_terms=False):
     row = _row(rule, item, text, severity=severity)
-    stats = apply_severity_table([row])
+    stats = apply_severity_table([row], ignore_seal_terms=ignore_seal_terms)
     return row, stats
 
 
@@ -72,7 +75,7 @@ def _judge(rule, item, text, *, severity="critical"):
 def test_table_check_item_names_match_rule_documents():
     """判定表的检查项名必须与 docs/rules-all 下规则文档的「检查项名称」逐字一致、顺序相同."""
     rule_files = {
-        "A009": "A009 明确否决条款检查.md", "B001": "B001 资格项检查.md",
+        "A004": "A004 投标函检查.md", "A009": "A009 明确否决条款检查.md", "B001": "B001 资格项检查.md",
         "C001": "C001 重点项（加星项）检查.md", "E001": "E001 签字盖章检查.md",
     }
     rules_dir = Path(__file__).resolve().parents[2] / "docs" / "rules-all"
@@ -81,6 +84,7 @@ def test_table_check_item_names_match_rule_documents():
         names = [m.group(1).strip() for m in re.finditer(r"检查项名称\s*\n\s*(.+)", doc)]
         assert names, f"{filename} 里没解析出检查项名称"
         assert list(SEVERITY_TABLES[code]) == names, (code, list(SEVERITY_TABLES[code]), names)
+    assert set(SEVERITY_TABLES) == set(rule_files), "加了判定表就要把它登记进这个测试"
 
 
 @pytest.mark.parametrize("rule", list(SEVERITY_TABLES))
@@ -91,7 +95,7 @@ def test_at_most_two_real_severity_kinds_per_check_item(rule):
 
 
 def test_substantive_check_items_have_exactly_two_kinds():
-    """10 个有实质定级的检查项：恰好两档 = critical（坐实的不符合）+ major（看不清 / 待核对 或 扣分项）.
+    """12 个有实质定级的检查项：恰好两档 = critical（坐实的不符合）+ major（形式瑕疵 / 待核对 或 扣分项）.
 
     5 个"只能人工确认"的检查项：只有 major 一档。没有单档、没有三档。
     """
@@ -99,7 +103,7 @@ def test_substantive_check_items_have_exactly_two_kinds():
     for key, kinds in kinds_by_item.items():
         expected = [MAJOR] if key in REVIEW_ONLY else [MAJOR, CRITICAL]
         assert kinds == expected, (key, kinds)
-    assert sum(1 for k in kinds_by_item if k not in REVIEW_ONLY) == 10
+    assert sum(1 for k in kinds_by_item if k not in REVIEW_ONLY) == 12
 
 
 def test_table_structure_catch_all_last_and_symptoms_reachable():
@@ -118,7 +122,7 @@ def test_table_structure_catch_all_last_and_symptoms_reachable():
                 assert s.level != KEEP or s.confirm, (rule, item, s)     # keep 且带措辞的必须待确认
                 # 每个关键词作为文本单独送入，至少要命中"某条带措辞的 symptom"（不落到兜底行）
                 for kw in s.match:
-                    sample = kw if re.escape(kw) == kw else "扣5分"      # 正则型关键词用示例文本
+                    sample = kw if re.escape(kw) == kw else _REGEX_SAMPLE[rule]
                     assert resolve_severity(rule, item, sample)["source"] == "table", (rule, item, kw)
 
 
@@ -181,7 +185,7 @@ def test_review_only_check_items_cap_severity_at_major():
 
 
 def test_rule_without_table_keeps_llm_or_inherited_severity():
-    llm = _row("A004", "投标函盖章", "投标函未加盖法人章", severity="major")
+    llm = _row("A003", "基本招标要求检查", "投标保证金金额与招标文件不符", severity="major")
     inherited = _row("D001", "业绩核对", "业绩二名称与合同不一致", severity="major", inherited=True, key="k2")
     stats = apply_severity_table([llm, inherited])
     assert llm["severity"] == "major" and llm["severity_source"] == "llm"
@@ -413,7 +417,7 @@ def test_minor_rows_only_change_when_the_table_says_so():
 
 
 def test_resolve_severity_direct_api():
-    assert resolve_severity("A004", "投标函盖章", "未加盖公章")["source"] is None
+    assert resolve_severity("A003", "基本招标要求检查", "未加盖公章")["source"] is None
     assert resolve_severity("E001", "完全不认识的检查项", "未加盖公章")["source"] is None
     r = resolve_severity("E001", E001["公章"], "未加盖公章")
     assert r["source"] == "table" and r["level"] == CRITICAL and r["confirm"] is False
@@ -432,6 +436,115 @@ def test_check_item_name_tolerates_rewritten_title():
     assert table_for("E001", "投标人公章检查") is table_for("E001", "投标人公章检查（完整）")
     assert table_for("E001", "") is None
     assert table_for("E001", "章") is None                             # 太短不冒认
+
+
+# ---------------------------------------------------------------------------
+# A004 投标函检查（2026-12-05 加表）：按后果定——关键信息缺失 / 实质承诺不满足 = critical，
+# 缺单位 / 用字 / 联系信息 = major。样例取自用户反馈（附录履约担保金额写「8」、招标文件为「8%」）
+# 与生产真实行（见回放 doc/workspace/40-…）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("key, text, expected", [
+    # 关键信息缺失 / 实质承诺不满足 / 指向别的项目
+    ("函", "投标函第1条投标总报价（大写、小写）未填写，均为空白", CRITICAL),
+    ("函", "投标函整份缺失，全部手填项无法核查", CRITICAL),
+    ("函", "投标函含税投标总报价98880.00元，超过不含税最高限价93060元", CRITICAL),
+    ("函", "投标函第4条投标有效期天数空白", CRITICAL),
+    ("函", "响应函全文未填写服务期限，未对包1服务期限作出响应", CRITICAL),
+    ("函", "投标函落款投标人栏误填为项目名称，未填写投标人全称", CRITICAL),
+    ("函", "投标函未加盖投标人公章", CRITICAL),
+    ("函", "投标函抬头模板占位文字未替换为招标人名称", CRITICAL),
+    ("函", "招标文件工期为180日历天，投标函填写为200日历天，与招标文件要求不一致", CRITICAL),
+    # 形式类：缺单位、用字、联系信息、时限未量化、模板残留
+    ("附录", "投标函附录「履约担保金额」写作「缴纳中标总金额 8 的履约保证金」，招标文件要求为合同总价的8%，缺少百分号", MAJOR),
+    ("附录", "投标函附录序号6履约担保金额未注明单位，数值与招标文件不一致", MAJOR),
+    ("函", "响应函项目名称末尾多出标点“.”，与招标文件项目名称文字不一致", MAJOR),
+    ("函", "投标函项目名称多「工程」二字，与招标文件项目名称文字不完全一致", MAJOR),
+    ("函", "投标函“邮政编码”与授权委托书登记信息不一致", MAJOR),
+    ("函", "响应函第4条仅写“本响应有效期满足采购文件要求”，有效期未量化", MAJOR),
+    ("函", "附件1询价报价函五处已填实际信息后仍保留模板提示文字，属文字信息未清理", MAJOR),
+    ("函", "投标函第3条保证金金额88000元与投标函附录“免缴纳”的提交状态不一致", MAJOR),
+])
+def test_a004_symptoms(key, text, expected):
+    row, _ = _judge("A004", A004[key], text, severity="minor" if expected == CRITICAL else CRITICAL)
+    assert row["severity"] == expected and row["severity_source"] == "table", (text, row)
+    assert row["needs_confirmation"] is False
+
+
+def test_a004_date_after_deadline_is_major_and_needs_confirmation():
+    """落款日期晚于截止时间：多按澄清处理——major + 待确认，由人工判断是否影响有效性."""
+    row, _ = _judge("A004", A004["函"], "投标函落款日期填写为2026年12月7日，晚于招标文件规定的递交截止时间", severity="critical")
+    assert row["severity"] == MAJOR and row["needs_confirmation"] is True and row["confirm_reason"]
+    assert row["severity_before_table"] == CRITICAL
+
+
+def test_a004_seal_symptom_skipped_when_e001_not_selected():
+    """未勾选 E001：签章类症状整条不参与——纯签章行由 E001 范围守卫过滤，这里只保证剩下的词不再把它定成 critical."""
+    text = "投标函落款处未加盖公章"
+    row, _ = _judge("A004", A004["函"], text, severity="major")
+    assert row["severity"] == CRITICAL                                   # 勾了 E001：按表 critical
+    row, _ = _judge("A004", A004["函"], text, severity="major", ignore_seal_terms=True)
+    assert row["severity"] == MAJOR and row["severity_source"] == "table_unmatched"
+    # 没签章 + 没填姓名：实质部分（未填写）照常定级
+    row, _ = _judge("A004", A004["函"], "投标函落款“法定代表人”栏仅有模板占位文字，未填写法定代表人真实姓名",
+                    severity="major", ignore_seal_terms=True)
+    assert row["severity"] == CRITICAL
+
+
+def test_a004_regex_does_not_match_across_clause_or_quotation():
+    """正则型的 symptom 不跨句读、不跨引号与数字：引的是招标文件的要求，不是说这一行有问题."""
+    for text in (
+        "资格项有效期检查未发现不符合项",
+        "投标有效期90天（或不少于90天），满足招标文件要求",
+        "履约担保金额与招标文件要求一致",
+    ):
+        row, _ = _judge("A004", A004["附录"], text, severity="major")
+        assert row["severity"] != CRITICAL or row["severity_source"] == "table_unmatched", (text, row)
+
+
+def test_positive_assertion_rows_are_not_problems():
+    """原子化把说明里逐项核对的肯定性结论也拆成了行（「…与招标文件一致」）：按合规说明列出，不再当严重问题."""
+    for text in (
+        "项目地点、工程概况、监测服务内容与招标文件一致",
+        "报价人名称与营业执照工商注册名称完全一致",
+        "报价合计 65000 元与明细（28000+28000+1000+4000+4000）算术相符，全篇仅此一处报价，前后统一",
+        "成果交付表述与招标文件“四、2”一致（7 个工作日）",
+    ):
+        for rule, item in (("A004", A004["函"]), ("A011", "项目名称全文一致性"), ("A006", "授权委托书信息检查")):
+            row, _ = _judge(rule, item, text, severity="critical")
+            assert row["severity_source"] == "compliant_statement", (rule, text, row)
+            assert row["severity"] == MINOR and row["needs_confirmation"] is False
+    # 不是肯定的句子不能放过：「不完全一致」是问题；一致之后转折、带问题措辞的仍是问题
+    for text in (
+        "投标人名称与营业执照不完全一致",
+        "投标报价与开标一览表一致，但未加盖公章",
+        "投标函与开标一览表报价一致，超最高限价",
+        "人员信息一致性核对无矛盾，委托代理人姓名与承诺函不一致",
+    ):
+        row, _ = _judge("A004", A004["函"], text, severity="critical")
+        assert row["severity_source"] != "compliant_statement", (text, row)
+
+
+def test_keyword_union_stays_safe_for_compliant_statements():
+    """全表关键词并集要认合规说明行：A004 加表时它的正则型 symptom 跨着话题名词命中过——
+    「资格项有效期检查未发现不符合项」被"有效期…不符"当成问题措辞，别的规则的合规说明行跟着遭殃。"""
+    for body in (
+        "资格项有效期检查未发现不符合项",
+        "西安明程国际物流有限公司保证金材料经检查无不符合项",
+        "未发现复制残留的其他项目编号",
+        "授权委托书投标日期与响应函（投标函）投标日期完全一致，未发现日期矛盾或格式错误",
+        "投标有效期90天（或不少于90天），满足招标文件要求",
+        "落款日期不晚于投标截止时间",
+        "投标函落款处未超最高限价",
+    ):
+        assert not has_issue_phrase(body), body
+    # 该认出来的问题措辞照旧认得（正则型的也在并集里）
+    for body in (
+        "投标函含税总报价超过不含税最高限价93060元",
+        "招标文件工期为180日历天，投标函填写为200日历天，与招标文件要求不一致",
+        "投标函抬头模板占位文字未替换为招标人名称",
+    ):
+        assert has_issue_phrase(body), body
 
 
 # ---------------------------------------------------------------------------
@@ -523,25 +636,32 @@ def _table_keywords(rule, item):
     return [kw for s, _ in _COMPILED[rule][item].symptoms for kw in s.match]
 
 
+def _all_literal_keywords():
+    """全部判定表的字面量关键词（has_issue_phrase 用的是全表并集，拼出来的词可能在别的表里）."""
+    return {kw for rule, item, kw in _literal_keywords()}
+
+
 def test_negator_before_any_keyword_is_never_a_hit():
     """多字否定词（可带衬字）紧挨着任何一个关键词：这个关键词都不算命中.
 
     否定词末字与关键词首字拼出了另一个关键词的（「均未」+「响应表述模糊」里的「未响应」）不算：
-    那是拼出来的另一句话（「均未响应」本身就是没响应）。
+    那是拼出来的另一句话（「均未响应」本身就是没响应）。拼出来的词在别的表里也一样
+    （「均未」+「盖章状态无法确认」里的「未盖」是 E001 的词；has_issue_phrase 查的是全表并集）.
     """
     checked = skipped = 0
+    every = _all_literal_keywords()
     for rule, item, kw in _literal_keywords():
         for neg in _NEG_MULTI:
             for fill in _FILLERS:
                 text = f"经核查，{neg}{fill}{kw}。"
-                if any(k != kw and k in text and k not in kw for k in _table_keywords(rule, item)):
+                if any(k != kw and k in text and k not in kw for k in every):
                     skipped += 1
                     continue
                 matched = match_symptom(table_for(rule, item), text)
                 assert kw not in matched.match, (rule, item, neg, fill, kw, matched)
                 assert not has_issue_phrase(text), (rule, item, neg, fill, kw)
                 checked += 1
-    assert checked > 1500 and skipped < 500, (checked, skipped)
+    assert checked > 1500 and skipped < 1500, (checked, skipped)
 
 
 def test_negator_with_other_words_in_between_stays_a_hit():
