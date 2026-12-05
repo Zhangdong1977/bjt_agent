@@ -83,7 +83,7 @@ _SEV_HEX = {"critical": _HEX_CRITICAL, "major": _HEX_MAJOR, "minor": _HEX_MINOR}
 _LEVEL_HEX = {"高": _HEX_CRITICAL, "中": _HEX_MAJOR, "低": _HEX_MINOR}
 
 # 总体报告三大风险节之后的章节序号
-_CHAPTER_CN = {4: "四", 5: "五", 6: "六", 7: "七"}
+_CHAPTER_CN = {4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九", 10: "十", 11: "十一", 12: "十二"}
 
 # Promo banner shown in every page header — links to the review portal.
 _PROMO_TEXT = "点我立即开始检查："
@@ -358,6 +358,16 @@ def build_review_pdf(
                 f"提示：以下大类子检查未成功，结果可能不完整：{'、'.join(_escape(x) for x in failed)}",
                 disclaimer_style,
             ))
+        # 检查范围：没勾选的规则这次没有人看（2026-12-05 用户反馈）
+        unselected = (overall_report.get("scope") or {}).get("unselected_rules") or []
+        if unselected:
+            selected_n = len((overall_report.get("scope") or {}).get("selected_rules") or [])
+            story.append(Paragraph(
+                f"检查范围：本次勾选 {selected_n} 条规则，未勾选 {len(unselected)} 条——"
+                f"{'、'.join(_escape(x.get('name') or x.get('code') or '') for x in unselected)}；"
+                "这些方面的问题不在本次检查范围内。",
+                disclaimer_style,
+            ))
 
     # ---- Disclaimer ----
     story.append(Paragraph(
@@ -406,6 +416,19 @@ def build_review_pdf(
 
         # 三大风险节之后的章节按实际出现顺序编号（四、五、…）
         chapter_no = 4
+        coverage = overall_report.get("requirement_coverage")
+        if isinstance(coverage, dict) and coverage.get("items"):
+            chapter_title = f"{_CHAPTER_CN[chapter_no]}、要求覆盖对照表"
+            story.append(OutlineParagraph(
+                chapter_title, h1_style,
+                outline_title=chapter_title, outline_level=0,
+            ))
+            story.append(Paragraph(_coverage_summary_text(coverage), normal_style))
+            if coverage.get("note"):
+                story.append(Paragraph(_escape(coverage["note"]), disclaimer_style))
+            story.append(_coverage_table(coverage, page_w, margin))
+            chapter_no += 1
+
         checklist_rows = [r for r in (checklist or []) if isinstance(r, dict)]
         if checklist_rows:
             chapter_title = f"{_CHAPTER_CN[chapter_no]}、修改清单"
@@ -465,6 +488,21 @@ def build_review_pdf(
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ]))
             story.append(score_tbl)
+            chapter_no += 1
+
+        hints = [h for h in (overall_report.get("hints") or []) if isinstance(h, dict)]
+        if hints:
+            chapter_title = f"{_CHAPTER_CN[chapter_no]}、补充提示"
+            story.append(OutlineParagraph(
+                chapter_title, h1_style,
+                outline_title=chapter_title, outline_level=0,
+            ))
+            story.append(Paragraph(
+                "这些不是查出来的问题：「其他观察」是子代理顺带注意到的、不属于本规则范围的事；"
+                "「预检提示」是程序扫出来、报告没有覆盖到的线索。请人工对照原件确认。",
+                disclaimer_style,
+            ))
+            story.append(_hints_table(hints, page_w, margin))
             chapter_no += 1
 
         story.append(OutlineParagraph(
@@ -604,6 +642,8 @@ def _checklist_table(items: list[dict], page_w: float, margin: float) -> LongTab
             marks.append("涉废标")
         if r.get("needs_confirmation"):
             marks.append("待确认")
+        if r.get("hint"):
+            marks.append("预检提示" if r.get("hint") == "precheck" else "其他观察")
         if marks:
             sev_para += "<br/>" + "、".join(marks)
         # 位置
@@ -644,6 +684,14 @@ def _checklist_table(items: list[dict], page_w: float, margin: float) -> LongTab
 
     content_w = page_w - 2 * margin
     fractions = (0.06, 0.10, 0.14, 0.355, 0.24, 0.105)
+    return _long_table(rows, fractions, page_w, margin)
+
+
+def _long_table(
+    rows: list[list[Any]], fractions: tuple[float, ...], page_w: float, margin: float
+) -> LongTable:
+    """清单类的长表：表头逐页重复，单行超高时允许拆到下一页（LayoutError 的老坑）."""
+    content_w = page_w - 2 * margin
     tbl = LongTable(
         rows, colWidths=[content_w * f for f in fractions],
         repeatRows=1, splitByRow=1, splitInRow=1,
@@ -660,6 +708,107 @@ def _checklist_table(items: list[dict], page_w: float, margin: float) -> LongTab
         ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
     ]))
     return tbl
+
+
+_COVERAGE_STANDARD_MAX = 400
+_HINT_TEXT_MAX = 300
+
+
+def _coverage_summary_text(coverage: dict) -> str:
+    s = coverage.get("summary") or {}
+    unchecked = int(s.get("unchecked") or 0)
+    text = (
+        f"对照「{_escape(coverage.get('source') or '评标办法')}」共 {s.get('total', 0)} 条评审因素："
+        f"有问题 {s.get('issue', 0)} 条，未报问题 {s.get('ok', 0)} 条，未检查 {unchecked} 条"
+    )
+    if unchecked:
+        parts = []
+        if s.get("unselected"):
+            parts.append(f"规则未勾选 {s['unselected']}")
+        if s.get("no_rule"):
+            parts.append(f"没有对应的检查规则 {s['no_rule']}")
+        if s.get("failed"):
+            parts.append(f"规则未查成 {s['failed']}")
+        if parts:
+            text += "（" + "、".join(parts) + "）"
+    return text + "。"
+
+
+def _coverage_table(coverage: dict, page_w: float, margin: float) -> LongTable:
+    """要求覆盖对照表：条款号 / 评审阶段 / 评审因素 / 评审标准 / 负责规则 / 核对情况."""
+    from backend.services.review_coverage import status_label
+
+    cell = ParagraphStyle("CoverageCell", fontName=CJK_FONT, fontSize=8.5, leading=12)
+    cell_center = ParagraphStyle("CoverageCellCenter", parent=cell, alignment=TA_CENTER)
+    rows: list[list[Any]] = [[
+        Paragraph(f"<b>{t}</b>", cell_center)
+        for t in ("条款号", "评审阶段", "评审因素", "评审标准", "负责规则", "核对情况")
+    ]]
+    for it in coverage.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        unselected = set(it.get("unselected") or [])
+        codes = [
+            _escape(c) + ("<br/>（未勾选）" if c in unselected else "")
+            for c in (it.get("rules") or [])
+        ]
+        label = status_label(it)
+        if it.get("status") == "issue":
+            color = _SEV_HEX.get(str(it.get("max_severity") or "").lower())
+        elif it.get("status") == "ok":
+            color = _HEX_MINOR
+        else:
+            color = "#888888"
+        status_para = (
+            f"<font color='{color}'><b>{_escape(label)}</b></font>" if color else _escape(label)
+        )
+        rows.append([
+            Paragraph(_escape(it.get("no") or "—"), cell_center),
+            Paragraph(_escape(it.get("stage") or "—"), cell),
+            Paragraph(_escape(it.get("factor") or "—"), cell),
+            Paragraph(
+                _escape(_truncate_pdf(it.get("standard") or "", _COVERAGE_STANDARD_MAX)) or "—", cell
+            ),
+            Paragraph("<br/>".join(codes) or "—", cell),
+            Paragraph(status_para, cell),
+        ])
+    return _long_table(rows, (0.07, 0.11, 0.17, 0.33, 0.12, 0.20), page_w, margin)
+
+
+def _hints_table(hints: list[dict], page_w: float, margin: float) -> LongTable:
+    """补充提示表：种类 / 规则 / 等级 / 内容 / 处理建议."""
+    cell = ParagraphStyle("HintCell", fontName=CJK_FONT, fontSize=8.5, leading=12)
+    cell_center = ParagraphStyle("HintCellCenter", parent=cell, alignment=TA_CENTER)
+    rows: list[list[Any]] = [[
+        Paragraph(f"<b>{t}</b>", cell_center)
+        for t in ("种类", "规则", "等级", "内容", "处理建议")
+    ]]
+    for h in hints:
+        kind = "预检提示" if h.get("kind") == "precheck" else "其他观察"
+        sev_hex = _SEV_HEX.get(str(h.get("severity") or "").lower())
+        sev_text = _severity_label(h.get("severity"))
+        body = _md_inline(_truncate_pdf(h.get("problem"), _HINT_TEXT_MAX)) or "—"
+        title = str(h.get("title") or "").strip()
+        if title and not _norm_cmp(h.get("problem")).startswith(_norm_cmp(title)):
+            body = f"<b>{_md_inline(title)}</b><br/>{body}"
+        if h.get("location_text"):
+            body += f"<br/><font color='#888888'>{_escape(_truncate_pdf(h.get('location_text'), 80))}</font>"
+        if h.get("needs_confirmation"):
+            body += "<br/><font color='#888888'>未经 AI 核实，请人工确认</font>"
+        rule = _escape(h.get("rule_code") or "—")
+        if h.get("rule_name"):
+            rule += "<br/>" + _escape(_truncate_pdf(h.get("rule_name"), 24))
+        rows.append([
+            Paragraph(kind, cell_center),
+            Paragraph(rule, cell),
+            Paragraph(
+                f"<font color='{sev_hex}'><b>{sev_text}</b></font>" if sev_hex else _escape(sev_text),
+                cell_center,
+            ),
+            Paragraph(body, cell),
+            Paragraph(_md_inline(_truncate_pdf(h.get("fix"), _HINT_TEXT_MAX)) or "—", cell),
+        ])
+    return _long_table(rows, (0.10, 0.13, 0.08, 0.41, 0.28), page_w, margin)
 
 
 def _score_table_notes(score_table: dict) -> list[str]:

@@ -617,6 +617,70 @@ export interface OverallScoreItem {
   note: string;
 }
 
+// ---- 补充提示 / 检查范围 / 要求覆盖对照表（结构对应后端 review_consolidation.pipeline.hint_entries 与 review_coverage.py） ----
+
+// 总体报告里的「补充提示」：清单里提示性行的精简版
+export interface OverallHint {
+  key: string;
+  kind: ChecklistHintKind;
+  rule_code: string;
+  rule_name: string;
+  severity: ChecklistSeverity;
+  title: string;
+  problem: string;
+  fix: string;
+  needs_confirmation: boolean;
+  confirm_reason: string | null;
+  location_text: string;
+}
+
+export interface ReviewScopeRule {
+  code: string;
+  name: string;
+}
+
+// 检查范围：规则库里全部规则减去本次勾选的，就是"这次没有人看"的方面
+export interface ReviewScope {
+  selected_rules: ReviewScopeRule[];
+  unselected_rules: ReviewScopeRule[];
+  total_rules: number;
+}
+
+export type RequirementCoverageStatus = 'issue' | 'ok' | 'unchecked';
+// unchecked 的原因：规则没勾选 / 没有对应的检查规则 / 规则没查成 / 没查完
+export type RequirementUncheckedReason = 'unselected' | 'no_rule' | 'failed' | 'unfinished';
+
+export interface RequirementCoverageItem {
+  no: string; // 条款号
+  stage: string; // 评审阶段（形式评审 / 资格评审 / 技术部分评分标准 …）
+  factor: string; // 评审因素
+  standard: string; // 评审标准
+  rules: string[]; // 负责的规则编码
+  unselected: string[]; // 其中没勾选的
+  checked_by: string[]; // 清单里对上了哪些规则的记录
+  status: RequirementCoverageStatus;
+  basis: 'row' | 'rule' | null; // row = 清单里有逐条记录；rule = 负责的规则查完、没报出对得上的问题
+  reason: RequirementUncheckedReason | null;
+  issue_count: number;
+  max_severity: ChecklistSeverity | null;
+  row_keys: string[]; // 对上的清单行键（有问题 = 这些问题行；未报问题 = "已核对无问题"的记录）
+}
+
+export interface RequirementCoverage {
+  source: string; // 取要求的位置（评标办法前附表）
+  summary: {
+    total: number;
+    issue: number;
+    ok: number;
+    unchecked: number;
+    unselected: number;
+    no_rule: number;
+    failed: number;
+  };
+  items: RequirementCoverageItem[];
+  note: string;
+}
+
 // ---- 修改清单 / 预估评分表（汇总层，结构对应后端 review_consolidation） ----
 
 export type ChecklistSeverity = "critical" | "major" | "minor";
@@ -630,15 +694,21 @@ export interface ActionChecklistLocation {
   location_text: string; // 报告页码段原文
 }
 
+// 提示性行（2026-12-05）：不是本规则的不符合项，清单里照常列出，但不进风险条目、不计涉废标。
+// observation = 子代理顺带注意到的非本规则范围的事；precheck = 代码预检扫出、报告没覆盖到的线索
+export type ChecklistHintKind = 'observation' | 'precheck';
+
 export interface ActionChecklistItem {
   key: string; // 行键：规则-检查项序号两位-行序两位
   seq: number | null; // 主行序号；同组其余行为 null
   origin: ChecklistOrigin;
   severity: ChecklistSeverity;
   severity_inherited: boolean; // true = 报告未逐条标等级，取了所属检查项的等级
+  severity_source?: string | null; // 定级来路（table / compliant_statement / hint / llm …）
   rejection_related: boolean;
   needs_confirmation: boolean;
   confirm_reason: string | null;
+  hint?: ChecklistHintKind; // 有值 = 提示性行（其他观察 / 预检提示）
   title: string;
   problem: string;
   fix: string;
@@ -666,6 +736,7 @@ export interface ActionChecklistStats {
   rejection_related: number;
   needs_confirmation: number;
   grouped_duplicates: number; // 同组的其余行
+  hints?: number; // 其中的提示性行（其他观察 / 预检提示）
 }
 
 export interface ActionChecklist {
@@ -747,6 +818,10 @@ export interface OverallReport {
   // schema_version≥2 才有；旧任务缺省，前端按 P0 粒度兜底
   action_checklist?: ActionChecklist;
   score_table?: ScoreTable;
+  // 2026-12-05 起：补充提示 / 检查范围 / 要求覆盖对照表（旧任务与生成失败时缺省）
+  hints?: OverallHint[];
+  scope?: ReviewScope;
+  requirement_coverage?: RequirementCoverage;
 }
 
 export interface OverallReportResponse {

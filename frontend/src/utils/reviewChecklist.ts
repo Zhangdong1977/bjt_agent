@@ -4,6 +4,7 @@
 import type {
   ActionChecklist,
   ActionChecklistItem,
+  ChecklistHintKind,
   ChecklistOrigin,
   ChecklistSeverity,
   ReviewResult,
@@ -18,6 +19,12 @@ const SEVERITY_LABELS: Record<ChecklistSeverity, string> = {
   minor: '一般',
 }
 const NEEDS_CONFIRMATION_RE = /无法确认|待确认|未能确认|无法核实|未能核实|待核实/
+// 提示性明细的检查项名是约定值（后端 HINT_CHECK_ITEMS），与后端 review_consolidation.common.hint_row 同口径
+const HINT_CHECK_ITEMS: Array<[string, ChecklistHintKind]> = [
+  ['其他观察（非本规则范围）', 'observation'],
+  ['预检提示（未经 AI 确认）', 'precheck'],
+]
+const PRECHECK_CONFIRM_REASON = '程序预检发现的线索，未经 AI 核实，请人工确认'
 // 未对上 todo.check_items 的检查项在行键里使用的序号起点
 const UNMATCHED_CHECK_NO_BASE = 90
 const P0_TITLE_MAX = 60
@@ -61,6 +68,13 @@ function normalizeSeverity(severity: unknown): ChecklistSeverity {
 // 检查项名比对用的归一化：去掉空白、下划线与全部标点符号
 const normName = (value: unknown): string =>
   String(value ?? '').replace(/[\p{P}\p{S}\s_]+/gu, '')
+
+// 检查项名是不是提示性明细的约定名（全角 / 半角括号的差别按标点归一）
+function hintKindOf(checkItem: unknown): ChecklistHintKind | undefined {
+  const target = normName(checkItem)
+  if (!target) return undefined
+  return HINT_CHECK_ITEMS.find(([name]) => normName(name) === target)?.[1]
+}
 
 export function stripMd(value: unknown): string {
   let t = value === null || value === undefined ? '' : String(value)
@@ -168,16 +182,22 @@ function indexPacks(findings: ReviewResult[], todos: any[]): Pack[] {
 
 function baseRow(pack: Pack, finding: ReviewResult): Row {
   const code = ruleDocCode(pack.ruleName)
-  const severity = normalizeSeverity(finding?.severity)
+  const hint = pack.named ? hintKindOf(pack.ident) : undefined
+  let severity = normalizeSeverity(finding?.severity)
+  // 其他观察一律一般；预检提示不超过重要（代码只做定位，不下严重的结论）——同后端 hint_row
+  if (hint === 'observation') severity = 'minor'
+  else if (hint === 'precheck' && SEVERITY_RANK[severity] > SEVERITY_RANK.major) severity = 'major'
   return {
     key: '',
     seq: null,
     origin: 'check_item',
     severity,
     severity_inherited: false,
-    rejection_related: REJECTION_RULE_DOC_CODES.has(code),
+    // 提示行不计涉废标：一条带否决字样的线索不该把废标风险等级抬高
+    rejection_related: !hint && REJECTION_RULE_DOC_CODES.has(code),
     needs_confirmation: false,
     confirm_reason: null,
+    ...(hint ? { hint } : {}),
     title: '',
     problem: '',
     fix: '',
@@ -260,6 +280,7 @@ function finalize(items: Row[], degraded: string[]): ActionChecklist {
       rejection_related: out.filter((r) => r.group_primary && r.rejection_related).length,
       needs_confirmation: out.filter((r) => r.group_primary && r.needs_confirmation).length,
       grouped_duplicates: out.filter((r) => !r.group_primary).length,
+      hints: out.filter((r) => r.group_primary && r.hint).length,
     },
     items: out,
   }
@@ -285,7 +306,12 @@ export function buildCheckItemRows(findings: ReviewResult[], todos: any[]): Acti
         pages: page ? [page] : [],
         location_text: page ? `第 ${page} 页` : '',
       }
-      row.needs_confirmation = NEEDS_CONFIRMATION_RE.test(explanation)
+      if (row.hint === 'precheck') {
+        row.needs_confirmation = true
+        row.confirm_reason = PRECHECK_CONFIRM_REASON
+      } else {
+        row.needs_confirmation = NEEDS_CONFIRMATION_RE.test(explanation)
+      }
       items.push(row)
     }
   }
