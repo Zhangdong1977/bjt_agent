@@ -44,6 +44,7 @@ class TestRulesNeedImages:
 
     def test_all_text_rules_skip(self):
         assert rules_need_images(["A001 检查投标文件填写完整性.md", "A003 基本招标要求符合性检查.md"]) is False
+        assert rules_need_images(["A012 承诺与声明专项检查.md", "A013 语言与逻辑检查.md"]) is False
 
     def test_e001_is_not_skipped(self):
         assert rules_need_images(["A001 检查投标文件填写完整性.md", "E001 签字盖章检查.md"]) is True
@@ -70,7 +71,7 @@ class TestRulesNeedImages:
         [("A005", True), ("A006", True), ("A007", True), ("A009", True), ("B001", True),
          ("C002", True), ("D001", True), ("D002", True), ("D003", True), ("E001", True),
          ("A001", False), ("A002", False), ("A003", False), ("A004", False), ("A008", False),
-         ("A010", False), ("A011", False), ("C001", False)],
+         ("A010", False), ("A011", False), ("A012", False), ("A013", False), ("C001", False)],
     )
     def test_registered_table_values(self, prefix, expected):
         assert ia._RULE_PREFIX_NEEDS_IMAGES[prefix] is expected
