@@ -145,7 +145,8 @@ function sevStyle(sev: ChecklistSeverity) {
   return { color: m.color, background: m.bg }
 }
 
-// 评分表跳转过来：展开并滚动到对应行（同组次要行定位到其主行）
+// 评分表 / 要求覆盖对照表 / 补充提示跳转过来：清掉会把目标行藏起来的筛选，展开并滚动到对应行
+// （同组次要行定位到其主行）
 watch(
   () => props.highlightKey,
   (key) => {
@@ -154,6 +155,7 @@ watch(
     if (!target) return
     const primaryKey = target.group_primary ? target.key : (target.group_id ? findPrimaryKey(target.group_id) : target.key)
     if (!primaryKey) return
+    resetFilters() // 只看「补充提示」「待确认」或某个等级时，从别处定位过来的行会被筛掉
     const next = new Set(expanded.value)
     next.add(primaryKey)
     expanded.value = next
