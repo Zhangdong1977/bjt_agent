@@ -15,7 +15,7 @@ import io
 import logging
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -201,7 +201,9 @@ def build_review_pdf(
     """
     _ensure_font()
 
-    gen_at = generated_at or datetime.now()
+    # 裸的 datetime.now() 是服务器本地时间（北京时间），会被 _fmt_datetime 当成 UTC 再加 8 小时
+    # （页脚比实际导出时间快 8 小时）；取带时区的 UTC 当前时间
+    gen_at = generated_at or datetime.now(timezone.utc)
     buffer = io.BytesIO()
 
     page_w, page_h = A4
