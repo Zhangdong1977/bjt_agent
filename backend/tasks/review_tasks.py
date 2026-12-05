@@ -886,10 +886,10 @@ async def _emit_precheck_fallbacks(task_id: str, prechecks: list[dict] | None, s
                 db.add_all(rows)
                 await db.commit()
                 written = len(rows)
-        if written:
-            logger.info(f"[Precheck] {written} uncovered precheck hint rows written for task {task_id}")
     except Exception as e:  # noqa: BLE001 — 兜底行只是补充，不能影响任务收尾
         logger.warning(f"[Precheck] fallback emission failed for task {task_id}: {e}", exc_info=True)
+    # 写了 0 行也记一笔：有候选线索却一行兜底都没有时，靠这行才能分清「报告都覆盖到了」和「兜底没跑」
+    logger.info(f"[Precheck] {written} uncovered precheck hint rows written for task {task_id}")
     return written
 
 

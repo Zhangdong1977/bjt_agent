@@ -491,6 +491,53 @@ def test_pdf_marks_hint_rows_and_adds_hints_chapter():
     assert "不是查出来的问题" in body and "未经AI核实" in body
 
 
+def test_pdf_appendix_gives_hint_rows_a_readable_header_and_no_bookmark():
+    """附录里的提示性明细：卡片头写「其他观察 N：起头文字」，不占书签（十几条同名书签会把目录刷屏）；普通明细照旧."""
+    from backend.services.pdf_export import build_review_pdf
+
+    def raw(check_item, explanation, severity):
+        return {"check_item_name": check_item, "requirement_content": "—", "bid_content": None, "is_compliant": False,
+                "severity": severity, "explanation": explanation, "suggestion": "核对", "location_page": None, "location_line": None}
+
+    findings = [
+        raw("投标函检查", "投标函未加盖公章。", "critical"),
+        raw(OBSERVATION_CHECK_ITEM, "**第 12 页**一处错别字，「拟派王」应为「拟派往」，语句不通；另见第 13 页的目录页码缺失问题。", "minor"),
+        raw(OBSERVATION_CHECK_ITEM, "目录未编页码，保留了模板提示。", "minor"),
+    ]
+    overall = {
+        "schema_version": 2, "generated_at": "2026-12-05T00:00:00+00:00", "degraded": False,
+        "summary": {"category_count": 1, "check_item_count": 1, "risk_item_count": 1,
+                    "severity_dist": {"critical": 1, "major": 0, "minor": 0}, "failed_categories": []},
+        "rejection_risk": {"level": "高", "reason": "承诺书未加盖公章"},
+        "risk_sections": {"critical": [], "major": [], "minor": []},
+        "score_items": [], "hints": [],
+    }
+    pdf_bytes = build_review_pdf(
+        "附录项目", None, overall["summary"],
+        [{"label": "A004 投标函检查", "is_compliant": False, "non_compliant_count": 3, "findings": findings}],
+        overall_report=overall, checklist=[],
+    )
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    titles: list = []
+
+    def walk(items):
+        for it in items:
+            if isinstance(it, list):
+                walk(it)
+            else:
+                titles.append(it.title)
+
+    walk(reader.outline)
+    assert "检查项 1：投标函检查" in titles                      # 普通明细的书签照旧
+    assert not [t for t in titles if "其他观察" in t]            # 提示性明细不占书签
+    body = "".join("".join((p.extract_text() or "").split()) for p in reader.pages)
+    assert "其他观察2：第12页一处错别字，「拟派王」应为「拟派往」，语句不通…" in body    # 强调标记去掉了、超过 40 字取到句读
+    assert "其他观察3：目录未编页码，保留了模板提示。" in body
+    assert "检查项1：投标函检查|合规性：不合规（严重）" in body
+
+
 def test_pdf_without_hints_has_no_hints_chapter():
     from backend.services.pdf_export import build_review_pdf
 
