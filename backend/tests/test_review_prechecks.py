@@ -698,14 +698,19 @@ def test_emit_precheck_fallbacks_writes_uncovered_clauses_for_completed_rules(tm
     assert all(r.suggestion.startswith("请对照招标文件原文逐条核对该条款") for r in added)
 
 
-def test_emit_precheck_fallbacks_skips_failed_or_reportless_rules(tmp_path):
+def test_emit_precheck_fallbacks_skips_failed_or_reportless_rules(tmp_path, caplog):
+    import logging
+
     prechecks = [to_precheck(e) for e in _scan()]
     todos = [
-        _todo(A009_DOC, "failed", tmp_path / "review.md"),
+        _todo(A009_DOC, "failed", tmp_path / "report.md"),
         _todo(A009_DOC, "completed", tmp_path / "does-not-exist.md"),          # 没有报告文件
     ]
-    written, added = _emit_with_fake_session(todos, prechecks)
+    with caplog.at_level(logging.INFO, logger="backend.tasks.review_tasks"):
+        written, added = _emit_with_fake_session(todos, prechecks)
     assert written == 0 and added == []
+    # 一行都没写也要留日志：否则分不清「报告都覆盖到了」和「兜底没跑」
+    assert "[Precheck] 0 uncovered precheck hint rows written for task task-1" in caplog.text
 
 
 def test_emit_precheck_fallbacks_never_raises():

@@ -20,6 +20,8 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from backend.services.review_consolidation.common import hint_kind
+from backend.utils.review_report_md import OBSERVATION_CHECK_ITEM
 from backend.utils.time_utils import ensure_utc_aware
 
 from reportlab.lib import colors
@@ -948,6 +950,16 @@ def _score_table(score_table: dict, rows: list[dict], page_w: float, margin: flo
     return tbl
 
 
+def _lead_text(text: Any, limit: int = 40) -> str:
+    """提示性明细卡片头的起头文字：去掉 markdown 强调标记，取第一句，太长就截断."""
+    s = re.sub(r"[*`]+", "", str(text or ""))
+    s = re.sub(r"\s+", " ", s).strip(" #>|-\t")
+    if len(s) <= limit:
+        return s or "—"
+    cut = max(s.find(mark, 8, limit) for mark in "。；，,；:：")
+    return (s[:cut] if cut > 0 else s[:limit]) + "…"
+
+
 def _finding_card(
     finding: Any,
     idx: int,
@@ -970,20 +982,29 @@ def _finding_card(
     explanation = _get(finding, "explanation")
     suggestion = _get(finding, "suggestion")
 
-    compliance_text = "合规" if is_compliant else "不合规"
-    header = (
-        f"检查项 {_escape(idx)}：{_escape(check_item)}"
-        f"　|　合规性：{_escape(compliance_text)}"
-        + ("" if is_compliant else f"（{_severity_label(severity)}）")
-    )
-    if outline_level is not None:
-        header_para: Paragraph = OutlineParagraph(
-            header, value_style,
-            outline_title=f"检查项 {idx}：{check_item}",
-            outline_level=outline_level,
+    if hint_kind(check_item):
+        # 提示性明细（其他观察 / 预检提示）：卡片头写种类和这一条的起头文字，不占书签——
+        # 一个大类下常有十几条「其他观察」，每条一个同名书签会把目录刷屏（「补充提示」章另有汇总）
+        kind_label = "其他观察" if check_item == OBSERVATION_CHECK_ITEM else "预检提示"
+        header_para = Paragraph(
+            f"{kind_label} {idx}：{_escape(_lead_text(explanation or requirement or check_item))}",
+            value_style,
         )
     else:
-        header_para = Paragraph(header, value_style)
+        compliance_text = "合规" if is_compliant else "不合规"
+        header = (
+            f"检查项 {_escape(idx)}：{_escape(check_item)}"
+            f"　|　合规性：{_escape(compliance_text)}"
+            + ("" if is_compliant else f"（{_severity_label(severity)}）")
+        )
+        if outline_level is not None:
+            header_para = OutlineParagraph(
+                header, value_style,
+                outline_title=f"检查项 {idx}：{check_item}",
+                outline_level=outline_level,
+            )
+        else:
+            header_para = Paragraph(header, value_style)
 
     rows: list[list[Any]] = [[header_para]]
 
