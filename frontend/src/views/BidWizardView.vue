@@ -2162,6 +2162,15 @@ const awaitingWrite = ref<string[]>([]); // 逐章确认模式待写入队列（
 const writingNode = ref("");
 const writeError = ref("");
 const anchorLost = ref(false); // 插入锚点失效（书签被删/文档结构变化）→ 显示「重新定位插入点」
+// 2026-12-08 生产工单：任务取消/失败后没有任何入口再发起撰写（「开始撰写」只在从无任务时出现，
+// 失败/没轮到的章节也没有动作）——已结束的任务保留上下文，阶段 4 改回章节勾选树，默认只勾未生成的章节
+const repicking = ref(false);
+// 章节清单回填完成前不算「还有几章未生成」（否则刚进页面会先闪一下「重新撰写章节」）
+const sectionsReady = ref(false);
+/** 写入过 Word 的章节（节点级、跨任务）：章节重写后行状态回到「待写入」，但 Word 里的旧章还在——
+ * 「替换 Word 中本章」是否可用不能只看当前还有没有 written 行（只写过一章就重写它时 writtenCount 归零）。
+ * 「移除全部 AI 内容」与切换向导时清空。 */
+const writtenInWord = ref<Set<string>>(new Set());
 const taskRunning = computed(() =>
   Boolean(task.value && !["completed", "failed", "cancelled"].includes(task.value.status)),
 );
@@ -2221,9 +2230,10 @@ function upsertSection(meta: Partial<WizardSection> & { node_id: string }) {
       ...meta,
     } as WizardSection);
   }
+  if (meta.status === "written") writtenInWord.value.add(meta.node_id);
 }
 
-/** 章节行所属任务 id（审读任务上下文展示跨任务底座时，底座章指向源撰写任务——
+/** 章节行所属任务 id（跨任务底座章指向其源任务——
  * 取内容/标记 written/替换 Word 必须用行级 id，用当前任务 id 会 404）。 */
 function sectionTaskId(nodeId: string): string {
   const row = sections.value.find((item) => item.node_id === nodeId);
@@ -2233,6 +2243,17 @@ function sectionTaskId(nodeId: string): string {
 function specNodeIds(): string[] {
   return (wizard.value?.spec || []).map((node) => node.node_id);
 }
+
+/** 当前大纲里还没有生成内容的章节（跨任务口径：任一任务生成过即算有）——任务取消/失败、
+ * 个别章节失败、确认大纲后没勾选的章节都落在这里，「继续撰写」据此默认勾选。 */
+const unfinishedNodes = computed(() => {
+  const hasContent = new Set(
+    sections.value
+      .filter((item) => item.status === "generated" || item.status === "written")
+      .map((item) => item.node_id),
+  );
+  return specNodeIds().filter((id) => !hasContent.has(id));
+});
 
 // ---- 撰写页章节选择（决策 44）：真树 + 三态级联；「默认全选」显式物化全部 id（消灭"空集合=全选"隐式语义，09-09 缺陷 7 前科） ----
 
@@ -2433,9 +2454,19 @@ const reviewingNodes = ref<Set<string>>(new Set());
 function trackTask(next: WizardWritingTask) {
   stopTaskStream();
   stopTaskPoll();
+  // 单章任务（行级「生成 / 重生成」）：该章此前没有生成结果（失败 / 没轮到）的是首次生成，日志不说"重生成"——
+  // 须在清空章节清单之前判断
+  const singleNode =
+    next.continue_of && Array.isArray(next.selected_nodes) && next.selected_nodes.length === 1
+      ? next.selected_nodes[0]
+      : "";
+  const singleStatus = singleNode
+    ? sections.value.find((item) => item.node_id === singleNode)?.status
+    : undefined;
   taskId.value = next.id;
   task.value = next;
   sections.value = [];
+  repicking.value = false; // 续写 / 单章重生成的新任务：回到任务面板
   reviewingNodes.value = new Set();
   reviewFindingsExpanded.value = false;
   awaitingWrite.value = [];
@@ -2444,16 +2475,25 @@ function trackTask(next: WizardWritingTask) {
   writingNode.value = "";
   eventLog.value = [];
   const isReview = (next.summary as Record<string, unknown> | null)?.action === "review";
-  pushLog(
-    "info",
-    isReview
-      ? "AI 审读任务已提交——先逐章找问题，再自动修订重点章节"
-      : next.continue_of
+  // 只撰写了部分章节时不说「全文」（selected_nodes 为空 = 全选）
+  const selectedCount = Array.isArray(next.selected_nodes) ? next.selected_nodes.length : 0;
+  const scopeText = selectedCount && selectedCount < specNodeIds().length ? "所选章节" : "全文";
+  // trackTask 只在重开页面恢复时才会拿到**已结束**的任务（进行中的完成由 refreshTask 记）：
+  // 如实说上一轮的结果，不能再说"已提交"（2026-12-08 生产工单：取消的任务重开后日志写"撰写任务已提交"）
+  const restoredReview = String((next.summary as Record<string, unknown> | null)?.action || "").startsWith("review");
+  const submitText = isReview
+    ? "AI 审读任务已提交——先逐章找问题，再自动修订重点章节"
+    : next.continue_of
+      ? singleStatus === "generated" || singleStatus === "written"
         ? "单章重生成任务已提交"
-        : writeMode.value === "review"
-          ? "撰写任务已提交——全文生成后统一写入 Word（建议先「AI 审读优化全稿」再写入）"
-          : "撰写任务已提交",
-  );
+        : "单章生成任务已提交"
+      : writeMode.value === "review"
+        ? `撰写任务已提交——${scopeText}云端生成，完成后统一写入 Word（建议先「AI 审读优化全稿」再写入）`
+        : "撰写任务已提交";
+  if (next.status === "cancelled") pushLog("info", "上一轮撰写已取消");
+  else if (next.status === "failed") pushLog("error", next.error_message || "上一轮撰写失败");
+  else if (next.status === "completed") pushLog("info", restoredReview ? "上一轮审读已完成" : "上一轮撰写已完成");
+  else pushLog("info", submitText);
   void primeTaskSectionsThenListen(next.id);
   startTaskPoll();
 }
@@ -2461,11 +2501,14 @@ function trackTask(next: WizardWritingTask) {
 /** 先回填章节终态再开流：SSE 无 Last-Event-ID 会从 0 全量回放，已 written 章节必须先已知，
  * 幂等防护才能跳过（否则重开页面会把已写章节重复插入 Word）；顺带把已生成未写入章节
  * 入队补写（§4.3 断点续作：撰写中重开页面继续写入"已生成未写入"章节）。
- * 审读任务上下文（2026-11-19 用户反馈）：先拉跨任务全稿清单作**底座**（全目录展示，
- * 底座章 task_id 指向其源撰写任务），再叠加当前任务的修订章行（task_id=当前任务）。 */
+ * 章节清单 = 跨任务全稿底座 + 当前任务的行。底座 2026-11-19 为审读轮引入（全目录展示，底座章 task_id
+ * 指向其源撰写任务）；2026-12-08 起撰写轮同样先拉——续写 / 单章重生成后最新任务只含部分章节，
+ * 只看它会把其余章节连同它们的 Word 写入状态从目录里丢掉（59 章已写入显示成「已写入 0 / 1 章」，
+ * 「替换 Word 中本章」也跟着藏起来）。 */
 async function primeTaskSectionsThenListen(id: string) {
+  sectionsReady.value = false;
   try {
-    if (isReviewTask.value && wizard.value) {
+    if (wizard.value) {
       try {
         for (const row of await listLatestSections(wizard.value.id)) {
           const status = (["pending", "generating", "generated", "written", "failed"] as const).includes(
@@ -2494,6 +2537,8 @@ async function primeTaskSectionsThenListen(id: string) {
     }
   } catch {
     /* 回填失败：交由 5s 轮询与 SSE 回放补齐 */
+  } finally {
+    sectionsReady.value = true;
   }
   void listenTask(id);
 }
@@ -2598,7 +2643,7 @@ function handleTaskEvent(event: Record<string, unknown>) {
   } else if (type === "section_started") {
     const nodeId = String(event.node_id || "");
     // SSE 重放幂等：written 是终态，不被旧的 started 事件降级（否则紧随的 completed 防护会失效）
-    if (sections.value.some((item) => item.node_id === nodeId && item.status === "written")) return;
+    if (isWrittenForReplay(nodeId)) return;
     upsertSection({
       node_id: nodeId,
       title: String(event.title || event.node_id || ""),
@@ -2608,7 +2653,7 @@ function handleTaskEvent(event: Record<string, unknown>) {
   } else if (type === "section_completed") {
     const nodeId = String(event.node_id || "");
     // SSE 重放（刷新/HMR 重挂载后从头回放）幂等保护：已写入是终态，不降级、不重复写入
-    if (sections.value.some((item) => item.node_id === nodeId && item.status === "written")) return;
+    if (isWrittenForReplay(nodeId)) return;
     upsertSection({
       node_id: nodeId,
       title: String(event.title || ""),
@@ -2632,6 +2677,18 @@ function handleTaskEvent(event: Record<string, unknown>) {
   } else if (type === "error") {
     pushLog("error", String(event.message || "任务失败"));
   }
+}
+
+/**
+ * SSE 重放的 written 终态判定（section_started / section_completed 的幂等保护用）。
+ * 审读轮：任何已写入行都不降级（底座章被修订时保持「已写入」，修订结果由 revision_completed 覆盖）。
+ * 撰写轮：只认**当前任务**的 written 行——底座里其他任务已写入的章被重新撰写时，行要切到本任务，
+ * 否则新版内容不会出现在目录里，用户也就看不到「替换 Word 中本章」。
+ */
+function isWrittenForReplay(nodeId: string): boolean {
+  const row = sections.value.find((item) => item.node_id === nodeId);
+  if (!row || row.status !== "written") return false;
+  return isReviewTask.value || row.task_id === taskId.value;
 }
 
 function startTaskPoll() {
@@ -2745,6 +2802,67 @@ function onCancelTask() {
   });
 }
 
+/** 可重新选章续写：当前任务已结束、章节清单已回填。撰写轮始终提供（补写未完成的章节，或整批重写）；
+ * 审读轮只在仍有未生成章节时提供（它的目录是全稿底座，缺失的章节来自更早的撰写轮）。 */
+const canContinueWriting = computed(
+  () =>
+    Boolean(wizard.value && task.value) &&
+    sectionsReady.value &&
+    !taskRunning.value &&
+    (isReviewTask.value ? unfinishedNodes.value.length > 0 : true),
+);
+const continueWritingText = computed(() =>
+  unfinishedNodes.value.length ? `继续撰写（${unfinishedNodes.value.length} 章未生成）` : "重新撰写章节",
+);
+const repickHint = computed(() =>
+  unfinishedNodes.value.length
+    ? `已默认勾选 ${unfinishedNodes.value.length} 章尚未生成的章节（已生成的不重复撰写、不重复计费），可自行增减；不续写点「返回」。`
+    : "各章节均已生成。要重写请勾选章节，不重写点「返回」。",
+);
+const failedSectionCount = computed(() => sections.value.filter((item) => item.status === "failed").length);
+/** 已结束任务头部「还有几章没生成」的说明：按结束原因措辞，别把用户自己没勾的章节说成出了问题。 */
+const continueWritingHint = computed(() => {
+  if (isReviewTask.value || !unfinishedNodes.value.length) return "";
+  const count = unfinishedNodes.value.length;
+  const status = task.value?.status;
+  if (status === "cancelled") {
+    return `撰写已取消，还有 ${count} 章未生成——点「继续撰写」补写这些章节，或在下方目录对单章点「生成」。`;
+  }
+  if (status === "failed") {
+    return `撰写失败，还有 ${count} 章未生成——点「继续撰写」重新撰写，或在下方目录对单章点「生成」。`;
+  }
+  const failed = failedSectionCount.value;
+  return `大纲中还有 ${count} 章没有生成内容${failed ? `（其中 ${failed} 章上一轮生成失败）` : ""}——需要时点「继续撰写」，或在下方目录对单章点「生成」。`;
+});
+
+/** 「继续撰写」的默认勾选：只勾还没有生成内容的章节（已生成的不重复撰写、不重复计费）。
+ * 缺内容的父章节连带其全部子章节——父章只写章首导语的前提是子章同批（后端 chapter_intro_plan），
+ * 单补父章会走全量正文、与子章正文重复；再按「子孙全勾才勾父」同步祖先，与 togglePick 同口径。 */
+function defaultContinuePicks(): Set<string> {
+  const { descendants } = pickRelations.value;
+  const next = new Set<string>();
+  for (const id of unfinishedNodes.value) {
+    next.add(id);
+    for (const child of descendants.get(id) || []) next.add(child);
+  }
+  for (const id of specNodeIds()) {
+    const desc = descendants.get(id);
+    if (!desc?.length) continue;
+    if (desc.every((item) => next.has(item))) next.add(id);
+    else next.delete(id);
+  }
+  return next;
+}
+
+/** 任务已结束后重新选章：回到章节勾选树；已结束的任务上下文保留，不续写点「返回」即回到任务面板。
+ * 「开始撰写」走原流程（Word 当前光标处建锚点 + 新建一个撰写任务）。 */
+function onContinueWriting() {
+  if (!wizard.value || busy.value || !canContinueWriting.value) return;
+  selectedNodes.value = defaultContinuePicks();
+  pickCollapsed.value = new Set();
+  repicking.value = true;
+}
+
 const previewModal = reactive({
   open: false,
   nodeId: "",
@@ -2765,12 +2883,22 @@ async function previewSection(nodeId: string) {
   previewModal.open = true;
 }
 
+/** 行级「重生成」按钮文案：有生成结果的是重写；失败 / 没轮到的是首次生成。 */
+function regenerateLabel(section: WizardSection): string {
+  return section.status === "generated" || section.status === "written" ? "重生成" : "生成";
+}
+
 function onRegenerateSection(nodeId: string) {
   if (!taskId.value || taskRunning.value) return;
+  const rowStatus = sections.value.find((item) => item.node_id === nodeId)?.status;
+  // 没生成成功的章节（失败 / 取消时没轮到）没有"旧章"可替换，确认文案不说替换
+  const isFirstWrite = rowStatus !== "generated" && rowStatus !== "written";
   Modal.confirm({
-    title: "重新生成本章？",
-    content: "将以当前大纲重新生成该章（新计一次撰写费用），完成后需手动替换 Word 中的旧章。",
-    okText: "重新生成",
+    title: isFirstWrite ? "生成本章？" : "重新生成本章？",
+    content: isFirstWrite
+      ? "将以当前大纲生成该章（计一次撰写费用），完成后可写入 Word。"
+      : "将以当前大纲重新生成该章（新计一次撰写费用），完成后需手动替换 Word 中的旧章。",
+    okText: isFirstWrite ? "生成" : "重新生成",
     cancelText: "取消",
     onOk: () =>
       withBusy("writing", async () => {
@@ -2819,6 +2947,12 @@ async function replaceSectionInWord(nodeId: string) {
 
 const writtenCount = computed(() => sections.value.filter((item) => item.status === "written").length);
 const generatedCount = computed(() => sections.value.filter((item) => item.status === "generated").length);
+/** 待写入章节全部是「已写入过 Word 的重写版」（单章重生成后）：批量「写入 Word」只会在光标处再插一份，
+ * 更新文档应逐章「替换 Word 中本章」——批量按钮降为次要，不抢主按钮位。 */
+const pendingWriteAllRewritten = computed(() => {
+  const pending = sections.value.filter((item) => item.status === "generated");
+  return pending.length > 0 && pending.every((item) => writtenInWord.value.has(item.node_id));
+});
 /** 已写入 Word 的累计字数（真实计数代替时间预估）。 */
 const writtenWords = computed(() =>
   sections.value
@@ -3116,7 +3250,11 @@ const SECTION_STATUS_TEXT: Record<string, string> = {
 /** 审读任务上下文的章节行状态文案（2026-11-19 用户反馈：全目录展示时区分
  * 「正在审读的批/正在修订的章/已修订章」与底座章的原内容状态）。 */
 function sectionStatusText(section: { node_id: string; status: string; task_id?: string | null }): string {
-  if (!isReviewTask.value) return SECTION_STATUS_TEXT[section.status] || section.status;
+  if (!isReviewTask.value) {
+    // 任务已结束后不会再被处理的章节（取消 / 失败时没轮到）如实显示，不一直挂着「排队中」
+    if (!taskRunning.value && (section.status === "pending" || section.status === "generating")) return "未生成";
+    return SECTION_STATUS_TEXT[section.status] || section.status;
+  }
   if (section.status === "generating") return "修订中";
   if (section.task_id === taskId.value) {
     // 属于本审读任务的行 = 修订章（generated=已修订待替换进 Word；written=已修订并替换）
@@ -3165,6 +3303,7 @@ function onRemoveAllSections() {
           return;
         }
         await resetWrittenSections(wizard.value!.id);
+        writtenInWord.value = new Set(); // Word 里的 AI 章节已全部移除，不再有可替换的旧章
         await refreshTask();
         pushLog(
           "ok",
@@ -3263,6 +3402,9 @@ function resetLocalState() {
   taskId.value = "";
   task.value = null;
   sections.value = [];
+  sectionsReady.value = false;
+  repicking.value = false;
+  writtenInWord.value = new Set();
   eventLog.value = [];
   awaitingWrite.value = [];
   writingNode.value = "";
@@ -4285,13 +4427,14 @@ onUnmounted(() => {
       <!-- ==================================================== 阶段 4：逐章撰写 -->
       <section v-else class="stage-panel">
         <div class="card">
-          <template v-if="!task">
-            <h3>选择要撰写的章节</h3>
+          <template v-if="!task || repicking">
+            <h3>{{ repicking ? "继续撰写：选择要撰写的章节" : "选择要撰写的章节" }}</h3>
             <!-- 决策 44：真树 + 三态级联勾选；默认全选已显式物化，「清空」后不回填 -->
             <div class="pick-toolbar">
               <button type="button" class="link-btn" :disabled="Boolean(busy)" @click="selectAllPicks">全选</button>
               <button type="button" class="link-btn" :disabled="Boolean(busy)" @click="clearPicks">清空</button>
               <span class="hint" style="margin:0">已选 {{ selectedNodes.size }} / {{ (wizard.spec || []).length }} 章；勾选父章节会连带其全部子章节，半选表示只选了部分子章节。</span>
+              <button v-if="repicking" type="button" class="link-btn" style="margin-left:auto" :disabled="Boolean(busy)" @click="repicking = false">返回</button>
             </div>
             <div class="pick-tree" role="tree">
               <div v-for="row in pickRows" :key="row.id" class="pick-row" role="treeitem">
@@ -4318,6 +4461,7 @@ onUnmounted(() => {
               </div>
             </div>
             <!-- 2026-10-24 用户反馈：固定「审读后统一写入」，不再让用户选写入模式 -->
+            <p v-if="repicking" class="hint" style="margin:0 0 10px">{{ repickHint }}</p>
             <p class="hint" style="margin:0 0 10px">流程固定为「审读后统一写入」：全文云端生成 → 推荐先「AI 审读优化全稿」→ 再统一写入 Word。</p>
             <button type="button" class="primary" :disabled="Boolean(busy)" @click="onStartWriting">开始撰写</button>
             <p class="hint">点「开始撰写」会在 Word 当前光标处建立插入锚点——请先在 Word 中点击要开始插入的位置。</p>
@@ -4333,11 +4477,24 @@ onUnmounted(() => {
               <span v-else>已写入 {{ writtenCount }} / {{ sections.length }} 章<template v-if="writtenWords"> · {{ writtenWords.toLocaleString() }} 字</template></span>
               <span v-if="taskRunning" class="hint" style="margin:0">{{ writeMode === "review" ? "全文生成中，完成后统一写入 Word；可离开此页，重新进入会自动恢复进度" : "撰写与写入在后台进行，可离开此页；重新进入会自动恢复进度" }}</span>
               <button v-if="taskRunning" type="button" class="ghost" :disabled="Boolean(busy)" @click="onCancelTask">取消撰写</button>
+              <!-- 2026-12-08 生产工单：任务取消/失败后没有任何入口再发起撰写——已结束的任务可「继续撰写」回到章节勾选
+                   （默认只勾未生成的章节，新建一个撰写任务）；还没拿到任何生成结果时它是唯一的主操作，给主按钮 -->
+              <button
+                v-if="canContinueWriting"
+                type="button"
+                :class="(generatedCount || writtenCount) ? 'ghost' : 'primary'"
+                :disabled="Boolean(busy)"
+                title="回到章节勾选，默认只勾选尚未生成的章节（已生成的不重复撰写）；将新建一个撰写任务，按实际用量计费"
+                @click="onContinueWriting"
+              >{{ continueWritingText }}</button>
             </div>
+            <p v-if="canContinueWriting && continueWritingHint" class="hint continue-hint" style="margin:0 0 6px">{{ continueWritingHint }}</p>
             <!-- 审读后统一写入（2026-10-24 默认）：完成后先引导 AI 审读，再统一写入；
-                 一轮封顶后（isReviewTask）改提示直接写入修订版 -->
+                 一轮封顶后（isReviewTask）改提示直接写入修订版。
+                 「全文已生成」只在任务确实完成、且没有生成失败的章节时说——取消 / 失败 / 有章节没生成时
+                 由上方「继续撰写」的说明接手（2026-12-08） -->
             <p
-              v-if="!taskRunning && writeMode === 'review' && generatedCount > 0 && writtenCount === 0 && !isReviewTask"
+              v-if="!taskRunning && task.status === 'completed' && !failedSectionCount && writeMode === 'review' && generatedCount > 0 && writtenCount === 0 && !isReviewTask"
               class="hint"
               style="margin:0 0 6px"
             >全文已生成。推荐先「AI 审读优化全稿」找出问题并自动修订重点章节，再点「写入 Word」统一输出；着急成稿也可直接写入。</p>
@@ -4363,9 +4520,11 @@ onUnmounted(() => {
                 <button
                   v-if="generatedCount > 0"
                   type="button"
-                  :class="canStartReview && writtenCount === 0 ? 'ghost' : 'primary'"
+                  :class="(canStartReview && writtenCount === 0) || pendingWriteAllRewritten ? 'ghost' : 'primary'"
                   :disabled="Boolean(busy)"
-                  title="把已生成的全部章节统一写入当前 Word 文档（不调用 AI、不计费）"
+                  :title="pendingWriteAllRewritten
+                    ? '这些章节在 Word 里已有旧版：批量写入会在当前光标处再插入一份，更新文档请在下方目录逐章点「替换 Word 中本章」'
+                    : '把已生成的全部章节统一写入当前 Word 文档（不调用 AI、不计费）'"
                   @click="onRewriteAllSections"
                 >{{ writtenCount > 0 ? "重新写入 Word" : "写入 Word" }}（{{ generatedCount }} 章待写入）</button>
               </div>
@@ -4518,14 +4677,13 @@ onUnmounted(() => {
                   @click="writeSection(section.node_id)"
                 >写入 Word</button>
                 <button type="button" class="link-btn" @click="previewSection(section.node_id)">预览</button>
+                <!-- 任务结束后即可重生成（后端只要求任务终态 + 章节在当前大纲内）：失败、取消时没轮到的章节同样放行——
+                     此前只给有生成结果的章，失败的章没有任何动作（2026-12-08 生产工单） -->
+                <button v-if="!taskRunning" type="button" class="link-btn" @click="onRegenerateSection(section.node_id)">{{ regenerateLabel(section) }}</button>
+                <!-- 「替换 Word 中本章」：本章写入过 Word（writtenInWord，节点级）或全稿已有写入章时给——
+                     重写某章后该行不再是 written，只看 writtenCount 会把按钮藏起来、用户只能再插一份 -->
                 <button
-                  v-if="!taskRunning && (section.status === 'written' || section.status === 'generated')"
-                  type="button"
-                  class="link-btn"
-                  @click="onRegenerateSection(section.node_id)"
-                >重生成</button>
-                <button
-                  v-if="!taskRunning && section.status === 'generated' && (writtenCount > 0 || isReviewTask)"
+                  v-if="!taskRunning && section.status === 'generated' && (writtenCount > 0 || writtenInWord.has(section.node_id) || isReviewTask)"
                   type="button"
                   class="link-btn"
                   @click="replaceSectionInWord(section.node_id)"
