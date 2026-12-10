@@ -2686,21 +2686,83 @@ def word_target_bounds(options: dict[str, Any] | None) -> tuple[int, int] | None
     return low, high
 
 
-def word_target_check(target: int, actual: int) -> dict[str, str] | None:
-    """全稿字数核对条目：成稿不足用户字数要求 80%（允许区间下限）时给一条全稿级提示，否则为 None。"""
+def word_target_check(
+    target: int, actual: int, *, unwritten: int = 0, continued: int = 0
+) -> dict[str, str] | None:
+    """全稿字数核对条目：成稿不足用户字数要求 80%（允许区间下限）时给一条全稿级提示，否则为 None。
+
+    unwritten=大纲里还没有成稿的章数（整份撰写有章节失败时才不为 0），continued=本次撰写
+    自动续写过的正文小节数——为 0 时不提续写（旧稿、或各章都写够了自己的预算）。
+    """
     target, actual = int(target or 0), int(actual or 0)
     if target <= 0 or actual >= target * (1 - GENERATION_WORD_COUNT_TOLERANCE):
         return None
+    unwritten = max(0, int(unwritten or 0))
+    detail = "全稿约 %s%s，为字数要求（约 %s）的 %d%%。" % (
+        _format_words(actual),
+        "（其中 %d 章未生成）" % unwritten if unwritten else "",
+        _format_words(target),
+        round(actual * 100 / target),
+    )
+    if continued:
+        detail += "篇幅不足的正文小节撰写时已自动续写；"
     return {
         "severity": "warning",
         "node_id": "",
         "type": "word_target_short",
-        "detail": (
-            "全稿约 %s，为字数要求（约 %s）的 %d%%。篇幅不足的正文小节撰写时已自动续写；"
-            "仍需补充可在目录中对相关章节单章重生成，或调低字数要求后重新生成大纲"
-            % (_format_words(actual), _format_words(target), round(actual * 100 / target))
-        ),
+        "detail": detail + "仍需补充可在目录中对相关章节单章重生成，或调低字数要求后重新生成大纲",
     }
+
+
+def whole_draft_length(
+    *,
+    target: int,
+    spec: list[dict[str, Any]],
+    done: list[dict[str, Any]],
+    earlier_words: dict[str, int] | None,
+    whole_scope: bool,
+) -> tuple[dict[str, Any], dict[str, str] | None]:
+    """全稿篇幅（跨任务口径）与全稿字数核对条目，返回 (summary["length"], 条目或 None)。
+
+    全稿 = 大纲每个章节的最新一版：本次写成的章节用成稿字数（续写、自动修复之后的数），
+    其余章节用此前任务最新一版的字数，没有成稿的章节按 0 计。此前任务的字数读不到
+    （earlier_words=None）时只认本次写成的章节。
+
+    核对条目只在「全稿写齐」或「本次就是整份撰写」时给。只写了几章、其余章节还没写
+    （分批撰写）时全稿字数不是定局，等写齐的那次任务再核对——不能拿这一次的字数去比
+    全稿的字数要求（2026-12-10 上线后首个单章重生成任务实发：全稿 19.5 万字，只重写了
+    其中 1 章 1461 字，报「全稿约 1461 字，为要求的 0%」）。
+    """
+    target = int(target or 0)
+    fresh = {str(item.get("node_id") or ""): int(item.get("word_count") or 0) for item in done}
+    earlier = earlier_words or {}
+    total = covered = 0
+    for node in spec:
+        node_id = str(node.get("node_id") or "")
+        if node_id in fresh:
+            words = fresh[node_id]
+        elif node_id in earlier:
+            words = earlier[node_id]
+        else:
+            continue
+        total += max(0, words)
+        covered += 1
+    continued = [item for item in done if item.get("continued")]
+    length: dict[str, Any] = {
+        "word_target": target,
+        "word_count": total,
+        "task_word_count": sum(max(0, words) for words in fresh.values()),
+        "ratio": round(total / target, 3) if target else None,
+        "covered_nodes": covered,
+        "outline_nodes": len(spec),
+        "continued_nodes": [str(item.get("node_id")) for item in continued],
+        "continued_from_words": sum(int(item.get("first_draft_words") or 0) for item in continued),
+    }
+    unwritten = max(0, len(spec) - covered)
+    check = None
+    if not unwritten or whole_scope:
+        check = word_target_check(target, total, unwritten=unwritten, continued=len(continued))
+    return length, check
 
 
 def _format_words(value: int) -> str:
@@ -4409,6 +4471,27 @@ class BidWizardWriteAgent:
                 )
         return ordered
 
+    async def _latest_words_of_earlier_tasks(self, wizard_id: str) -> dict[str, int]:
+        """此前任务里每个章节最新一版的字数（全稿字数核对用）。读取口径同 _load_prev_sections：
+        同一章节多行取最新任务的已生成行；本任务的行不算——本次写成的章节以 done 的成稿字数为准。"""
+        async with self.session_factory() as db:
+            rows = (
+                await db.execute(
+                    select(BidWizardSection.node_id, BidWizardSection.word_count)
+                    .join(BidWritingTask, BidWritingTask.id == BidWizardSection.task_id)
+                    .where(
+                        BidWritingTask.wizard_id == wizard_id,
+                        BidWritingTask.id != self.task_id,
+                        BidWizardSection.status.in_(("written", "generated")),
+                    )
+                    .order_by(BidWritingTask.created_at.desc())
+                )
+            ).all()
+        latest: dict[str, int] = {}
+        for node_id, word_count in rows:  # 最新任务先到先得
+            latest.setdefault(str(node_id), int(word_count or 0))
+        return latest
+
     async def _generate_section(
         self,
         node: dict[str, Any],
@@ -4699,16 +4782,21 @@ class BidWizardWriteAgent:
         # 3 条提示——此前只有逐章「不足规划一半」的提示，没有一条对照用户字数要求的全稿核对）
         bounds = word_target_bounds(generation_options)
         if bounds is not None:
-            continued = [item for item in done if item.get("continued")]
-            target = int(generation_options.get("word_count") or 0)
-            summary["length"] = {
-                "word_target": target,
-                "word_count": int(summary["word_count"]),
-                "ratio": round(summary["word_count"] / target, 3) if target else None,
-                "continued_nodes": [str(item.get("node_id")) for item in continued],
-                "continued_from_words": sum(int(item.get("first_draft_words") or 0) for item in continued),
-            }
-            target_check = word_target_check(target, summary["word_count"])
+            # 全稿按跨任务口径算：单章重生成 / 继续撰写只写了一部分章节，拿本任务的字数去比
+            # 全稿的字数要求会误报（2026-12-10 上线后首个单章重生成任务实发，见 whole_draft_length）
+            try:
+                earlier_words = await self._latest_words_of_earlier_tasks(wizard.id)
+            except Exception:
+                logger.exception("bid-wizard earlier section words load failed: task=%s", self.task_id)
+                earlier_words = None
+            summary["length"], target_check = whole_draft_length(
+                target=int(generation_options.get("word_count") or 0),
+                spec=spec,
+                done=done,
+                earlier_words=earlier_words,
+                whole_scope=not selected
+                or all(str(node.get("node_id")) in selected for node in spec),
+            )
             if target_check is not None:
                 # 全稿级条目排在 error 之后、其余提示之前，保证不被逐章提示挤掉
                 errors = [item for item in checks if str(item.get("severity")) == "error"]

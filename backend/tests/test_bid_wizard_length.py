@@ -11,7 +11,9 @@
   - generate_spec 的接线：不足时对账、有余量时重排一次、重排结果不劣才采纳
 """
 
+import asyncio
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -214,6 +216,288 @@ def test_word_target_check_only_below_tolerance():
     item = wiz.word_target_check(100_000, 62_400)
     assert item["type"] == "word_target_short" and item["severity"] == "warning" and item["node_id"] == ""
     assert "62%" in item["detail"] and "10 万字" in item["detail"]
+    assert "未生成" not in item["detail"] and "已自动续写" not in item["detail"]
+
+
+# ---------------------------------------------------------------- 全稿字数核对（跨任务口径）
+# 2026-12-10 上线后首个单章重生成任务实发：向导全稿 19.5 万字（要求 80 万），只重写了其中
+# 1 章 1461 字，终态机检拿这 1 章去比全稿要求，报「全稿约 1461 字，为字数要求的 0%」。
+
+
+def _outline_nodes(*node_ids: str) -> list[dict]:
+    return [{"node_id": node_id, "title": "章 " + node_id, "level": 1} for node_id in node_ids]
+
+
+def _written(*pairs: tuple[str, int]) -> list[dict]:
+    return [{"node_id": node_id, "word_count": words} for node_id, words in pairs]
+
+
+def test_whole_draft_length_counts_untouched_chapters_from_earlier_tasks():
+    length, check = wiz.whole_draft_length(
+        target=800_000,
+        spec=_outline_nodes("1", "2", "2.1.2"),
+        done=_written(("2.1.2", 1_461)),
+        earlier_words={"1": 100_000, "2": 90_000, "2.1.2": 1_435},
+        whole_scope=False,
+    )
+    assert length["word_count"] == 191_461  # 没动的章用此前最新一版，重写的那章用成稿字数
+    assert length["task_word_count"] == 1_461
+    assert length["ratio"] == round(191_461 / 800_000, 3)
+    assert (length["covered_nodes"], length["outline_nodes"]) == (3, 3)
+    assert check is not None and check["type"] == "word_target_short"
+    assert "19.1 万字" in check["detail"] and "24%" in check["detail"]
+
+
+def test_whole_draft_length_no_warning_when_whole_draft_meets_target():
+    # 继续撰写补齐剩下的章：整份稿子够数，不能只拿这次补写的几章去比全稿要求
+    length, check = wiz.whole_draft_length(
+        target=100_000,
+        spec=_outline_nodes("1", "2", "3"),
+        done=_written(("2", 3_000), ("3", 2_000)),
+        earlier_words={"1": 90_000},
+        whole_scope=False,
+    )
+    assert length["word_count"] == 95_000 and check is None
+
+
+def test_whole_draft_length_waits_until_the_draft_is_complete():
+    # 分批撰写：只写了 1 章、其余还没写——全稿字数不是定局，不出「篇幅不足」
+    length, check = wiz.whole_draft_length(
+        target=100_000,
+        spec=_outline_nodes("1", "2", "3"),
+        done=_written(("1", 2_000)),
+        earlier_words={},
+        whole_scope=False,
+    )
+    assert (length["covered_nodes"], length["outline_nodes"]) == (1, 3) and check is None
+    # 写齐的那次任务（哪怕只补了最后两章）给出全稿结论
+    length, check = wiz.whole_draft_length(
+        target=100_000,
+        spec=_outline_nodes("1", "2", "3"),
+        done=_written(("2", 3_000), ("3", 2_000)),
+        earlier_words={"1": 2_000},
+        whole_scope=False,
+    )
+    assert length["word_count"] == 7_000 and check is not None and "7%" in check["detail"]
+
+
+def test_whole_scope_task_is_judged_even_with_failed_chapters():
+    # 整份撰写里有章节失败：失败的章按 0 计照样核对，并写明有几章未生成；没续写过就不提续写
+    length, check = wiz.whole_draft_length(
+        target=100_000,
+        spec=_outline_nodes("1", "2", "3"),
+        done=_written(("1", 30_000), ("2", 30_000)),
+        earlier_words={},
+        whole_scope=True,
+    )
+    assert length["word_count"] == 60_000
+    assert length["outline_nodes"] - length["covered_nodes"] == 1
+    assert check is not None and "60%" in check["detail"] and "（其中 1 章未生成）" in check["detail"]
+    assert "已自动续写" not in check["detail"]
+
+
+def test_whole_draft_length_without_earlier_words_judges_only_this_task():
+    # 此前任务的字数读不到：只认本次写成的章；只写了一部分时不下全稿结论
+    spec = _outline_nodes("1", "2")
+    length, check = wiz.whole_draft_length(
+        target=100_000, spec=spec, done=_written(("1", 50_000)), earlier_words=None, whole_scope=False
+    )
+    assert check is None and length["word_count"] == 50_000
+    length, check = wiz.whole_draft_length(
+        target=100_000,
+        spec=spec,
+        done=_written(("1", 50_000), ("2", 30_000)),
+        earlier_words=None,
+        whole_scope=False,
+    )
+    assert length["word_count"] == 80_000 and check is None  # 正好到允许区间下限
+
+
+def test_whole_draft_length_keeps_continuation_facts():
+    done = [{"node_id": "1", "word_count": 9_000, "continued": True, "first_draft_words": 5_000}]
+    length, check = wiz.whole_draft_length(
+        target=100_000, spec=_outline_nodes("1"), done=done, earlier_words={}, whole_scope=True
+    )
+    assert length["continued_nodes"] == ["1"] and length["continued_from_words"] == 5_000
+    assert check is not None and "已自动续写" in check["detail"]
+
+
+def test_whole_draft_length_invariants_on_random_shapes():
+    """随机形状：本次写成的章一定计入、此前版本至多补齐其余章；条目只在写齐或整份撰写时、且不足 80% 时给。"""
+    rng = random.Random(20261210)
+    for _ in range(400):
+        node_ids = [f"n{i}" for i in range(rng.randint(1, 8))]
+        written = rng.sample(node_ids, rng.randint(1, len(node_ids)))
+        done = _written(*[(node, rng.randint(0, 5_000)) for node in written])
+        earlier = {
+            node: rng.randint(0, 5_000) for node in rng.sample(node_ids, rng.randint(0, len(node_ids)))
+        }
+        whole_scope = len(written) == len(node_ids) or rng.random() < 0.3
+        target = rng.choice([100_000, 20_000, 0])
+        length, check = wiz.whole_draft_length(
+            target=target, spec=_outline_nodes(*node_ids), done=done, earlier_words=earlier, whole_scope=whole_scope
+        )
+        task_words = sum(item["word_count"] for item in done)
+        covered = len(set(written) | (set(earlier) & set(node_ids)))
+        assert (length["covered_nodes"], length["outline_nodes"]) == (covered, len(node_ids))
+        assert length["task_word_count"] == task_words
+        assert task_words <= length["word_count"] <= task_words + sum(
+            words for node, words in earlier.items() if node not in written
+        )
+        should_check = bool(target) and (covered == len(node_ids) or whole_scope)
+        short = bool(target) and length["word_count"] < target * (1 - wiz.GENERATION_WORD_COUNT_TOLERANCE)
+        assert (check is not None) == (should_check and short)
+        if check is not None:
+            assert check["severity"] == "warning" and check["node_id"] == ""
+
+
+class _Rows:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def all(self):
+        return list(self._rows)
+
+
+class _Db:
+    def __init__(self, rows):
+        self.rows = rows
+        self.statements = []
+
+    async def execute(self, statement):
+        self.statements.append(statement)
+        return _Rows(self.rows)
+
+
+class _SessionFactory:
+    def __init__(self, db):
+        self.db = db
+
+    def __call__(self):
+        factory = self
+
+        class _Context:
+            async def __aenter__(self):
+                return factory.db
+
+            async def __aexit__(self, *_args):
+                return False
+
+        return _Context()
+
+
+def test_latest_words_of_earlier_tasks_keeps_newest_generated_row_per_node(monkeypatch, tmp_path):
+    monkeypatch.setattr(wiz, "WizardLLM", lambda **kwargs: object())
+    # 行按任务创建时间倒序到达：同一章多行取第一行（最新任务）；字数缺失按 0
+    rows = [("2.1.2", 1_435), ("1", 100_000), ("2.1.2", 900), ("3", None)]
+    agent = wiz.BidWizardWriteAgent(
+        task_id="t-length", workspace_dir=tmp_path, session_factory=_SessionFactory(_Db(rows))
+    )
+
+    import asyncio
+
+    words = asyncio.run(agent._latest_words_of_earlier_tasks("w-1"))
+    assert words == {"2.1.2": 1_435, "1": 100_000, "3": 0}
+    # 查询范围：同一向导、排除本任务、只取已生成的行、最新任务在前
+    statement = agent.session_factory.db.statements[0]
+    text = str(statement.compile(compile_kwargs={"literal_binds": True})).replace("\n", " ")
+    assert "bid_writing_tasks.wizard_id = 'w-1'" in text
+    assert "bid_writing_tasks.id != 't-length'" in text
+    assert "bid_writing_tasks.id = bid_wizard_sections.task_id" in text
+    assert "bid_wizard_sections.status IN ('written', 'generated')" in text
+    assert "ORDER BY bid_writing_tasks.created_at DESC" in text
+
+
+def _async(value):
+    async def _return(*args, **kwargs):
+        return value
+
+    return _return
+
+
+_EARLIER_DRAFT = {"1": 100_000, "2": 90_000, "2.1.2": 1_435}  # 此前整份撰写留下的三章
+
+
+def _write_agent(monkeypatch, tmp_path, *, selected, earlier_words=_EARLIER_DRAFT, earlier_load_fails=False):
+    """打桩撰写任务：真跑 run()（汇总与全稿字数核对的接线），素材、机检、章节生成换成固定结果。"""
+    monkeypatch.setattr(wiz, "WizardLLM", lambda **kwargs: object())
+    monkeypatch.setattr(wiz, "load_material_index_texts", _async([]))
+    monkeypatch.setattr(wiz, "select_chunks_for_sections", _async({}))
+    agent = wiz.BidWizardWriteAgent(task_id="t-length", workspace_dir=tmp_path, session_factory=None)
+    agent._load_context = _async(
+        {
+            "task": SimpleNamespace(),
+            "wizard": SimpleNamespace(id="wizard-length"),
+            "selected": set(selected),
+            "spec": _outline_nodes(*_EARLIER_DRAFT),
+            "analysis": {},
+            "requirements": {"generation_options": {"word_count": 800_000, "outline_depth": 4}},
+        }
+    )
+    agent._ensure_section_rows = _async(None)
+    agent._load_prev_sections = _async([])
+    if earlier_load_fails:
+
+        async def _boom(_wizard_id):
+            raise RuntimeError("db down")
+
+        agent._latest_words_of_earlier_tasks = _boom
+    else:
+        agent._latest_words_of_earlier_tasks = _async(dict(earlier_words))
+
+    async def _generate(node, **kwargs):
+        return {"node_id": node["node_id"], "title": node["title"], "word_count": 1_461, "content": "正文。"}
+
+    agent._generate_section = _generate
+
+    class _Fixer:
+        def __init__(self, **kwargs):
+            pass
+
+        async def auto_fix_machine_errors(self, **kwargs):
+            return kwargs["sections"], [], {}
+
+    monkeypatch.setattr(wiz, "BidWizardReviewAgent", _Fixer)
+    return agent
+
+
+def _target_entries(summary):
+    return [item for item in summary["doc_checks"] if item["type"] == "word_target_short"]
+
+
+def test_write_task_summary_judges_the_whole_draft_not_just_this_task(monkeypatch, tmp_path):
+    # 单章重生成：任务字数照旧只算本次写成的章，全稿核对按跨任务口径
+    agent = _write_agent(monkeypatch, tmp_path, selected=["2.1.2"])
+    summary = asyncio.run(agent.run())
+    assert summary["word_count"] == 1_461
+    assert summary["length"]["word_count"] == 191_461
+    assert summary["length"]["task_word_count"] == 1_461
+    [entry] = _target_entries(summary)
+    assert "19.1 万字" in entry["detail"] and "1461 字" not in entry["detail"]
+
+
+def test_write_task_summary_stays_silent_when_earlier_words_cannot_be_read(monkeypatch, tmp_path):
+    agent = _write_agent(monkeypatch, tmp_path, selected=["2.1.2"], earlier_load_fails=True)
+    summary = asyncio.run(agent.run())
+    assert summary["length"]["word_count"] == 1_461
+    assert _target_entries(summary) == []
+
+
+def test_write_task_whole_scope_with_a_failed_chapter_still_judged(monkeypatch, tmp_path):
+    agent = _write_agent(monkeypatch, tmp_path, selected=[], earlier_words={})
+    agent._mark_section_failed = _async(None)
+    real_generate = agent._generate_section
+
+    async def _fail_one(node, **kwargs):
+        if node["node_id"] == "2":
+            raise RuntimeError("生成失败")
+        return await real_generate(node, **kwargs)
+
+    agent._generate_section = _fail_one
+    summary = asyncio.run(agent.run())
+    assert summary["section_failed"] == 1 and summary["length"]["outline_nodes"] == 3
+    [entry] = _target_entries(summary)
+    assert "（其中 1 章未生成）" in entry["detail"]
 
 
 # ---------------------------------------------------------------- 撰写续写
