@@ -409,7 +409,9 @@ def test_celery_routes_wizard_tasks():
     assert routes["backend.tasks.bid_wizard_tasks.run_bid_wizard_index"] == {"queue": "generation"}
     assert routes["backend.tasks.bid_wizard_tasks.run_bid_wizard_write"] == {"queue": "generation"}
     annotations = celery_app.conf.task_annotations
-    assert annotations["backend.tasks.bid_wizard_tasks.run_bid_wizard_write"]["time_limit"] == 7200
+    # worker 侧 asyncio 时限随章数伸缩，最多按 500 章取 85800s；Celery 的 soft/hard 只是兜底，须留出梯度
+    write_limits = annotations["backend.tasks.bid_wizard_tasks.run_bid_wizard_write"]
+    assert write_limits["time_limit"] == 86400 and write_limits["soft_time_limit"] == 86100
 
 
 # ------------------------------------------------------------------ API 层：向导生命周期回归
@@ -1662,7 +1664,9 @@ def test_normalize_generation_options_bounds_and_defaults():
         "fig_mode": "bidfig",
         "outline_depth": 4,
     }
-    assert normalize_generation_options({"word_count": 2_000_000})["word_count"] is None
+    # 2026-12-09 字数上限自 100 万放到 500 万：300 万字照常收下，超过 500 万才算越界
+    assert normalize_generation_options({"word_count": 3_000_000})["word_count"] == 3_000_000
+    assert normalize_generation_options({"word_count": 6_000_000})["word_count"] is None
     assert normalize_generation_options({"word_count": True})["word_count"] is None
     # fig_mode（23 号 O8）：2026-10-24 废弃 mermaid——合法值透传，非法值/存量 mermaid 一律归一 bidfig
     assert normalize_generation_options({"fig_mode": "bidfig"})["fig_mode"] == "bidfig"
@@ -2289,7 +2293,7 @@ class TestGenerationOptionsApi:
         for options in (
             {"parts": [], "word_count": 50000},
             {"parts": ["technical"], "word_count": 999},
-            {"parts": ["technical"], "word_count": 1_000_001},
+            {"parts": ["technical"], "word_count": 5_000_001},  # 字数上限 500 万（2026-12-09 自 100 万放开）
             {"parts": ["marketing"], "word_count": 50000},
         ):
             response = await client.put(
@@ -2523,11 +2527,15 @@ class TestGenerationOptionsApi:
 
         chapters = bid_draft_agent.OUTLINE_MAX_NODES // 3  # 满额大纲：一级章各带两个二级小节
         last = chapters - 1
+        # 上限不是 3 的倍数时，多出来的名额给第 0 章加小节（不产生独生章节）
+        pad = bid_draft_agent.OUTLINE_MAX_NODES - chapters * 3
 
         def wide_outline(prefix):
             outline = []
             for index in range(chapters):
                 outline += [node(f"{prefix}{index}", 1, "章摘要"), node(f"{prefix}{index}甲", 2), node(f"{prefix}{index}乙", 2)]
+                for name in "丙丁"[:pad] if index == 0 else "":
+                    outline.append(node(f"{prefix}{index}{name}", 2))
             return outline + [
                 node("维保期承诺", 1, "延长维保期，响应得分点：维保期承诺"),
                 node("响应文件制作", 1, "目录与索引编排，响应得分点：响应文件制作"),

@@ -61,6 +61,10 @@ import {
   SPEC_TEXT_COUNT_MAX,
   SPEC_TEXT_COUNT_MIN,
   SPEC_TITLE_MAX_CHARS,
+  introPlanWords,
+  maxWritableWords,
+  plannedWords,
+  writablePlanWords,
   type GenerationOptions,
   type GenerationPart,
   type CapabilityStance,
@@ -1060,6 +1064,17 @@ const genWordCountError = computed(() => {
   return "";
 });
 
+/** 大字数要求的可行性提示（2026-12-09 生产复盘：要求 100 万字只写出 22%，事前没有任何提示）：
+ * 按目录层数估算一次生成最多能写多少字，超出时提示但不拦截。 */
+const genWordMaxHint = computed(() => {
+  const value = genOptions.word_count;
+  if (value == null || genWordCountError.value) return "";
+  const depth = genOptions.outline_depth ?? OUTLINE_DEPTH_DEFAULT;
+  const max = maxWritableWords(depth);
+  if (value <= max) return "";
+  return `按 ${depth} 级目录估算，一次生成最多约能写 ${formatWordCount(max)}；${formatWordCount(value)} 的要求预计只能写足一部分。如需完整篇幅，可以减少目录层数，或分多个项目分别生成。`;
+});
+
 const genOptionsPayload = computed<GenerationOptions>(() => ({
   parts: [...genOptions.parts],
   word_count: genOptions.word_count,
@@ -1792,17 +1807,35 @@ const canConfirmSpec = computed(() =>
   Boolean(specNodes.value.length && !wizard.value?.spec_stale),
 );
 
-/** 单章规划字数 = 段落数 × 每段字数（与 Spec/章节 prompt 的篇幅口径一致）。 */
-function plannedWords(node: WizardSpecNode): number {
-  return Math.max(1, node.article_count || 1) * (node.text_count || 0);
-}
-
-const specTotalWords = computed(() =>
-  specNodes.value.reduce((sum, node) => sum + plannedWords(node), 0),
-);
+/** 大纲的可写篇幅（2026-12-09 生产复盘：父章节只写章首导语，按导语上限计；此前把它们的完整预算也
+ * 算进去，工具栏显示的规划字数比能写出来的多两到四成）。口径与后端 writable_plan_words 一致。 */
+const specTotalWords = computed(() => writablePlanWords(specNodes.value));
 
 // 生成要求在大纲阶段的读法（决策 40/41）：字数目标只做对齐提示不硬拦；不配图时隐藏图表编辑入口
 const specWordTarget = computed(() => savedGenerationOptions()?.word_count ?? null);
+/** 可写篇幅偏离字数要求 ±20% 时的提示（不硬拦）：返回偏离比例，在区间内为 null。 */
+const specWordOffTarget = computed(() => {
+  const target = specWordTarget.value;
+  const planned = specTotalWords.value;
+  if (!target || !planned) return null;
+  const ratio = planned / target;
+  return ratio < 0.8 || ratio > 1.2 ? ratio : null;
+});
+const specWordOffTargetHint = computed(() => {
+  const ratio = specWordOffTarget.value;
+  const target = specWordTarget.value;
+  if (ratio == null || !target) return "";
+  const planned = formatWordCount(specTotalWords.value);
+  const range = `${formatWordCount(target * 0.8)}～${formatWordCount(target * 1.2)}`;
+  return ratio < 1
+    ? `预计成稿约 ${planned}，低于字数要求（目标 ${formatWordCount(target)}，允许 ${range}）。含子章节的章节只写一段章首导语，篇幅很短；可以增加正文小节，或调高正文小节的段落数、每段字数。`
+    : `预计成稿约 ${planned}，高于字数要求（目标 ${formatWordCount(target)}，允许 ${range}）。可以调低正文小节的段落数、每段字数，或减少章节。`;
+});
+/** 大纲某一行是否含子章节（紧随其后的节点层级更深）。 */
+function specRowIsParent(index: number): boolean {
+  const node = specNodes.value[index];
+  return !!node && (specNodes.value[index + 1]?.level ?? 0) > node.level;
+}
 // 2026-10-23 商务屏蔽：范围固定技术部分（存量 business 已被后端收敛，不展示）
 const specScopeLabel = computed(() => "技术部分");
 const specChartsEnabled = computed(() => savedGenerationOptions()?.charts !== false);
@@ -2991,6 +3024,19 @@ const autoFixInfo = computed(() => {
     compressedNodes: Array.isArray(record.compressed_nodes) ? record.compressed_nodes.length : 0,
   };
 });
+/** summary.length（2026-12-09 篇幅口径）：撰写时篇幅不足、已自动续写的正文小节；旧任务无此字段。 */
+const lengthInfo = computed(() => {
+  const raw = task.value?.summary?.length;
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const continued = Array.isArray(record.continued_nodes) ? record.continued_nodes.length : 0;
+  return {
+    continuedNodes: continued,
+    fromWords: Number(record.continued_from_words) || 0,
+    targetWords: Number(record.word_target) || 0,
+    words: Number(record.word_count) || 0,
+  };
+});
 /** summary.score_coverage：得分点覆盖矩阵；空数组（无评分台账/旧任务）隐藏卡片。 */
 const scoreCoverage = computed<WizardScoreCoverage[]>(() => {
   const raw = task.value?.summary?.score_coverage;
@@ -3887,6 +3933,7 @@ onUnmounted(() => {
                 </span>
               </div>
               <p v-if="genOptionsError || genWordCountError" class="wiz-error" style="margin:4px 0 0">{{ genOptionsError || genWordCountError }}</p>
+              <p v-else-if="genWordMaxHint" class="spec-at-limit" style="margin:4px 0 0">{{ genWordMaxHint }}</p>
             </div>
           </div>
           <div class="gen-row">
@@ -4297,18 +4344,19 @@ onUnmounted(() => {
               </div>
               <span
                 class="spec-stat"
-                :class="{ 'at-limit': specAtLimit }"
-                :title="specAtLimit ? specLimitHint : '字数目标来自需求确认阶段的生成要求；仅作对照，不强制'"
+                :class="{ 'at-limit': specAtLimit || specWordOffTarget !== null }"
+                :title="specAtLimit ? specLimitHint : '「预计成稿」= 正文小节的规划篇幅 + 各父章节的章首导语（父章节只写导语）；字数目标来自需求确认阶段的生成要求，偏离时提示但不强制'"
               >
-                <template v-if="specWordTarget">目标 {{ formatWordCount(specWordTarget) }}<template v-if="specScopeLabel">（{{ specScopeLabel }}）</template> · </template>{{ specNodes.length }}/{{ OUTLINE_MAX_NODES }} 章 · 当前约 {{ formatWordCount(specTotalWords) }}
+                <template v-if="specWordTarget">目标 {{ formatWordCount(specWordTarget) }}<template v-if="specScopeLabel">（{{ specScopeLabel }}）</template> · </template>{{ specNodes.length }}/{{ OUTLINE_MAX_NODES }} 章 · 预计成稿约 {{ formatWordCount(specTotalWords) }}
               </span>
             </div>
             <p v-if="specActionError && specErrorAt === 'toolbar'" class="spec-inline-error" role="alert">{{ specActionError }}</p>
             <div v-if="specNotice" class="spec-notice" role="status">
-              <!-- 系统取舍与 AI 合并是两件事（后端用换行分段），分行显示 -->
+              <!-- 系统取舍、AI 合并与字数对账是不同的事（后端用换行分段），分行显示 -->
               <p v-for="(part, index) in specNotice.split('\n')" :key="index">{{ part }}</p>
             </div>
             <p v-else-if="specAtLimit" class="spec-at-limit">大纲已达 {{ OUTLINE_MAX_NODES }} 个章节上限，不能再添加章节；如需新增，请先删除或合并现有章节。</p>
+            <p v-else-if="specWordOffTargetHint" class="spec-at-limit">{{ specWordOffTargetHint }}</p>
             <div class="spec-revise">
               <input
                 v-model="reviseInstruction"
@@ -4360,9 +4408,11 @@ onUnmounted(() => {
                     @input="markSpecDirty"
                     @focus="openDetailUid = row.uid"
                   >
-                  <span class="spec-row-meta">
-                    约{{ plannedWords(row.node) }}字<template v-if="specChartsEnabled && row.node.charts && row.node.charts.length"> · 图{{ row.node.charts.length }}</template>
-                  </span>
+                  <!-- 含子章节的章节只写章首导语：显示导语篇幅而不是完整预算，否则与成稿对不上 -->
+                  <span
+                    class="spec-row-meta"
+                    :title="specRowIsParent(row.index) ? '含子章节的章节只写一段章首导语（最多 2 段 × 每段 400 字），正文由各子章节撰写' : ''"
+                  >{{ specRowIsParent(row.index) ? `导语，约${introPlanWords(row.node)}字` : `约${plannedWords(row.node)}字` }}<template v-if="specChartsEnabled && row.node.charts && row.node.charts.length"> · 图{{ row.node.charts.length }}</template></span>
                   <span class="row-actions">
                     <button type="button" class="link-btn" title="上移（含子树）" @click="moveNode(row.index, -1)">↑</button>
                     <button type="button" class="link-btn" title="下移（含子树）" @click="moveNode(row.index, 1)">↓</button>
@@ -4608,6 +4658,7 @@ onUnmounted(() => {
                 <template v-if="autoFixInfo && autoFixInfo.fixedTotal">系统已自动修复 {{ autoFixInfo.fixedTotal }} 处不合格项（经 {{ autoFixInfo.rounds }} 轮修复复检）。</template>
                 <template v-if="autoFixInfo && autoFixInfo.renumberedCaptions">已重排图表编号 {{ autoFixInfo.renumberedCaptions }} 处（消除跨章重号）。</template>
                 <template v-if="autoFixInfo && autoFixInfo.compressedNodes">已压缩超稿章节 {{ autoFixInfo.compressedNodes }} 章向规划篇幅收敛。</template>
+                <template v-if="lengthInfo && lengthInfo.continuedNodes">{{ lengthInfo.continuedNodes }} 个正文小节初稿篇幅不足，撰写时已自动续写。</template>
                 <template v-if="docCheckErrors.length">仍有 {{ docCheckErrors.length }} 处经自动修复未完全消除——建议对相应章节单章重生成。</template>
                 <template v-else>全稿机检通过。</template>
                 <template v-if="docCheckWarnings.length">另有 {{ docCheckWarnings.length }} 条提示供人工确认。</template>

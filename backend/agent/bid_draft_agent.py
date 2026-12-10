@@ -34,8 +34,11 @@ logger = logging.getLogger(__name__)
 ANALYSIS_CONTEXT_MAX_CHARS = 120_000
 # 大纲章节总数上限（含子章节），与 AI编标向导共用。2026-11-25 自 60 调到 120：V1 的生成提示词
 # 仍按「不超过 60 个章节」规划，这里只放宽归一时的截尾线——模型偶发超出的章节不再被静默丢弃。
-OUTLINE_MAX_NODES = 120
-OUTLINE_CONTEXT_MAX_CHARS = 4_000
+# 2026-12-09 自 120 调到 500（用户要求：生成与审读的章节数上限扩到 500）。V1 的规划口径仍是 60。
+OUTLINE_MAX_NODES = 500
+# 大纲目录注入各章提示词时的上限：每章一行「  - 标题」，按上限 500 章 × 约 30 字留足
+# （原 4,000 字只够约 160 章，章节一多后面的章节就看不到全稿结构、也看不到自己在其中的位置）。
+OUTLINE_CONTEXT_MAX_CHARS = 16_000
 ANALYSIS_JSON_MAX_CHARS = 8_000
 SECTION_RESULT_MAX_CHARS = 24_000
 MERMAID_MAX_PER_SECTION = 2

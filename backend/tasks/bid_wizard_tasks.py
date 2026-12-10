@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,20 @@ from backend.utils.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
 
+# 撰写/审读任务的应用层运行时限（asyncio.wait_for），随任务的章数伸缩：60 章以内仍是 110 分钟，
+# 之后每多一章加 3 分钟，最多按 500 章取（约 23.8 小时）。固定 110 分钟时，章节多或单章篇幅大的
+# 任务写到一半就会以「超过系统允许的最长执行时间」收场（2026-12-09 章节上限扩到 500 时改为伸缩）。
+# 每章 3 分钟的依据：单章预算到上限（1.6 万字）时初稿加一次续写实测约 4 分钟，但一份大纲里只有
+# 正文小节会这样、父章节只写导语；字数要求放到 500 万后，500 章的任务要写十几个小时以上。
+# Celery 的 soft/hard 时限（celery_app.task_annotations）与计费对账看门狗都取这里的上限值，改时一并改。
 # Keep below celery_app.task_annotations soft_time_limits.
-BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS = 110 * 60
+BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS = 110 * 60
+BID_WIZARD_WRITE_BASE_SECTIONS = 60
+BID_WIZARD_WRITE_SECONDS_PER_SECTION = 180
+BID_WIZARD_WRITE_MAX_SECTIONS = 500
+BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS = BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS + (
+    BID_WIZARD_WRITE_SECONDS_PER_SECTION * (BID_WIZARD_WRITE_MAX_SECTIONS - BID_WIZARD_WRITE_BASE_SECTIONS)
+)
 BID_WIZARD_INDEX_MAX_RUNTIME_SECONDS = 20 * 60
 _INDEX_RETRY_COUNTDOWN = 30
 _INDEX_RETRY_MAX = 20  # 30s × 20 ≈ 10 分钟等待解析完成
@@ -52,6 +65,34 @@ _INDEX_META_MIN_CHARS = 400
 
 def index_meta_llm_needed(markdown: str) -> bool:
     return len(markdown.strip()) >= _INDEX_META_MIN_CHARS
+
+
+def bid_wizard_write_runtime_seconds(section_count: Any) -> int:
+    """撰写/审读任务的运行时限（秒）：60 章以内为基准时限，之后每章加一段，最多按 500 章取。
+    section_count 为空或不是正数时按章数上限取（查询里选了哪些章就写哪些章，正常任务不会为空；
+    存量行为空的行宁可多等，也不能把还在跑的任务提前判成失败）。
+    """
+    try:
+        count = int(section_count or 0)
+    except (TypeError, ValueError):
+        count = 0
+    extra = BID_WIZARD_WRITE_MAX_SECTIONS if count <= 0 else min(count, BID_WIZARD_WRITE_MAX_SECTIONS)
+    return BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS + BID_WIZARD_WRITE_SECONDS_PER_SECTION * max(
+        0, extra - BID_WIZARD_WRITE_BASE_SECTIONS
+    )
+
+
+def bid_wizard_write_overdue(
+    since: Any, section_count: Any, *, now: Any, grace_seconds: float
+) -> bool:
+    """撰写/审读任务从 since 起是否已超过它自己的运行时限加宽限（计费对账看门狗用）。
+
+    看门狗据此判断一行是不是卡死：时限随章数伸缩，几百章的任务跑十几个小时也算正常。
+    """
+    if since is None:
+        return False
+    limit = bid_wizard_write_runtime_seconds(section_count) + max(0.0, float(grace_seconds or 0))
+    return since <= now - timedelta(seconds=limit)
 
 # meta 调用每批的分块数。等于块数上限提到 3000 之前的单次调用量，单批 prompt 体积不超过改动前
 # （每块带前 600 字：200 块 ≈ 1.7 万 token）。
@@ -525,7 +566,8 @@ async def _run_write(task_id: str) -> dict[str, Any]:
         try:
             try:
                 summary = await asyncio.wait_for(
-                    agent.run(), timeout=BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS
+                    agent.run(),
+                    timeout=bid_wizard_write_runtime_seconds(len(task.selected_nodes or [])),
                 )
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("标书撰写超过系统允许的最长执行时间") from exc

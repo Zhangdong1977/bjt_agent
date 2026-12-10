@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import logging
@@ -111,7 +112,10 @@ _GENERATION_PART_EXCLUSIONS = {
     "business": "技术部分的章节（如技术方案、实施方案、质量保障、售后服务）",
 }
 GENERATION_WORD_COUNT_MIN = 1_000
-GENERATION_WORD_COUNT_MAX = 1_000_000
+# 2026-12-09 自 100 万放到 500 万（用户决定：字数上限随章节上限一起放开）。500 万是 500 章 × 每章约
+# 1 万字的量级；按目录层数估算的可写篇幅（max_writable_words）在 4 级目录下约 480 万字，
+# 更大的要求填写时会提示「预计只能写足一部分」，但不拦截。
+GENERATION_WORD_COUNT_MAX = 5_000_000
 # Spec 生成按目标总字数 ±20% 软约束规划章数与每章字数（决策 40）
 GENERATION_WORD_COUNT_TOLERANCE = 0.2
 # 目录层数（2026-11-19 用户需求）：用户可选的大纲层级，默认 4（与历史 1-4 级行为一致）
@@ -130,12 +134,34 @@ SPEC_FLAT_DEGRADATION_MIN_NODES = 12
 # 重试只在时间预算允许时进行：首轮耗时 × 该系数 < 总预算（重试耗时按与首轮同量级估），
 # 否则宁可返回平级结果，也不能让整个同步微任务超时把首轮结果一起丢掉
 _SPEC_RETRY_BUDGET_FACTOR = 2.2
-# 生成提示词里的规划上限（__MAX_NODES__），不等于系统上限 OUTLINE_MAX_NODES。真实模型会把
+# 生成提示词里单次调用的章数上限（__MAX_NODES__），不等于系统上限 OUTLINE_MAX_NODES。真实模型会把
 # 提示词里的上限当成目标凑满——上限写 60，它恰好输出 60 个节点，生产 89% 的大纲在 55 章以上；
-# 写系统上限（2026-11-25 起 120）会让所有用户的生成规模、撰写耗时与费用同步翻倍，那是独立的
-# 产品决策，不随系统上限自动放开。系统上限只管「最多能有多少章」：生成超出规划上限的节点照常
-# 保留（工单当天 63 个节点不再被截尾），手工加章节 / AI 修改可以一直加到 OUTLINE_MAX_NODES。
-SPEC_PLAN_MAX_NODES = 60
+# 写系统上限会让所有用户的生成规模、撰写耗时与费用同步翻倍，而且单次调用出不了那么多章
+# （真实模型实测 120 章已贴着 300 秒超时线）。所以一次调用生成多少由这里定，与系统上限无关：
+# 系统上限只管「最多能有多少章」，生成超出本上限的节点照常保留，手工加章节 / AI 修改可以一直
+# 加到 OUTLINE_MAX_NODES。
+SPEC_PASS_MAX_NODES = 60
+# 单次生成的章数上限随字数要求放大（2026-12-09 字数上限放到 500 万）：达到要求区间下限所需的节点数
+# 按「每个节点平均承载 LEAF_BUDGET_MAX × 正文小节占比」估算。50 万字及以下所需的节点数不足 60，
+# 上限仍是 60（行为不变）；100 万字约 83 章，200 万字以上到 200 章。不放到 500 是因为一次调用的输出
+# 时长随章数涨、而同步请求只有 300 秒——余下的篇幅由分段扩写补齐。
+SPEC_PASS_NODES_CEILING = 200
+# AI 生成大纲的章节总数上限（含分段扩写补上的章节）。2026-12-09 自 60 扩到 500（用户要求：生成与
+# 审读的章节数上限扩到 500）。一次调用出不了几百章：首轮与重排按 spec_pass_node_cap 生成，
+# 可写篇幅仍不足时由分段扩写（expand_spec_for_word_target）把小节分批细分，总数不超过这里。
+SPEC_PLAN_MAX_NODES = 500
+# 分段扩写：把层级还没到所选目录深度、预算已到单节上限的正文小节拆成子小节（各批并行，每批
+# 只输出新增的子小节）。只拆层级 < 目录深度的小节——子小节不超出用户选的目录层数，否则
+# apply_generation_options_to_spec 的深度收口会把它们压回上一级、父子关系散架。
+SPEC_EXPAND_CHILDREN = 3  # 每个被拆的正文小节拆成几个子小节
+SPEC_EXPAND_BATCH_NODES = 8  # 每次扩写调用处理的小节数
+# 进入扩写前要求剩余的时间预算、以及扩写阶段自身的时间上限（各批并行，单批几十秒；超时保留扩写前的大纲）。
+# 门槛定得比一轮大纲调用短得多：大字数要求下首轮加一次重试往往已用掉 160～190 秒，门槛太高时扩写总被跳过
+# （真实模型实测：剩余 76 秒时跳过，可写篇幅只有要求的 68%～76%；8 个批次实际不到 60 秒就跑完）。
+SPEC_EXPAND_TIME_RESERVE_SECONDS = 50
+SPEC_EXPAND_MAX_SECONDS = 150
+# 撰写前的素材匹配：单次模型调用最多为多少个章节挑素材段落，超出时分批并行
+SELECT_MAPPING_BATCH_NODES = 60
 
 # ------------------------------------------------------------------ prompts
 
@@ -244,6 +270,19 @@ _SPEC_COVERAGE_RETRY_ADDENDUM = """
 __UNCOVERED_ITEMS__
 请重新输出完整大纲：为上述每个评分项安排或指定响应章节，其余结构与内容尽量保持不变；
 总字数区间、多级目录与其他规则不变。"""
+
+# 篇幅不足重试（2026-12-09 生产复盘：要求 100 万字的大纲只规划出 32 万）：首轮大纲的正文小节
+# 预算之和远低于要求区间时，点名可写篇幅与目标，要求增加正文小节（代码侧先按上限调过各节预算，
+# 仍不足才走到这里；章节数已到规划上限时不再重试——加了也会被取舍掉）
+_SPEC_WORD_RETRY_ADDENDUM = """
+
+## 上一次输出篇幅不足，必须修正后重新输出
+按上一次的大纲，正文小节（其下不再分小节的章节）的 article_count×text_count 之和只有约 __LEAF_WORDS__ 字，
+而目标总字数（允许 ±20%）为 __LOW__–__HIGH__ 字；含子节的父章节只写章首导语，不计入总字数。
+请重新输出完整大纲：优先给每个正文小节安排足够的篇幅（每节最多 8 段、每段最多 3000 字），必要时把内容多的
+章节继续细分成可独立成节的正文小节（目录层数不变），使正文小节的 article_count×text_count 之和不低于 __LOW__ 字。
+章节总数仍不超过 __MAX_NODES__ 个，不要靠大量增加章节来凑篇幅；章节数量上限、目录层数要求、评分项覆盖与其他规则
+不变；不得为凑字数虚构章节或把目录压成平级。"""
 
 REVISE_SYSTEM_PROMPT = (
     "你是资深投标文件编写专家。按用户的修改指令调整编写大纲（Spec），保持未涉及的部分不变。"
@@ -416,6 +455,43 @@ __CHILD_TITLES__
 __PREV_SECTIONS__
 
 请撰写本章导语正文（纯文字自然段，不含任何标题、表格与图示）。"""
+
+
+# 续写（2026-12-09 生产复盘）：真实模型单章产出随预算浮动很大（同一章同一预算四次实测
+# 0.80～2.08 万字），提示词里的篇幅约束管不住——初稿不足预算 70% 时把初稿回喂、点名缺口，
+# 让模型只补没写到的内容，而不是整章重写（重写长度照样不可控，还会丢掉已写好的部分）。
+WIZARD_SECTION_CONTINUE_USER_TEMPLATE = """## 项目招标要素（摘要）
+__ANALYSIS_JSON__
+
+## 编写需求（用户确认）
+__REQUIREMENTS_TEXT__
+
+## 投标文件大纲（整体结构）
+__OUTLINE_TEXT__
+
+## 本次续写章节
+标题：__TITLE__
+本章摘要：__SUMMARY__
+本章响应的评分项
+__SCORE_ITEMS_TEXT__
+本章图表计划：
+__CHART_PLAN_TEXT__
+
+## 本章初稿（已经写好的正文；你续写的内容将直接接在它后面）
+__DRAFT__
+
+## 续写要求
+初稿约 __DRAFT_WORDS__ 字，本章规划篇幅约 __WORD_BUDGET__ 字，还缺约 __GAP__ 字。请对照本章摘要、响应的评分项和图表计划，找出初稿还没有写到或只一笔带过的内容，接着初稿继续写，补足篇幅：
+- 优先展开与评分项直接相关、初稿尚未展开的部分：具体做法与步骤、参数与指标、与招标要求的逐项对应、异常情形与应对、职责分工与时限、验收与交付安排；
+- 需要逐项对照或罗列的内容用表格呈现；图表计划里规划了、初稿中还没有的图表，按计划补上；
+- 续写的必须是新的实质内容：不复述、不改写初稿已有的段落，不写「下面补充说明」之类的过渡语，不重复初稿已有的小标题和图表；
+- 事实性内容只能出自下方素材摘录，素材里没有的数据、业绩、证书不得虚构；
+- 如果对照之后确认初稿已经把本章内容写完整、没有实质内容可补，只输出一行「（本章内容已完整，无需续写）」，不要为凑字数写空话。
+
+## 素材摘录（公司真实资料，事实性内容只能出自这里）
+__MATERIAL_CHUNKS__
+
+请直接输出续写的正文（Markdown，从第一个新的小标题或段落开始，不要输出本章标题）。"""
 
 
 class BidWizardCancelled(RuntimeError):
@@ -1766,7 +1842,9 @@ def build_generation_constraints_text(options: dict[str, Any] | None) -> str:
         high = int(word_count * (1 + GENERATION_WORD_COUNT_TOLERANCE))
         lines.append(
             f"- 目标总字数：约 {word_count:,} 字（允许 ±20%，即 {low:,}–{high:,} 字）——"
-            "所有章节 article_count×text_count 之和必须落在该区间，据此规划小节数量与每章 article_count/text_count；"
+            "正文小节（其下不再分小节的章节）的 article_count×text_count 之和必须落在该区间；"
+            "含子节的父章节只写一段章首导语，不计入总字数。据此规划正文小节的数量与篇幅，"
+            "总字数大时优先增加正文小节数量，不要只靠加大每个小节的篇幅；"
             "字数约束不改变多级目录要求，不得为凑字数把大纲压成只有一级章节"
         )
     if options.get("charts", True):
@@ -1887,17 +1965,12 @@ def normalize_spec(nodes: list[Any]) -> list[dict[str, Any]]:
     """Normalize a spec (V1 outline superset): V1 numbering kernel + summary/charts."""
     nodes = _smooth_levels(nodes)
     base = normalize_outline(nodes)  # node_id/title/level/requirement/article_count/text_count
-    by_title: dict[str, dict[str, Any]] = {}
-    for raw in nodes:
-        if isinstance(raw, dict):
-            title = str(raw.get("title") or "").strip()[:200]
-            if title:
-                # normalize_outline 会剥标题的数字前缀（"1.1 x"→"x"），两个键都登记
-                by_title[title] = raw
-                by_title.setdefault(_strip_numeric_title_prefix(title), raw)
+    # 按位置配对回原节点（normalize_outline 只跳过非字典 / 空标题的项，顺序不变）。此前按标题配对：
+    # 章节一多同名小节很常见（不同大章下都有「职责分工」「保障措施」），同名的几节会全部拿到
+    # 最后一节的摘要与图表规划——2026-12-09 章节上限扩到 500 时改为按位置。
+    originals = [raw for raw in nodes if isinstance(raw, dict) and str(raw.get("title") or "").strip()]
     spec: list[dict[str, Any]] = []
-    for node in base:
-        raw = by_title.get(node["title"], {})
+    for node, raw in zip(base, originals):
         summary = str(raw.get("summary") or "").strip()[:2_000] or None
         charts = _bound_charts(raw.get("charts"))
         spec.append(
@@ -2030,6 +2103,10 @@ class SpecFitReport:
     dropped_added: int = 0  # 其中属于 AI 修改本次新增的展开小节的个数
     # AI 修改专用：修订输出里不再独立成章的原有章节（多半被模型并入了上级章节）
     merged_titles: list[str] = field(default_factory=list)
+    # 字数对账说明（generate_spec / revise_spec 共用）：大纲可写篇幅不足要求时的调整与告知，空串=无需说明
+    word_notice: str = ""
+    # 字数对账的完整记录（可写篇幅、上调的小节数、是否仍不足），供接口层与排查使用
+    word: SpecWordReport | None = None
 
     def adopt(self, other: "SpecFitReport") -> None:
         """采纳某一轮的取舍记录（重试轮替换首轮时，记录跟着换）。"""
@@ -2038,6 +2115,8 @@ class SpecFitReport:
         self.tail_cut = other.tail_cut
         self.dropped_added = other.dropped_added
         self.merged_titles = list(other.merged_titles)
+        self.word_notice = other.word_notice
+        self.word = other.word
 
     @property
     def notice(self) -> str:
@@ -2414,6 +2493,768 @@ def chapter_intro_plan(spec_scope: list[dict[str, Any]]) -> dict[str, list[str]]
         if children:
             plan[node_id] = children
     return plan
+
+
+# ---- 篇幅口径（2026-12-09 生产复盘：要求 50 万字只写出 62%，要求 100 万字的大纲只规划出 32%）----
+# 此前「规划篇幅」= 全部节点 article_count×text_count 之和，但含子节的父章节只写章首导语
+# （篇幅封顶 INTRO_ARTICLE_MAX×INTRO_TEXT_MAX），预算却照计——纸面规划比能写出来的多两到四成。
+# 可写篇幅 = 正文小节（叶子）预算之和 + 父章节导语上限之和；大纲对账、工具栏提示、
+# 续写判断统一用这个口径。前端 specWritableWords 是同一规则的实现，改这里必须同步改前端。
+INTRO_ARTICLE_MAX = 2
+INTRO_TEXT_MAX = 400
+# 对账时单个正文小节预算的上调上限。真实模型单次调用的产出在 1 万字上下、随预算大幅浮动，预算超过
+# 这个数要靠撰写阶段的续写补——16,000 字预算的章节实测续写后能稳定到 96%～105%，再高则续写一轮也补不满。
+LEAF_BUDGET_MAX = 16_000
+# 叶子小节初稿不足预算的这个比例时追加一次续写（与章节提示词的「不足 70% 才补充」自查线一致）
+SECTION_CONTINUE_RATIO = 0.7
+# 预算太小的章节不续写：模型单章产出的自然浮动比缺口还大，续写只会灌水
+SECTION_CONTINUE_MIN_BUDGET = 2_000
+# 续写正文不足这个字数（或模型回答无需续写）视为没有实质内容可补，不并入
+SECTION_CONTINUE_MIN_ADDITION = 200
+# 回喂给模型的初稿长度上限（字符）：超长时保留开头与结尾，中间从略
+SECTION_CONTINUE_DRAFT_MAX_CHARS = 16_000
+# 模型判定初稿已完整时的答复（只看输出开头，避免正文里提到这句话被误判）
+_CONTINUE_DONE_RE = re.compile(r"无需续写|内容已完整")
+# 质检修订后的篇幅回补拿不到当初挑选的素材摘录（修订环节本身不读素材）：说明清楚可以引用什么
+_REVISION_RESTORE_MATERIAL_NOTE = (
+    "（本次续写不提供新的素材摘录：初稿中已引用的素材事实可以继续引用，"
+    "不得新增初稿中没有的数据、业绩、证书与人员信息）"
+)
+# 各目录层数下正文小节占大纲节点数的比例（2026-11 起生产 30 份大纲实测：2 级 81%、3 级 66%、
+# 4 级 63%、5 级 62%），只用于「这个字数要求单次生成能不能写足」的事前估算
+_LEAF_SHARE_BY_DEPTH = {2: 0.80, 3: 0.65, 4: 0.60, 5: 0.58, 6: 0.55}
+_FENCE_LINE_RE = re.compile(r"^\s*```")
+
+
+def visible_word_count(content: str) -> int:
+    """篇幅口径：去掉围栏代码块（bidfig / mermaid 图表的数据源，渲染成图、不进正文）后的非空白字符数。"""
+    visible: list[str] = []
+    in_fence = False
+    for line in str(content or "").splitlines():
+        if _FENCE_LINE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            visible.append(line)
+    return len(re.sub(r"\s", "", "\n".join(visible)))
+
+
+def _section_continue_ratio() -> float:
+    """续写触发比例（初稿 / 预算 低于它才续写）；环境变量设 0 关闭续写。"""
+    raw = os.environ.get("BID_WIZARD_SECTION_CONTINUE_RATIO", "").strip()
+    if not raw:
+        return SECTION_CONTINUE_RATIO
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return SECTION_CONTINUE_RATIO
+
+
+def should_continue_section(draft_words: int, budget: int) -> bool:
+    """正文小节初稿是否需要续写：预算够大（小节的自然浮动比缺口还大）、且初稿明显不足。"""
+    ratio = _section_continue_ratio()
+    return (
+        ratio > 0 and budget >= SECTION_CONTINUE_MIN_BUDGET and draft_words < budget * ratio
+    )
+
+
+def append_continuation(body: str, addition: str, *, limit: int = SECTION_RESULT_MAX_CHARS) -> str:
+    """把续写正文接在初稿后面，并保证拼上标题行后仍不超过单章长度上限。
+
+    放不下时从续写部分末尾按空行整段裁掉（不截断半句话）；裁完会留下半截围栏代码块、
+    或一段都放不下时，放弃续写、原样返回初稿。
+    """
+    room = limit - 260 - len(body) - 2  # 260 = 标题行（最多 6 个 # + 200 字标题）及空行的余量
+    addition = (addition or "").strip()
+    if room <= 0 or not addition:
+        return body
+    if len(addition) > room:
+        cut = addition.rfind("\n\n", 0, room)
+        if cut <= 0:
+            return body
+        addition = addition[:cut].rstrip()
+        # 裁完只剩几个字，或会留下半截围栏代码块：都不值得接
+        if visible_word_count(addition) < SECTION_CONTINUE_MIN_ADDITION:
+            return body
+        if len(re.findall(r"(?m)^\s*```", addition)) % 2:
+            return body
+    return f"{body.rstrip()}\n\n{addition}"
+
+
+async def continue_section(
+    llm: Any,
+    node: dict[str, Any],
+    *,
+    draft: str,
+    analysis_json: str,
+    requirements_text: str,
+    spec: list[dict[str, Any]],
+    material_chunks: str,
+    charts_enabled: bool,
+    fig_mode: str,
+    score_items_text: str,
+) -> str:
+    """给篇幅不足的正文小节续写：返回可直接接在初稿后面的正文，无可续写内容时返回空串。
+
+    撰写阶段（初稿不足预算 70%）与质检修订后的篇幅回补共用。
+    """
+    draft_words = visible_word_count(draft)
+    budget = node_budget_words(node)
+    draft_text = draft
+    if len(draft) > SECTION_CONTINUE_DRAFT_MAX_CHARS:
+        keep_head = SECTION_CONTINUE_DRAFT_MAX_CHARS - 2_200
+        draft_text = (
+            draft[:keep_head].rstrip() + "\n\n……（中间部分从略）……\n\n" + draft[-2_000:].lstrip()
+        )
+    user_prompt = (
+        WIZARD_SECTION_CONTINUE_USER_TEMPLATE.replace("__ANALYSIS_JSON__", analysis_json)
+        .replace("__REQUIREMENTS_TEXT__", requirements_text or "无")
+        .replace("__OUTLINE_TEXT__", _outline_text(spec))
+        .replace("__TITLE__", node["title"])
+        .replace("__SUMMARY__", str(node.get("summary") or "（无摘要，按标题与大纲撰写）"))
+        .replace("__SCORE_ITEMS_TEXT__", score_items_text or "（无直接对应的评分项）")
+        .replace("__CHART_PLAN_TEXT__", build_chart_plan_text(node, charts_enabled=charts_enabled))
+        .replace("__DRAFT__", draft_text)
+        .replace("__DRAFT_WORDS__", str(draft_words))
+        .replace("__WORD_BUDGET__", str(budget))
+        .replace("__GAP__", str(max(0, budget - draft_words)))
+        .replace("__MATERIAL_CHUNKS__", material_chunks)
+    )
+    raw = strip_code_fence(
+        await llm.generate(
+            section_system_prompt(charts_enabled=charts_enabled, fig_mode=fig_mode), user_prompt
+        )
+    )
+    if _CONTINUE_DONE_RE.search(raw[:200]):
+        return ""
+    addition = clamp_mermaid_blocks(close_unterminated_mermaid_fence(raw))
+    if fig_mode == "bidfig":
+        addition, _ = await tighten_bidfig_fences(llm, addition)
+    addition = strip_leading_title_headings(addition, str(node.get("title") or ""))
+    if visible_word_count(addition) < SECTION_CONTINUE_MIN_ADDITION:
+        return ""
+    return addition
+
+
+def spec_leaf_ids(spec: list[dict[str, Any]]) -> set[str]:
+    """正文小节（其下不再有章节的节点）；父子按 node_id 前缀判定，同 chapter_intro_plan。"""
+    ids = [str(node.get("node_id") or "") for node in spec]
+    return {
+        node_id
+        for node_id in ids
+        if node_id and not any(other != node_id and other.startswith(node_id + ".") for other in ids)
+    }
+
+
+def node_budget_words(node: dict[str, Any]) -> int:
+    return max(1, int(node.get("article_count") or 2)) * max(1, int(node.get("text_count") or 400))
+
+
+def chapter_intro_budget(node: dict[str, Any]) -> int:
+    """父章节实际能写出的篇幅上限（导语提示词按这两个上限下达篇幅）。"""
+    return (
+        min(int(node.get("article_count") or 2), INTRO_ARTICLE_MAX)
+        * min(int(node.get("text_count") or 400), INTRO_TEXT_MAX)
+    )
+
+
+def writable_plan_words(spec: list[dict[str, Any]]) -> dict[str, int]:
+    """大纲的可写篇幅：正文小节按预算计，父章节按导语上限计。"""
+    leaves = spec_leaf_ids(spec)
+    leaf_words = intro_words = 0
+    for node in spec:
+        if str(node.get("node_id") or "") in leaves:
+            leaf_words += node_budget_words(node)
+        else:
+            intro_words += chapter_intro_budget(node)
+    return {
+        "leaf_words": leaf_words,
+        "intro_words": intro_words,
+        "total": leaf_words + intro_words,
+        "leaf_count": len(leaves),
+        "parent_count": max(0, len(spec) - len(leaves)),
+    }
+
+
+def word_target_bounds(options: dict[str, Any] | None) -> tuple[int, int] | None:
+    """用户字数要求对应的允许区间（±20%）；未设置字数要求时为 None。"""
+    word_count = int(((options or {}).get("word_count") or 0) or 0)
+    if not word_count:
+        return None
+    low = int(word_count * (1 - GENERATION_WORD_COUNT_TOLERANCE))
+    high = int(word_count * (1 + GENERATION_WORD_COUNT_TOLERANCE))
+    return low, high
+
+
+def word_target_check(target: int, actual: int) -> dict[str, str] | None:
+    """全稿字数核对条目：成稿不足用户字数要求 80%（允许区间下限）时给一条全稿级提示，否则为 None。"""
+    target, actual = int(target or 0), int(actual or 0)
+    if target <= 0 or actual >= target * (1 - GENERATION_WORD_COUNT_TOLERANCE):
+        return None
+    return {
+        "severity": "warning",
+        "node_id": "",
+        "type": "word_target_short",
+        "detail": (
+            "全稿约 %s，为字数要求（约 %s）的 %d%%。篇幅不足的正文小节撰写时已自动续写；"
+            "仍需补充可在目录中对相关章节单章重生成，或调低字数要求后重新生成大纲"
+            % (_format_words(actual), _format_words(target), round(actual * 100 / target))
+        ),
+    }
+
+
+def _format_words(value: int) -> str:
+    """给用户看的字数：万以上保留一位小数，其余按字计。"""
+    value = int(value or 0)
+    if value < 10_000:
+        return "%d 字" % value
+    text = ("%.1f" % (value / 10_000)).rstrip("0").rstrip(".")
+    return "%s 万字" % text
+
+
+def max_writable_words(depth: int) -> int:
+    """按目录层数估算单次生成最多能写出的字数：规划章数上限 × 正文小节占比 × 单节预算上限。"""
+    share = _LEAF_SHARE_BY_DEPTH.get(_outline_depth_of({"outline_depth": depth}), 0.6)
+    return int(SPEC_PLAN_MAX_NODES * share * LEAF_BUDGET_MAX)
+
+
+def spec_pass_node_cap(generation_options: dict[str, Any] | None) -> int:
+    """单次生成（首轮与整份重排）的章数上限：达到字数要求区间下限所需的节点数，下限 60、上限 200。
+
+    与 max_writable_words 同一套口径：每个节点平均承载「单节预算上限 × 该目录层数下的正文小节占比」。
+    没有字数要求时取下限。
+    """
+    bounds = word_target_bounds(generation_options)
+    if not bounds:
+        return SPEC_PASS_MAX_NODES
+    share = _LEAF_SHARE_BY_DEPTH.get(_outline_depth_of(generation_options), 0.6)
+    needed = -(-int(bounds[0]) // max(1, int(LEAF_BUDGET_MAX * share)))
+    return max(SPEC_PASS_MAX_NODES, min(SPEC_PASS_NODES_CEILING, needed))
+
+
+def _set_node_budget(node: dict[str, Any], words: int) -> dict[str, Any]:
+    """把节点预算调到不超过 words 的最接近值，落在大纲字段允许的范围内（段数 1-8、每段 100-3000 字）。
+
+    范围与 schemas.SpecNode、前端大纲编辑器一致——越界的值会让用户之后手动保存大纲时被校验拒绝。
+    段数从原值起逐个试到 8：预算要落成「段数 × 每段字数」的整数，单一固定的段数不一定凑得出
+    目标值（如 7 段最多 7×1714=11,998，到不了 12,000）。目标很小时减段数。
+    """
+    words = max(100, min(int(words), 8 * 3_000))
+    base_article = max(1, min(8, int(node.get("article_count") or 2)))
+    best: tuple[int, int, int] = (base_article, 100, 0)
+    for article in range(base_article, 9):
+        # 每段字数的上下取整都试：单一取整方向在部分段数下凑不出接近目标的值
+        for text in (words // article, -(-words // article)):
+            text = max(100, min(3_000, text))
+            if article * text <= words and article * text > best[2]:
+                best = (article, text, article * text)
+    if not best[2]:
+        # 目标很小时按原段数凑不出不超过它的预算：减段数
+        for article in range(base_article, 0, -1):
+            text = max(100, min(3_000, words // article))
+            if article * text <= words:
+                best = (article, text, article * text)
+                break
+    return {**node, "article_count": best[0], "text_count": best[1]}
+
+
+def scale_leaf_budgets(
+    spec: list[dict[str, Any]], floor_total: int, *, cap: int = LEAF_BUDGET_MAX
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """正文小节的预算按同一倍数上调，直到可写篇幅达到 floor_total 或每个小节都到 cap。
+
+    只动正文小节，父章节（只写导语）与其他字段原样保留；倍数对全稿统一，各小节的相对篇幅
+    关系不变。返回 (新大纲, 统计)，统计含 scaled（被上调的小节数）与 raised（上调的字数）。
+    """
+    plan = writable_plan_words(spec)
+    deficit = floor_total - plan["total"]
+    if deficit <= 0:
+        return spec, {"scaled": 0, "raised": 0}
+    leaves = spec_leaf_ids(spec)
+    budgets = sorted(
+        node_budget_words(node) for node in spec if str(node.get("node_id") or "") in leaves
+    )
+    adjustable = [budget for budget in budgets if budget < cap]
+    if not adjustable:
+        return spec, {"scaled": 0, "raised": 0}
+    base = sum(adjustable)
+
+    def _total(factor: float) -> int:
+        return sum(min(int(budget * factor), cap) for budget in adjustable)
+
+    if _total(cap / min(adjustable)) - base < deficit:
+        factor = cap / min(adjustable)  # 全部到顶仍不够：都调到上限
+    else:
+        low, high = 1.0, cap / min(adjustable)
+        for _ in range(60):
+            mid = (low + high) / 2
+            if _total(mid) - base >= deficit:
+                high = mid
+            else:
+                low = mid
+        factor = high
+
+    scaled = 0
+    result: list[dict[str, Any]] = []
+    for node in spec:
+        if str(node.get("node_id") or "") in leaves and node_budget_words(node) < cap:
+            target = min(cap, int(node_budget_words(node) * factor))
+            if target > node_budget_words(node):
+                node = _set_node_budget(node, target)
+                scaled += 1
+        result.append(node)
+    after = writable_plan_words(result)
+    # 预算要落成「段数 × 每段字数」的整数，取整后合计可能比目标少几个字；还有余量的小节各加一段补齐
+    shortfall = floor_total - after["total"]
+    if shortfall > 0:
+        for index, node in enumerate(result):
+            if shortfall <= 0:
+                break
+            if str(node.get("node_id") or "") not in leaves:
+                continue
+            budget = node_budget_words(node)
+            if budget >= cap:
+                continue
+            bumped = _set_node_budget(node, min(cap, budget + int(node.get("article_count") or 1)))
+            if node_budget_words(bumped) <= budget:
+                bumped = _set_node_budget(node, cap)  # 加一段凑不出更大的值时直接调到上限
+            if node_budget_words(bumped) > budget:
+                shortfall -= node_budget_words(bumped) - budget
+                result[index] = bumped
+        after = writable_plan_words(result)
+    return result, {"scaled": scaled, "raised": max(0, after["total"] - plan["total"])}
+
+
+@dataclass
+class SpecWordReport:
+    """大纲字数对账记录（generate_spec / revise_spec 的 word_report 出参）。
+
+    notice 是给用户看的说明，空串=大纲可写篇幅落在要求区间内、且未做调整。
+    """
+
+    target: int = 0
+    low: int = 0
+    high: int = 0
+    before: dict[str, int] = field(default_factory=dict)
+    after: dict[str, int] = field(default_factory=dict)
+    scaled: int = 0  # 被上调预算的正文小节数
+    raised: int = 0  # 上调的字数
+    llm_retried: bool = False  # 是否带篇幅要求让模型重排过大纲
+    short: bool = False  # 对账后可写篇幅仍低于要求区间下限
+    expanded: int = 0  # 分段扩写时被细分为子小节的正文小节数
+
+    def adopt(self, other: "SpecWordReport") -> None:
+        for name in (
+            "target", "low", "high", "before", "after", "scaled", "raised", "llm_retried", "short", "expanded",
+        ):
+            setattr(self, name, getattr(other, name))
+
+    @property
+    def notice(self) -> str:
+        if not self.target:
+            return ""
+        after = self.after or {}
+        planned = int(after.get("total") or 0)
+        nodes = int(after.get("leaf_count") or 0) + int(after.get("parent_count") or 0)
+        # 分段扩写发生过时，在原因里说明（未发生时各句与扩写上线前逐字一致）
+        expanded = "已把 %d 个正文小节细分为子小节，" % self.expanded if self.expanded else ""
+        if self.short:
+            if nodes >= SPEC_PLAN_MAX_NODES:
+                reason = (
+                    "大纲已到 %d 个章节的规划上限，%s正文小节的规划篇幅也已上调到上限" % (nodes, expanded)
+                    if self.scaled
+                    else "大纲已到 %d 个章节的规划上限，%s每个正文小节的篇幅也有限" % (nodes, expanded)
+                )
+            elif self.scaled:
+                reason = "正文小节的规划篇幅已上调到上限，%s仍不足以达到要求" % expanded
+            elif self.expanded:
+                reason = "%s仍不足以达到要求" % expanded
+            else:
+                reason = "每个正文小节的篇幅有限"
+            return (
+                "当前大纲共 %d 个章节，其中正文小节 %d 个，写满后全稿约 %s，达不到 %s的字数要求"
+                "（允许 %s～%s）：%s。可以调低字数要求，或减少目录层数以增加正文小节。"
+                % (
+                    nodes,
+                    int(after.get("leaf_count") or 0),
+                    _format_words(planned),
+                    _format_words(self.target),
+                    _format_words(self.low),
+                    _format_words(self.high),
+                    reason,
+                )
+            )
+        if self.scaled and self.expanded:
+            return (
+                "大纲篇幅偏短：系统已把 %d 个正文小节细分为子小节，并上调了 %d 个正文小节的规划篇幅，"
+                "预计全稿约 %s（字数要求 %s）。"
+                % (self.expanded, self.scaled, _format_words(planned), _format_words(self.target))
+            )
+        if self.scaled:
+            return (
+                "大纲篇幅偏短：系统已上调 %d 个正文小节的规划篇幅，预计全稿约 %s"
+                "（字数要求 %s）。" % (self.scaled, _format_words(planned), _format_words(self.target))
+            )
+        if self.expanded:
+            return (
+                "为达到字数要求，系统已把 %d 个正文小节细分为子小节（大纲现共 %d 个章节），预计全稿约 %s"
+                "（字数要求 %s）。"
+                % (self.expanded, nodes, _format_words(planned), _format_words(self.target))
+            )
+        return ""
+
+
+def reconcile_spec_word_target(
+    spec: list[dict[str, Any]], generation_options: dict[str, Any] | None
+) -> tuple[list[dict[str, Any]], SpecWordReport]:
+    """大纲字数对账：可写篇幅低于要求区间下限时，由代码把正文小节的预算按同一倍数上调。
+
+    不调模型、不改变章节结构；上调后仍不足的记为 short，由调用方决定是否让模型重排、
+    以及如何告知用户。可写篇幅不低于下限时原样返回（超出上限的大纲不动：写多了只影响费用，
+    不动用户明确要求的内容范围）。
+    """
+    report = SpecWordReport(before=writable_plan_words(spec))
+    bounds = word_target_bounds(generation_options)
+    if not spec or bounds is None:
+        report.after = dict(report.before)
+        return spec, report
+    report.target = int(generation_options.get("word_count") or 0)
+    report.low, report.high = bounds
+    if report.before["total"] >= report.low:
+        report.after = dict(report.before)
+        return spec, report
+    spec, stats = scale_leaf_budgets(spec, report.low)
+    report.scaled, report.raised = stats["scaled"], stats["raised"]
+    report.after = writable_plan_words(spec)
+    report.short = report.after["total"] < report.low
+    return spec, report
+
+
+# ------------------------------------------------------------------ 分段扩写（2026-12-09 章节上限扩到 500）
+
+# 模型给出的子小节数允许在 2–4 之间浮动：只挂一个子小节的父章节会被脱独生逻辑并回去，等于白拆
+SPEC_EXPAND_MIN_CHILDREN = 2
+SPEC_EXPAND_MAX_CHILDREN = 4
+# 扩写调用里招标要素与编写要求各取前一段：只用于让子小节贴合项目，不必全文
+SPEC_EXPAND_CONTEXT_MAX_CHARS = 4_000
+
+SPEC_EXPAND_SYSTEM_PROMPT = (
+    "你是资深投标文件编写专家。负责把编写大纲中指定的正文小节细分为下一级子小节，"
+    "只输出一个合法 JSON 数组，不要输出任何其他文字或代码块标记。"
+)
+
+SPEC_EXPAND_USER_TEMPLATE = """## 项目招标要素（摘要）
+__ANALYSIS_JSON__
+
+## 编写要求
+__REQUIREMENTS_TEXT__
+
+## 待细分的正文小节
+__SECTION_LIST__
+
+请把上面每一个正文小节细分为 __CHILDREN__ 个可独立成文的子小节，要求：
+1. 各子小节合起来完整覆盖该小节的全部内容与图表规划，彼此不重复、不遗漏；
+2. 按该小节内容本来的逻辑顺序排列，写作范围相对独立、篇幅体量相近；
+3. 标题具体点明该子小节写什么（8-25 个字），不带编号，不照抄上级小节的标题；
+4. 摘要用 1-2 句话写清该子小节要回应的招标要求、采用的做法与引用的素材出处；
+5. 不虚构素材里没有的业绩、资质与数据，不新增上级小节范围之外的内容。
+
+输出格式（JSON 数组，顺序与输入一致）：
+[{"node_id": "小节编号", "children": [{"title": "子小节标题", "summary": "子小节摘要"}]}]"""
+
+
+def splittable_leaf_ids(spec: list[dict[str, Any]], depth: int) -> list[str]:
+    """还能再细分的正文小节：本身没有子章节，且层级低于目录深度（子小节的层级 +1，不超出所选深度）。"""
+    leaves = spec_leaf_ids(spec)
+    max_level = min(max(1, int(depth or OUTLINE_DEPTH_DEFAULT)), OUTLINE_DEPTH_MAX)
+    return [
+        str(node.get("node_id") or "")
+        for node in spec
+        if str(node.get("node_id") or "") in leaves and _clamp_level(node) < max_level
+    ]
+
+
+def plan_spec_expansion(
+    spec: list[dict[str, Any]], *, low: int, depth: int, limit: int = SPEC_PLAN_MAX_NODES
+) -> list[list[str]]:
+    """规划分段扩写：返回各批要细分的正文小节编号（空列表＝无需或无法扩写）。纯函数。
+
+    每细分一个小节多出「子小节数 − 1」个正文小节，对账后每个最多承载 LEAF_BUDGET_MAX 字，由此
+    算出要细分多少个；章节数余量按模型最多可能给出的子小节数留足，扩写后的总章数不会超过 limit。
+    先拆规划篇幅最大的小节（预算已到单节上限、靠上调预算已经加不动），并在不同上级章节之间
+    轮流取，避免只把某个章节拆得很细。
+    """
+    if not spec or low <= 0:
+        return []
+    room = limit - len(spec)
+    missing = low - writable_plan_words(spec)["total"]
+    if missing <= 0 or room < SPEC_EXPAND_CHILDREN:
+        return []
+    # 新增正文小节的承载量按单节预算上限的九成估：预算要落成「段数 × 每段字数」的整数，按满额估会
+    # 差一点点——真实模型实测估 7 个小节时，对账后离下限只差 0.7%，白跑一趟
+    per_leaf = int(LEAF_BUDGET_MAX * 0.9)
+    splits = min(
+        -(-missing // (per_leaf * (SPEC_EXPAND_CHILDREN - 1))),
+        room // SPEC_EXPAND_MAX_CHILDREN,
+    )
+    candidates = splittable_leaf_ids(spec, depth)
+    if len(candidates) <= splits:
+        targets = candidates
+    else:
+        by_id = {str(node.get("node_id") or ""): node for node in spec}
+        groups: dict[str, list[str]] = {}
+        for node_id in candidates:
+            groups.setdefault(node_id.rpartition(".")[0], []).append(node_id)
+        for group in groups.values():
+            group.sort(key=lambda item: (-node_budget_words(by_id[item]), item))
+        targets = []
+        # 各上级章节轮流取：每一轮每个上级章节各出一个，直到取够
+        for round_index in range(max(len(group) for group in groups.values())):
+            for key in sorted(groups):
+                if round_index < len(groups[key]) and len(targets) < splits:
+                    targets.append(groups[key][round_index])
+            if len(targets) >= splits:
+                break
+    return [
+        targets[index : index + SPEC_EXPAND_BATCH_NODES]
+        for index in range(0, len(targets), SPEC_EXPAND_BATCH_NODES)
+    ]
+
+
+def parse_spec_expansion(payload: Any, valid_ids: set[str]) -> dict[str, list[dict[str, str]]]:
+    """扩写结果归一：只认本次要求细分的小节；每个小节保留 2–4 个标题互不相同的子小节。
+
+    不足两个子小节的小节不用（独生子小节会被下游脱独生逻辑并回去）；返回 {小节编号: [{title, summary}]}。
+    """
+    if isinstance(payload, dict):
+        listed = (
+            payload.get("expansion")
+            or payload.get("items")
+            or payload.get("sections")
+            or payload.get("outline")
+        )
+        if isinstance(listed, list):
+            payload = listed
+        else:
+            # 另一种常见写法：{小节编号: [子小节, …]}
+            payload = [
+                {"node_id": node_id, "children": children}
+                for node_id, children in payload.items()
+                if isinstance(children, list)
+            ]
+    if not isinstance(payload, list):
+        return {}
+    result: dict[str, list[dict[str, str]]] = {}
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        node_id = str(item.get("node_id") or item.get("id") or "").strip()
+        children_raw = item.get("children") or item.get("subsections") or item.get("subs")
+        if node_id not in valid_ids or not isinstance(children_raw, list):
+            continue
+        children: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for child in children_raw:
+            if isinstance(child, str):
+                child = {"title": child}
+            if not isinstance(child, dict):
+                continue
+            title = _strip_numeric_title_prefix(str(child.get("title") or "").strip())[:200]
+            key = _norm_match_key(title)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            children.append(
+                {"title": title, "summary": str(child.get("summary") or "").strip()[:2_000]}
+            )
+            if len(children) >= SPEC_EXPAND_MAX_CHILDREN:
+                break
+        if len(children) >= SPEC_EXPAND_MIN_CHILDREN:
+            result[node_id] = children
+    return result
+
+
+def _relabel_spec_ids(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按文档顺序与层级重新编号（与 normalize_outline 同一套计数规则），其余字段原样保留。"""
+    result: list[dict[str, Any]] = []
+    counts: list[int] = []
+    for node in nodes:
+        level = _clamp_level(node)
+        counts = counts[:level]
+        counts += [0] * (level - len(counts))
+        counts[level - 1] += 1
+        result.append(
+            {**node, "level": level, "node_id": ".".join(str(item) for item in counts)}
+        )
+    return result
+
+
+def merge_spec_expansion(
+    spec: list[dict[str, Any]],
+    expansions: dict[str, list[dict[str, str]]],
+    *,
+    limit: int = SPEC_PLAN_MAX_NODES,
+) -> list[dict[str, Any]]:
+    """把各小节的子小节插到该小节之后（层级 +1），重新编号；图表规划下移给子小节。
+
+    被拆的小节从此是父章节，正文只是章首导语、不承载图，图表规划留在它身上会被机检提示
+    「规划图落在了父章节」；按顺序分给各子小节。子小节的初始预算取原小节预算的平均值
+    （随后由字数对账统一上调）。总章数以 limit 为界，放不下的扩写不并入。
+    """
+    nodes: list[dict[str, Any]] = []
+    room = limit - len(spec)
+    for node in spec:
+        children = expansions.get(str(node.get("node_id") or "")) or []
+        if not children or room < len(children):
+            nodes.append(dict(node))
+            continue
+        charts = list(node.get("charts") or [])
+        budget = node_budget_words(node) // len(children)
+        level = _clamp_level(node) + 1
+        nodes.append({**node, "charts": None})
+        for index, child in enumerate(children):
+            nodes.append(
+                _set_node_budget(
+                    {
+                        "title": child["title"],
+                        "level": level,
+                        "summary": child.get("summary") or None,
+                        "article_count": 2,
+                        "text_count": 400,
+                        "charts": [
+                            chart for position, chart in enumerate(charts)
+                            if position % len(children) == index
+                        ] or None,
+                    },
+                    budget,
+                )
+            )
+        room -= len(children)
+    return _relabel_spec_ids(nodes)
+
+
+def spec_expansion_user_prompt(
+    batch: list[dict[str, Any]], *, spec: list[dict[str, Any]], analysis_json: str, requirements_text: str
+) -> str:
+    spec_by_id = {str(node.get("node_id") or ""): node for node in spec}
+    lines: list[str] = []
+    for node in batch:
+        node_id = str(node.get("node_id") or "")
+        pieces = node_id.split(".")
+        ancestors = [
+            str(spec_by_id.get(".".join(pieces[:size]), {}).get("title") or "")
+            for size in range(1, len(pieces))
+        ]
+        lines.append(
+            "- %s「%s」（规划约 %s）；所属：%s\n  内容要点：%s"
+            % (
+                node_id,
+                node.get("title"),
+                _format_words(node_budget_words(node)),
+                " > ".join(item for item in ancestors if item) or "一级章节",
+                str(node.get("summary") or "").strip()[:300] or "（无）",
+            )
+        )
+    return (
+        SPEC_EXPAND_USER_TEMPLATE.replace("__ANALYSIS_JSON__", analysis_json)
+        .replace("__REQUIREMENTS_TEXT__", (requirements_text or "无")[:SPEC_EXPAND_CONTEXT_MAX_CHARS])
+        .replace("__SECTION_LIST__", "\n".join(lines))
+        .replace("__CHILDREN__", str(SPEC_EXPAND_CHILDREN))
+    )
+
+
+async def expand_spec_for_word_target(
+    llm: "WizardLLM",
+    spec: list[dict[str, Any]],
+    *,
+    analysis: dict[str, Any],
+    requirements_text: str,
+    generation_options: dict[str, Any] | None,
+    report: SpecWordReport,
+    seconds_left: float | None = None,
+) -> tuple[list[dict[str, Any]], SpecWordReport]:
+    """分段扩写：可写篇幅仍不足时，把正文小节分批细分（各批并行），再对账一次。
+
+    只有「可写篇幅更大、评分项覆盖不变差」才替换；剩余时间不够、调用失败或超时都保留传入的大纲。
+    seconds_left 是整体时间预算的剩余秒数（None＝不限时）。
+    """
+    bounds = word_target_bounds(generation_options)
+    if not spec or bounds is None:
+        return spec, report
+    batches = plan_spec_expansion(
+        spec, low=bounds[0], depth=_outline_depth_of(generation_options)
+    )
+    if not batches:
+        return spec, report
+    if seconds_left is not None and seconds_left < SPEC_EXPAND_TIME_RESERVE_SECONDS:
+        logger.warning(
+            "bid-wizard spec expansion skipped: %.0fs left of budget (needs %d)",
+            seconds_left, SPEC_EXPAND_TIME_RESERVE_SECONDS,
+        )
+        return spec, report
+    analysis_json = (
+        json.dumps(analysis or {}, ensure_ascii=False)[:SPEC_EXPAND_CONTEXT_MAX_CHARS]
+    )
+    by_id = {str(node.get("node_id") or ""): node for node in spec}
+
+    async def run_batch(batch: list[str]) -> dict[str, list[dict[str, str]]]:
+        payload = await llm.generate_json(
+            SPEC_EXPAND_SYSTEM_PROMPT,
+            spec_expansion_user_prompt(
+                [by_id[node_id] for node_id in batch if node_id in by_id],
+                spec=spec,
+                analysis_json=analysis_json,
+                requirements_text=requirements_text,
+            ),
+        )
+        return parse_spec_expansion(payload, set(batch))
+
+    async def run_all() -> list[Any]:
+        return await asyncio.gather(*(run_batch(batch) for batch in batches), return_exceptions=True)
+
+    timeout = SPEC_EXPAND_MAX_SECONDS
+    if seconds_left is not None:
+        # 给调用方留出收尾时间：扩写超时后整体时间预算也已所剩无几，不能把已有的大纲一起拖超时
+        timeout = min(timeout, seconds_left - 25)
+    try:
+        results = await asyncio.wait_for(run_all(), timeout=max(timeout, 1.0))
+    except asyncio.TimeoutError:
+        logger.warning(
+            "bid-wizard spec expansion timed out after %.0fs (%d batches); keeping current", timeout, len(batches),
+        )
+        return spec, report
+    expansions: dict[str, list[dict[str, str]]] = {}
+    for batch, result in zip(batches, results):
+        if isinstance(result, BaseException):
+            logger.warning("bid-wizard spec expansion batch failed (%s): %s", ",".join(batch), result)
+            continue
+        expansions.update(result)
+    if not expansions:
+        return spec, report
+    merged = merge_spec_expansion(spec, expansions)
+    merged, merged_report = reconcile_spec_word_target(merged, generation_options)
+    # 「调整前」仍记最初的可写篇幅，说明文字里的上调字数才是对用户有意义的数
+    merged_report.before = dict(report.before)
+    merged_report.llm_retried = report.llm_retried
+    merged_report.expanded = len(expansions)
+    current_uncovered = len(gate_blocking_scoring_items(spec, analysis))
+    merged_uncovered = len(gate_blocking_scoring_items(merged, analysis))
+    if (
+        merged_report.after.get("total", 0) <= report.after.get("total", 0)
+        or merged_uncovered > current_uncovered
+    ):
+        logger.warning(
+            "bid-wizard spec expansion not better (plan %d -> %d, uncovered %d -> %d); keeping current",
+            report.after.get("total", 0), merged_report.after.get("total", 0),
+            current_uncovered, merged_uncovered,
+        )
+        return spec, report
+    logger.info(
+        "bid-wizard spec expansion adopted: %d sections split, nodes %d -> %d, plan %d -> %d",
+        len(expansions), len(spec), len(merged),
+        report.after.get("total", 0), merged_report.after.get("total", 0),
+    )
+    return merged, merged_report
 
 
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
@@ -2945,6 +3786,7 @@ async def generate_spec(
     为空时占位替换为空串、模板行为与存量一致；注入后 is_flat_degraded_spec 劣化判据照常生效。
     report（出参，可选）：最终采纳那一轮的超上限取舍记录（被去掉的章节），供接口层告知用户。
     """
+    pass_cap = spec_pass_node_cap(generation_options)
     user_prompt = (
         SPEC_USER_TEMPLATE.replace(
             "__ANALYSIS_JSON__", json.dumps(analysis, ensure_ascii=False)[:ANALYSIS_JSON_MAX_CHARS]
@@ -2953,7 +3795,7 @@ async def generate_spec(
         .replace("__GENERATION_CONSTRAINTS__", build_generation_constraints_text(generation_options))
         .replace("__MATERIAL_INDEX__", material_index_text or "（无素材）")
         .replace("__TOC_REFERENCE__", toc_reference_text or "")
-        .replace("__MAX_NODES__", str(SPEC_PLAN_MAX_NODES))
+        .replace("__MAX_NODES__", str(pass_cap))
         .replace("__OUTLINE_DEPTH__", str(_outline_depth_of(generation_options)))
     )
     started = time.monotonic()
@@ -3062,6 +3904,98 @@ async def generate_spec(
                     "bid-wizard spec depth-retry not deeper (%d -> %d); keeping first pass",
                     first_max, spec_max_level(retried),
                 )
+    # 字数对账（2026-12-09 生产复盘：要求 100 万字的大纲只规划出 32 万字，确认前没有任何提示）：
+    # 先由代码把正文小节预算按同一倍数上调到要求区间（零 LLM）；仍不足且章节数还有余量时，
+    # 点名可写篇幅与目标让模型重排一次，重排结果只有「篇幅更大且结构不劣」才替换。
+    spec, word_report = reconcile_spec_word_target(spec, generation_options)
+    # 重排是整份重写，装不下比单次生成的章数上限更多的章节：当前章数已不少于它时重排只会更少，直接跳过
+    if word_report.short and len(spec) < pass_cap:
+        elapsed = time.monotonic() - started
+        if time_budget_seconds is not None and elapsed * _SPEC_RETRY_BUDGET_FACTOR >= time_budget_seconds:
+            logger.warning(
+                "bid-wizard spec word plan short (%d < %d) but %.0fs of %.0fs budget used; skip retry",
+                word_report.after.get("total", 0), word_report.low, elapsed, time_budget_seconds,
+            )
+        else:
+            logger.warning(
+                "bid-wizard spec word plan short (%d < %d); retrying once with more leaf sections",
+                word_report.after.get("total", 0), word_report.low,
+            )
+            word_addendum = (
+                _SPEC_WORD_RETRY_ADDENDUM.replace(
+                    "__LEAF_WORDS__", f"{int(word_report.before.get('leaf_words') or 0):,}"
+                )
+                .replace("__LOW__", f"{word_report.low:,}")
+                .replace("__HIGH__", f"{word_report.high:,}")
+                .replace("__MAX_NODES__", str(pass_cap))
+            )
+            try:
+                # 重排不得突破单次生成的章数上限（真实模型实测：只说「增加正文小节」会把 54 章的大纲
+                # 膨胀到 119 章，撰写耗时与费用翻倍）——超出部分按既有取舍规则处理，本次新增的
+                # 章节先让位。规划上限放宽到 500 章后多出来的篇幅由随后的分段扩写补齐。
+                retried_report = SpecFitReport()
+                payload = await llm.generate_json(SPEC_SYSTEM_PROMPT, user_prompt + word_addendum)
+                nodes = (
+                    payload if isinstance(payload, list)
+                    else payload.get("outline") if isinstance(payload, dict)
+                    else None
+                )
+                current_keys = {_spec_node_title_key(node) for node in spec}
+                retried = normalize_spec(
+                    fit_spec_nodes_to_limit(
+                        nodes if isinstance(nodes, list) else [],
+                        protected_keys=protected_keys,
+                        is_added=lambda raw: _spec_node_title_key(raw) not in current_keys,
+                        report=retried_report,
+                        limit=pass_cap,
+                    )
+                )
+                retried, retried_word = reconcile_spec_word_target(
+                    merge_single_child_spec(retried), generation_options
+                )
+            except Exception as exc:  # 重试失败保留首轮
+                logger.warning("bid-wizard spec word-retry failed, keeping current: %s", exc)
+            else:
+                current_uncovered = len(gate_blocking_scoring_items(spec, analysis))
+                retried_uncovered = len(gate_blocking_scoring_items(retried, analysis))
+                if (
+                    retried
+                    and retried_word.after.get("total", 0) > word_report.after.get("total", 0)
+                    and not is_flat_degraded_spec(retried)
+                    and retried_uncovered <= current_uncovered
+                    and spec_max_level(retried) >= spec_max_level(spec)
+                ):
+                    logger.info(
+                        "bid-wizard spec word-retry adopted: leaf words %d -> %d, nodes %d -> %d",
+                        word_report.after.get("leaf_words", 0), retried_word.after.get("leaf_words", 0),
+                        len(spec), len(retried),
+                    )
+                    spec, fit_report, word_report = retried, retried_report, retried_word
+                    word_report.llm_retried = True
+                elif retried:
+                    logger.warning(
+                        "bid-wizard spec word-retry not better (plan %d -> %d, flat=%s, uncovered %d -> %d, "
+                        "max level %d -> %d); keeping current",
+                        word_report.after.get("total", 0), retried_word.after.get("total", 0),
+                        is_flat_degraded_spec(retried), current_uncovered, retried_uncovered,
+                        spec_max_level(spec), spec_max_level(retried),
+                    )
+    # 分段扩写（2026-12-09 章节上限扩到 500）：重排后仍不足、章节数未到规划上限时，把小节分批
+    # 细分（各批并行）。整体时间预算由调用方给出；剩余时间不够就不做，已有的大纲照常返回。
+    if word_report.short:
+        elapsed = time.monotonic() - started
+        try:
+            spec, word_report = await expand_spec_for_word_target(
+                llm,
+                spec,
+                analysis=analysis,
+                requirements_text=requirements_text,
+                generation_options=generation_options,
+                report=word_report,
+                seconds_left=None if time_budget_seconds is None else time_budget_seconds - elapsed,
+            )
+        except Exception as exc:  # 扩写是锦上添花，失败不能丢掉已可用的大纲
+            logger.warning("bid-wizard spec expansion failed, keeping current: %s", exc)
     if fit_report.dropped_titles:
         logger.warning(
             "bid-wizard spec exceeded %d nodes by %d; dropped %s",
@@ -3069,6 +4003,8 @@ async def generate_spec(
         )
     if report is not None:
         report.adopt(fit_report)
+        report.word_notice = word_report.notice
+        report.word = word_report
     return apply_generation_options_to_spec(spec, generation_options)
 
 
@@ -3163,6 +4099,8 @@ async def revise_spec(
         raise RuntimeError("Spec 修订结果为空，请重试")
     # AI 修订同样脱「独生章节」（2026-11-19）：修订指令容易产生单节点层级
     spec = merge_single_child_spec(spec)
+    # 字数对账（代码上调正文小节预算，不追加模型调用）：修订后的大纲仍须满足用户的字数要求
+    spec, word_report = reconcile_spec_word_target(spec, generation_options)
     if report is not None:
         # 系统取舍已去掉的不再重复报（取舍说明里已点名）
         dropped_keys = {_norm_match_key(title) for title in report.dropped_titles}
@@ -3170,6 +4108,8 @@ async def revise_spec(
             title for title in revise_merged_titles(current_spec, spec)
             if _norm_match_key(title) not in dropped_keys
         ]
+        report.word_notice = word_report.notice
+        report.word = word_report
     return apply_generation_options_to_spec(spec, generation_options)
 
 
@@ -3308,25 +4248,45 @@ async def select_chunks_for_sections(
     *,
     material_entries: list[tuple[str, str, str]],
     spec_scope: list[dict[str, Any]],
+    batch_nodes: int = SELECT_MAPPING_BATCH_NODES,
 ) -> dict[str, list[str]]:
-    """One mapped two-phase retrieval call per writing task (bounded cost)."""
+    """Two-phase retrieval, phase one: one mapped LLM call per batch of sections (bounded cost).
+
+    章节数不超过 batch_nodes 时仍是一次调用（与分批之前相同）。超出时分批并行（2026-12-09 章节上限
+    扩到 500）：一次让模型为几百个章节挑素材，输出体量随章数线性涨、容易撞超时，而匹配一旦失败
+    是整份大纲一起没有素材摘录；分批后一批失败只影响那一批的章节。
+    """
     node_ids = [node["node_id"] for node in spec_scope]
+    mapping: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
     if not material_entries:
-        return {node_id: [] for node_id in node_ids}
+        return mapping
     index_text = build_material_index_text(material_entries)
-    node_list = "\n".join(
-        f"{node['node_id']}: {node['title']} — {str(node.get('summary') or '')[:120]}" for node in spec_scope
-    )
-    user_prompt = SELECT_MAPPED_USER_TEMPLATE.replace("__MATERIAL_INDEX__", index_text).replace(
-        "__NODE_LIST__", node_list
-    )
     valid_doc_ids = {doc_id for doc_id, _, _ in material_entries}
-    try:
+
+    async def select(batch: list[dict[str, Any]]) -> dict[str, list[str]]:
+        node_list = "\n".join(
+            f"{node['node_id']}: {node['title']} — {str(node.get('summary') or '')[:120]}" for node in batch
+        )
+        user_prompt = SELECT_MAPPED_USER_TEMPLATE.replace("__MATERIAL_INDEX__", index_text).replace(
+            "__NODE_LIST__", node_list
+        )
         payload = await llm.generate_json(SELECT_SYSTEM_PROMPT, user_prompt)
-    except Exception:
-        logger.exception("bid-wizard chunk selection failed; continuing without materials")
-        return {node_id: [] for node_id in node_ids}
-    return parse_chunk_ref_mapping(payload, valid_doc_ids, node_ids)
+        return parse_chunk_ref_mapping(payload, valid_doc_ids, [node["node_id"] for node in batch])
+
+    batches = [
+        spec_scope[index : index + batch_nodes]
+        for index in range(0, len(spec_scope), max(1, batch_nodes))
+    ]
+    results = await asyncio.gather(*(select(batch) for batch in batches), return_exceptions=True)
+    for batch, result in zip(batches, results):
+        if isinstance(result, BaseException):
+            logger.warning(
+                "bid-wizard chunk selection failed for %d sections (%s…); continuing without materials",
+                len(batch), batch[0]["node_id"], exc_info=result,
+            )
+            continue
+        mapping.update(result)
+    return mapping
 
 
 # ------------------------------------------------------------------ writing
@@ -3548,13 +4508,45 @@ class BidWizardWriteAgent:
         # 拼装时会拼接标题行，剥掉正文开头模型自己重复输出的同名标题（防成稿双标题，
         # 也避免机检 duplicate_heading/empty_section 假信号——2026-10-23 预发布实测 60 节出现 3 处）
         body = strip_leading_title_headings(body, str(node.get("title") or ""))
+        # 篇幅续写（2026-12-09 生产复盘）：正文小节初稿不足预算 70% 时补一次。续写失败只记日志、
+        # 保留初稿——补篇幅是锦上添花，不能让已经写好的章节因此失败。
+        first_draft_words = visible_word_count(body)
+        continued = False
+        if intro_children is None and should_continue_section(first_draft_words, node_budget_words(node)):
+            try:
+                addition = await self._continue_section(
+                    node,
+                    draft=body,
+                    analysis_json=analysis_json,
+                    requirements_text=requirements_text,
+                    spec=spec,
+                    material_chunks=material_chunks,
+                    charts_enabled=charts_enabled,
+                    fig_mode=fig_mode,
+                    score_items_text=score_items_text,
+                )
+            except BidWizardCancelled:
+                raise
+            except Exception:
+                logger.exception(
+                    "bid-wizard section continue failed: task=%s node=%s", self.task_id, node["node_id"]
+                )
+                addition = ""
+            if addition:
+                added_words = visible_word_count(addition)
+                body = append_continuation(body, addition)
+                continued = True
+                logger.info(
+                    "bid-wizard section continue: task=%s node=%s budget=%d draft=%d added=%d",
+                    self.task_id, node["node_id"], node_budget_words(node), first_draft_words, added_words,
+                )
         level = max(1, min(6, int(node.get("level") or 1)))
         content = f"{'#' * level} {node['title']}\n\n{body}"[:SECTION_RESULT_MAX_CHARS]
 
         section_path = self.workspace_dir / "sections" / f"{_safe_filename(node['node_id'])}.md"
         section_path.parent.mkdir(parents=True, exist_ok=True)
         section_path.write_text(content, encoding="utf-8")
-        word_count = len(re.sub(r"\s", "", content))
+        word_count = visible_word_count(content)
         await self._set_section_status(
             node["node_id"],
             status="generated",
@@ -3576,7 +4568,37 @@ class BidWizardWriteAgent:
             "text_count": int(node.get("text_count") or 400),
             # 图表质量机制观测面（2026-10-25）：本节回炉修正块数，run() 汇总进 fig_stats.repaired
             "fig_repaired": fig_repaired,
+            # 篇幅续写观测面：是否续写过、初稿字数（run() 汇总进 summary.length）
+            "continued": continued,
+            "first_draft_words": first_draft_words,
         }
+
+    async def _continue_section(
+        self,
+        node: dict[str, Any],
+        *,
+        draft: str,
+        analysis_json: str,
+        requirements_text: str,
+        spec: list[dict[str, Any]],
+        material_chunks: str,
+        charts_enabled: bool,
+        fig_mode: str,
+        score_items_text: str,
+    ) -> str:
+        """给篇幅不足的正文小节续写（实现见模块级 continue_section，质检修订后的回补共用）。"""
+        return await continue_section(
+            self.llm,
+            node,
+            draft=draft,
+            analysis_json=analysis_json,
+            requirements_text=requirements_text,
+            spec=spec,
+            material_chunks=material_chunks,
+            charts_enabled=charts_enabled,
+            fig_mode=fig_mode,
+            score_items_text=score_items_text,
+        )
 
     async def _mark_section_failed(self, node_id: str, message: str) -> None:
         try:
@@ -3673,6 +4695,25 @@ class BidWizardWriteAgent:
             "auto_fix": auto_fix_info,
         }
         summary["doc_checks"] = checks
+        # 全稿字数核对（2026-12-09 生产复盘：要求 50 万字的任务只写出 62%，终态机检却是 0 错误、
+        # 3 条提示——此前只有逐章「不足规划一半」的提示，没有一条对照用户字数要求的全稿核对）
+        bounds = word_target_bounds(generation_options)
+        if bounds is not None:
+            continued = [item for item in done if item.get("continued")]
+            target = int(generation_options.get("word_count") or 0)
+            summary["length"] = {
+                "word_target": target,
+                "word_count": int(summary["word_count"]),
+                "ratio": round(summary["word_count"] / target, 3) if target else None,
+                "continued_nodes": [str(item.get("node_id")) for item in continued],
+                "continued_from_words": sum(int(item.get("first_draft_words") or 0) for item in continued),
+            }
+            target_check = word_target_check(target, summary["word_count"])
+            if target_check is not None:
+                # 全稿级条目排在 error 之后、其余提示之前，保证不被逐章提示挤掉
+                errors = [item for item in checks if str(item.get("severity")) == "error"]
+                others = [item for item in checks if str(item.get("severity")) != "error"]
+                summary["doc_checks"] = errors + [target_check] + others
         # 得分点覆盖矩阵（23 号 O2，S9 判定点核查）：无评分台账时为空列表（前端隐藏卡片）
         try:
             summary["score_coverage"] = score_coverage_matrix(
@@ -3715,6 +4756,29 @@ REVIEW_FINDINGS_MAX = 60
 # ②规划图缺失/禁用词残留升级 error 后一并自动修复；③超稿压缩（软预算收敛）。
 AUTO_FIX_MAX_ROUNDS = 3
 AUTO_FIX_MAX_NODES_PER_ROUND = 12
+
+
+def review_findings_limit(chapters: int) -> int:
+    """审读问题清单的全稿上限：每个章节按 3 条留，下限取 REVIEW_FINDINGS_MAX。
+
+    清单此前全稿封顶 60 条——按每批 4 章审读，60 条只够前十几批，排在后面的章节有问题也进不了
+    清单、不会被修订（2026-12-09 章节上限扩到 500 时改为随章数伸缩；章数不多时与此前相同）。
+    """
+    return max(REVIEW_FINDINGS_MAX, 3 * max(0, int(chapters or 0)))
+
+
+def review_revision_limit(chapters: int) -> int:
+    """单轮自动修订的章数上限：与审读费用预估同口径（按 30% 的章节重写估），下限取 REVIEW_MAX_REVISIONS。
+
+    上限固定 20 章时，六七十章以上的稿件超出部分都要用户一次次点「继续修订」。
+    """
+    count = max(0, int(chapters or 0))
+    return max(REVIEW_MAX_REVISIONS, min(count, -(-count * 3 // 10)))
+
+
+def auto_fix_nodes_per_round(sections: int) -> int:
+    """质检自动修复每轮最多改写的章节数：按两成章节留，下限取 AUTO_FIX_MAX_NODES_PER_ROUND。"""
+    return max(AUTO_FIX_MAX_NODES_PER_ROUND, max(0, int(sections or 0)) // 5)
 # 超稿自动压缩阈值：叶子节实际字数 > 规划×该比例 且 超 600 字才压缩（写作 prompt 已
 # 硬化预算，这里只兜最差节）。BID_WIZARD_AUTO_FIX_OVERLONG_RATIO=0 关闭压缩。
 AUTO_FIX_OVERLONG_RATIO = 1.6
@@ -3933,10 +4997,12 @@ def prioritize_review_revisions(
     return actionable, pending
 
 
-def dedupe_review_findings(findings: list[dict[str, str]]) -> list[dict[str, str]]:
+def dedupe_review_findings(
+    findings: list[dict[str, str]], *, limit: int = REVIEW_FINDINGS_MAX
+) -> list[dict[str, str]]:
     """审读清单去重+封顶（2026-11-19 预发布实测：continue 轮 carried+机检补录+跨章传播
     无去重无上限，findings 120→314→978 逐轮膨胀，报告明细虚高）——同 (node,severity,
-    where,issue) 四元组只留首条，总量封顶 2×REVIEW_FINDINGS_MAX。"""
+    where,issue) 四元组只留首条，总量封顶 2×limit。"""
     seen: set[tuple] = set()
     result: list[dict[str, str]] = []
     for item in findings:
@@ -3945,7 +5011,7 @@ def dedupe_review_findings(findings: list[dict[str, str]]) -> list[dict[str, str
             continue
         seen.add(key)
         result.append(item)
-    return result[: REVIEW_FINDINGS_MAX * 2]
+    return result[: limit * 2]
 
 
 def normalize_review_findings(payload: Any, valid_node_ids: set[str]) -> list[dict[str, str]]:
@@ -4086,7 +5152,7 @@ class BidWizardReviewAgent:
                     "node_id": str(section.node_id),
                     "title": str(section.title or node.get("title") or section.node_id),
                     "content": content,
-                    "word_count": int(section.word_count or 0) or len(re.sub(r"\s", "", content)),
+                    "word_count": int(section.word_count or 0) or visible_word_count(content),
                     # 原位信息（2026-10-25 复盘）：终态编号重排须按章节原任务/原路径回写，
                     # 否则审读任务的合并视角改不到撰写任务文件，机检态≠写入态
                     "content_path": str(section.content_path or ""),
@@ -4208,7 +5274,7 @@ class BidWizardReviewAgent:
         section_path = self.workspace_dir / "sections" / f"{_safe_filename(node['node_id'])}.md"
         section_path.parent.mkdir(parents=True, exist_ok=True)
         section_path.write_text(content, encoding="utf-8")
-        word_count = len(re.sub(r"\s", "", content))
+        word_count = visible_word_count(content)
         await self._set_section_status(
             node["node_id"],
             status="generated",
@@ -4240,7 +5306,7 @@ class BidWizardReviewAgent:
         node_id = str(item.get("node_id") or "")
         if not node_id:
             return
-        word_count = len(re.sub(r"\s", "", content))
+        word_count = visible_word_count(content)
         target: Path | None = None
         src = str(item.get("content_path") or "")
         if src:
@@ -4398,7 +5464,7 @@ class BidWizardReviewAgent:
                 if any(other.startswith(node_id + ".") for other in all_ids if other != node_id):
                     continue  # 父章导语按约定精短，不参与压缩
                 content = str(item.get("content") or "")
-                actual = int(item.get("word_count") or 0) or len(re.sub(r"\s", "", content))
+                actual = int(item.get("word_count") or 0) or visible_word_count(content)
                 planned = max(
                     (int(item.get("article_count") or 2)) * (int(item.get("text_count") or 400)), 1
                 )
@@ -4496,6 +5562,8 @@ class BidWizardReviewAgent:
             "renumbered_nodes": [],
             "overlong_initial": len(overlong),
             "compressed_nodes": [],
+            # 修订后篇幅回补过的正文小节（2026-12-09）
+            "length_restored": [],
         }
         if not info["enabled"]:
             return current, checks, info
@@ -4507,6 +5575,10 @@ class BidWizardReviewAgent:
         errors = [item for item in checks if str(item.get("severity")) == "error"]
         overlong = _overlong_findings(current)
         info["overlong_initial"] = len(overlong)
+        # 重排本身就是一种修复：此时就要把「剩余 error 数」更新成重排后的实况——否则重排已经清零、
+        # 摘要里却还留着初始的数（2026-12-09 预发布 130 章的任务：初始 6 条图表重号，重排后 0 条，
+        # remaining_errors 仍是 6，排查时会被误读成「自动修复没修完」）
+        info["remaining_errors"] = len(errors)
 
         if not errors and not overlong:
             return current, checks, info
@@ -4534,7 +5606,7 @@ class BidWizardReviewAgent:
                 str(node.get("node_id"))
                 for node in spec
                 if str(node.get("node_id")) in findings
-            ][:AUTO_FIX_MAX_NODES_PER_ROUND]
+            ][: auto_fix_nodes_per_round(len(current))]
             if not affected:
                 break
             info["rounds"] = round_no
@@ -4592,6 +5664,20 @@ class BidWizardReviewAgent:
             errors = [item for item in checks if str(item.get("severity")) == "error"]
             if not errors and not _overlong_findings(current):
                 break
+        # 修订后篇幅回补（2026-12-09 预发布实测：自动修复把一章从 11,344 字改写到 9,952 字，跌到规划的
+        # 62%）。修订是整章重写，长度并不可控；被修订的正文小节若因此跌破 70%，按撰写阶段同款续写补回。
+        # 放在终态重排之前——续写新增的图表要跟着一起编号归一。
+        charts_enabled = bool(generation_options.get("charts", True)) if generation_options else True
+        current, info["length_restored"] = await self._restore_revised_short_sections(
+            current,
+            revised=set(info["revised_nodes"]),
+            spec=spec,
+            analysis=analysis,
+            requirements_text=requirements_text,
+            charts_enabled=charts_enabled,
+            fig_mode=fig_mode,
+            scoring_items=scoring_items,
+        )
         # 终态重排（2026-10-25 复盘）：循环内 LLM 修订会随手改编号/重排题注，
         # 收尾必须再归一一次，机检以归一后的态为准——保证「质检通过的=写入 Word 的」
         current = await self._renumber_and_persist(current, info=info)
@@ -4600,6 +5686,88 @@ class BidWizardReviewAgent:
         info["remaining_errors"] = len(errors)
         info["fixed_total"] = max(0, int(info["initial_errors"]) - len(errors))
         return current, checks, info
+
+    async def _restore_revised_short_sections(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        revised: set[str],
+        spec: list[dict[str, Any]],
+        analysis: dict[str, Any],
+        requirements_text: str,
+        charts_enabled: bool,
+        fig_mode: str,
+        scoring_items: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """质检修订后篇幅回补：本次被修订、且修订后不足预算 70% 的正文小节各续写一次。
+
+        返回 (新的章节列表, 回补过的章节编号)。回补失败或模型判定无可续写时保留修订后的内容——
+        回补只做锦上添花，不能影响已经完成的质检修复。
+        """
+        spec_by_id = {str(node.get("node_id") or ""): node for node in spec}
+        all_ids = [str(item.get("node_id") or "") for item in items]
+        analysis_json = json.dumps(analysis or {}, ensure_ascii=False)[:ANALYSIS_JSON_MAX_CHARS]
+        restored: list[str] = []
+        result: list[dict[str, Any]] = []
+        for item in items:
+            node_id = str(item.get("node_id") or "")
+            node = spec_by_id.get(node_id)
+            is_leaf = node is not None and not any(
+                other.startswith(node_id + ".") for other in all_ids if other != node_id
+            )
+            if node_id not in revised or not is_leaf:
+                result.append(item)
+                continue
+            heading, sep, body = str(item.get("content") or "").partition("\n")
+            body = body.lstrip("\n")
+            before = visible_word_count(body)
+            if not should_continue_section(before, node_budget_words(node)):
+                result.append(item)
+                continue
+            self._check_cancel()
+            try:
+                addition = await continue_section(
+                    self.llm,
+                    node,
+                    draft=body,
+                    analysis_json=analysis_json,
+                    requirements_text=requirements_text,
+                    spec=spec,
+                    material_chunks=_REVISION_RESTORE_MATERIAL_NOTE,
+                    charts_enabled=charts_enabled,
+                    fig_mode=fig_mode,
+                    score_items_text=render_score_items_text(
+                        score_items_for_node(spec, node, scoring_items)
+                    ),
+                )
+            except BidWizardCancelled:
+                raise
+            except Exception:
+                logger.exception(
+                    "bid-wizard auto-fix length restore failed: task=%s node=%s", self.task_id, node_id
+                )
+                result.append(item)
+                continue
+            if not addition:
+                result.append(item)
+                continue
+            new_body = append_continuation(body, addition)
+            new_content = f"{heading}\n\n{new_body}" if sep else new_body
+            item = {**item, "content": new_content, "word_count": visible_word_count(new_content)}
+            try:
+                await self._persist_section_content(item, new_content)
+            except Exception:
+                logger.exception(
+                    "bid-wizard auto-fix length restore persist failed: task=%s node=%s",
+                    self.task_id, node_id,
+                )
+            restored.append(node_id)
+            logger.info(
+                "bid-wizard auto-fix length restore: task=%s node=%s before=%d after=%d budget=%d",
+                self.task_id, node_id, before, int(item["word_count"]), node_budget_words(node),
+            )
+            result.append(item)
+        return result, restored
 
     async def run(self) -> dict[str, Any]:
         context = await self._load_context()
@@ -4678,7 +5846,7 @@ class BidWizardReviewAgent:
                     raise
                 except Exception:
                     logger.exception("bid-wizard review findings batch failed: task=%s", self.task_id)
-            findings = findings[:REVIEW_FINDINGS_MAX]
+            findings = findings[:review_findings_limit(len(chapters))]
 
         # ①.5 口径冲突定向收敛（2026-10-24 第 2 轮质量轮）：机检检出跨章口径冲突后，
         # 涉事章若无 Reader finding 就不会进修订集（上轮统一方案只落实到有意见的 2.4/2.5
@@ -4761,15 +5929,18 @@ class BidWizardReviewAgent:
             findings.extend(propagated)
         except Exception:
             logger.exception("bid-wizard finding propagation failed: task=%s", self.task_id)
-        # 去重+封顶（两分支统一收口；reader 分支此前的 [:REVIEW_FINDINGS_MAX] 只管 Reader 原始输出）
-        findings = dedupe_review_findings(findings)
+        # 去重+封顶（两分支统一收口；reader 分支此前的 [:上限] 只管 Reader 原始输出）
+        findings = dedupe_review_findings(findings, limit=review_findings_limit(len(chapters)))
 
         # ② 修订（Revise）：仅 high/medium 触发；severity 优先选章（2026-11-19 生产工单：
         # 原按大纲序截断曾把 11 个含 high 的章挤出修订集、medium-only 章反占名额），
         # 超出单轮上限的章记入 revision_pending（供「继续修订」与 UI 说明，不再静默丢弃）；
         # 续修轮沿用上轮 pending 清单（已 severity 优先）继续取满；low 只进报告
         actionable, revision_pending = prioritize_review_revisions(
-            chapters, findings, candidates=pending_nodes if is_continue else None
+            chapters,
+            findings,
+            limit=review_revision_limit(len(chapters)),
+            candidates=pending_nodes if is_continue else None,
         )
         self._publish("phase", {"phase": "revising", "section_total": len(actionable)})
         # 全稿口径基准：跨章 high 发现注入每个修订调用——口径/指标/承诺类问题跨章可见，

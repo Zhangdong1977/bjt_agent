@@ -167,10 +167,13 @@ celery_app.conf.update(
             "time_limit": 1500,
             "soft_time_limit": 1440,
         },
-        # AI编标：逐章撰写（长任务，与 bid_draft 同量级）。
+        # AI编标：逐章撰写 / 审读（长任务）。worker 侧 asyncio 时限随章数伸缩（bid_wizard_tasks.
+        # bid_wizard_write_runtime_seconds）：60 章以内 6600s，最多按 500 章取 85800s（2026-12-09
+        # 章节上限扩到 500、字数上限放到 500 万）。这里的 soft/hard 只是兜底，按最大时限留梯度，
+        # 须大于上面那个最大值。
         "backend.tasks.bid_wizard_tasks.run_bid_wizard_write": {
-            "time_limit": 7200,
-            "soft_time_limit": 6900,
+            "time_limit": 86400,
+            "soft_time_limit": 86100,
         },
         # 充值轮询：扫一批 pending 订单 + 每条调一次交行查单（最多 ~10 条 × 5s 超时），
         # 给 90s 软超时 / 120s 硬超时兜底。

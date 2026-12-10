@@ -396,6 +396,10 @@ async def test_auto_fix_turns_leak_into_targeted_finding(monkeypatch):
         async def _renumber_and_persist(self, current, info=None):
             return current
 
+        async def _restore_revised_short_sections(self, items, **kwargs):
+            # 修订后篇幅回补（2026-12-09）不在本用例的考察范围内；回补逻辑见 test_bid_wizard_length.py
+            return items, []
+
         async def _revise_section(self, node, **kwargs):
             captured.append(kwargs)
             return {
