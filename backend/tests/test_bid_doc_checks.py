@@ -84,8 +84,10 @@ def test_draft_checks_clean_sections_pass():
             "title": "架构设计",
             "content": f"## 1.1 架构设计\n\n{_leaf_body(80)}",
             "word_count": 400,
+            # 规划 400 字、实际 400 字：写足的正文小节。偏短的提示线 2026-12-09 起是 70%，
+            # 样本不能落在 50%～70% 之间，否则测的就不是「合格章节无提示」
             "article_count": 2,
-            "text_count": 300,
+            "text_count": 200,
         },
     ]
     assert draft_checks(sections) == []

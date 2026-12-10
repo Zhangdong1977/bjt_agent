@@ -53,14 +53,59 @@ export interface GenerationOptions {
 }
 
 export const GENERATION_WORD_COUNT_MIN = 1_000;
-export const GENERATION_WORD_COUNT_MAX = 1_000_000;
+/** 2026-12-09 自 100 万放到 500 万（与章节上限 500 一起放开）；超出按目录层数估算的可写篇幅时只提示、不拦截。 */
+export const GENERATION_WORD_COUNT_MAX = 5_000_000;
 /** 目录层数可选项（2026-11-19）：2-6 级，默认 4（与历史 1-4 级行为一致）。 */
 export const GENERATION_OUTLINE_DEPTH_CHOICES = [2, 3, 4, 5, 6] as const;
 export const OUTLINE_DEPTH_DEFAULT = 4;
 /** 大纲章节总数上限（含子章节），与后端 OUTLINE_MAX_NODES 一致（2026-11-25 生产工单：
- * 满额大纲再加章节只会得到「请求失败（422）」；同日上限自 60 调到 120）。AI 生成/修改超出时
+ * 满额大纲再加章节只会得到「请求失败（422）」；同日上限自 60 调到 120；2026-12-09 自 120 调到 500：
+ * 生成与审读的章节数上限扩到 500）。AI 生成/修改超出时
  * 后端按优先级取舍（保评分项章节、新增的先让位）并在 spec_notice 里说明；手工保存超出则 422。 */
-export const OUTLINE_MAX_NODES = 120;
+export const OUTLINE_MAX_NODES = 500;
+/** AI 生成大纲的章节总数上限（含后端分段扩写补上的章节，与后端 SPEC_PLAN_MAX_NODES 一致）。单次模型调用
+ * 能生成的章数另由后端按字数要求计算（60～200 章，50 万字及以下仍是 60）：首轮按它生成，可写篇幅不够时
+ * 后端再把小节分批细分，总数不超过这里。与系统上限 OUTLINE_MAX_NODES 是两回事：系统上限管手工加章节最多能到多少。 */
+export const SPEC_PLAN_MAX_NODES = 500;
+/** 篇幅口径（2026-12-09 生产复盘：要求 50 万字的任务只写出 62%，大纲规划的 56 万里有 12 万是父章节的
+ * 预算，而父章节实际只写一段导语）。含子章节的父章节按导语上限计（最多 2 段 × 每段 400 字），正文小节
+ * 按「段落数 × 每段字数」计。与后端 chapter_intro_budget / writable_plan_words 是同一规则，改一侧必须同步。 */
+export const INTRO_ARTICLE_MAX = 2;
+export const INTRO_TEXT_MAX = 400;
+/** 对账时单个正文小节的预算上限（与后端 LEAF_BUDGET_MAX 一致）：预算更高的章节要靠撰写阶段的
+ * 自动续写才能写足，16,000 字是实测续写一轮能稳定补到的量。 */
+export const LEAF_BUDGET_MAX = 16_000;
+/** 各目录层数下正文小节占大纲节点数的比例（2026-11 起生产 30 份大纲实测）。 */
+const LEAF_SHARE_BY_DEPTH: Record<number, number> = { 2: 0.8, 3: 0.65, 4: 0.6, 5: 0.58, 6: 0.55 };
+
+/** 单章规划篇幅 = 段落数 × 每段字数（缺省值与后端 node_budget_words 一致：段数缺省 2、每段字数缺省 400）。 */
+export function plannedWords(node: WizardSpecNode): number {
+  return Math.max(1, node.article_count || 2) * Math.max(1, node.text_count || 400);
+}
+
+/** 含子章节的父章节只写章首导语，篇幅按导语上限计（后端 chapter_intro_budget 同口径）。 */
+export function introPlanWords(node: WizardSpecNode): number {
+  return (
+    Math.min(Math.max(1, node.article_count || 2), INTRO_ARTICLE_MAX) *
+    Math.min(Math.max(1, node.text_count || 400), INTRO_TEXT_MAX)
+  );
+}
+
+/** 大纲的可写篇幅：正文小节按规划篇幅计，父章节按导语上限计（后端 writable_plan_words 同口径）。
+ * 大纲按目录顺序排列，紧随其后的节点层级更深即为父章节——按结构判定，编辑中尚未保存时同样准确。 */
+export function writablePlanWords(nodes: WizardSpecNode[]): number {
+  return nodes.reduce((sum, node, index) => {
+    const isParent = (nodes[index + 1]?.level ?? 0) > node.level;
+    return sum + (isParent ? introPlanWords(node) : plannedWords(node));
+  }, 0);
+}
+
+/** 按目录层数估算一次生成最多能写出的字数（后端 max_writable_words 同口径）：规划章数上限 × 正文小节占比
+ * × 单节预算上限。只用于填写字数要求时的事前提示。 */
+export function maxWritableWords(depth: number): number {
+  const share = LEAF_SHARE_BY_DEPTH[depth] ?? 0.6;
+  return Math.round(SPEC_PLAN_MAX_NODES * share * LEAF_BUDGET_MAX);
+}
 /** 章节各字段的可编辑范围，与后端 SpecNode 约束一致（越界的值后端会拒）。 */
 export const SPEC_TITLE_MAX_CHARS = 200;
 export const SPEC_SUMMARY_MAX_CHARS = 2_000;
@@ -70,9 +115,9 @@ export const SPEC_ARTICLE_COUNT_MAX = 8;
 export const SPEC_TEXT_COUNT_MIN = 100;
 export const SPEC_TEXT_COUNT_MAX = 3_000;
 export const SPEC_CHARTS_MAX = 6;
-/** 字数快捷档（决策 40）：5万/10万/20万/30万/50万/80万/100万 */
+/** 字数快捷档（决策 40）：5万/10万/20万/30万/50万/80万/100万；2026-12-09 字数上限放到 500 万后追加 200万/300万/500万 */
 export const GENERATION_WORD_COUNT_PRESETS = [
-  50_000, 100_000, 200_000, 300_000, 500_000, 800_000, 1_000_000,
+  50_000, 100_000, 200_000, 300_000, 500_000, 800_000, 1_000_000, 2_000_000, 3_000_000, 5_000_000,
 ];
 
 /** 「额外的需求」问答历史条目（决策 43）。 */

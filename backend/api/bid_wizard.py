@@ -82,6 +82,8 @@ _QA_HEAVY_TIMEOUT_SECONDS = 300
 # AI 修改是整份重写：输出时长随大纲章数增长，思考长度另算（真实模型实测：60 章 49~90s、
 # 118 章 58s；思考长的时候 60 章也会冲破 120s——2026-11-25 生产工单里就有一次 504）。
 # 章节上限调到 120 后按当前大纲章数给预算，封顶取重交互预算。
+# 2026-12-09 章节上限扩到 500：真实模型实测整份重写 445 章约 80s、500 章约 93s（原有章节保留 99% 以上），
+# 300s 的封顶仍然够用，超大大纲不需要另行拦截。
 _SPEC_REVISE_BASE_SECONDS = 60
 _SPEC_REVISE_SECONDS_PER_NODE = 2.0
 # 「额外的需求」问答历史上限（决策 43）：超出丢最旧，防向导行 JSON 无界膨胀
@@ -1556,11 +1558,16 @@ async def _reject_spec_over_limit(request: Request) -> None:
 
 
 def _with_spec_notice(wizard: BidWizard, fit_report: SpecFitReport) -> WizardResponse:
-    """生成/修订的响应附上大纲取舍与合并的说明（spec_notice 只随本次响应下发、不落库）。"""
+    """生成/修订的响应附上大纲取舍、合并与字数对账的说明（spec_notice 只随本次响应下发、不落库）。"""
     response = WizardResponse.model_validate(wizard)
-    response.spec_notice = "\n".join(
-        part for part in (fit_report.notice, fit_report.merged_notice) if part
-    ) or None
+    response.spec_notice = (
+        "\n".join(
+            part
+            for part in (fit_report.notice, fit_report.merged_notice, fit_report.word_notice)
+            if part
+        )
+        or None
+    )
     return response
 
 

@@ -210,9 +210,15 @@ _MAX_ISSUES = 20
 
 
 def assemble_checks(
-    md: str, skip_types: tuple[str, ...] = (), style_card: dict | None = None
+    md: str,
+    skip_types: tuple[str, ...] = (),
+    style_card: dict | None = None,
+    limit: int = _MAX_ISSUES,
 ) -> list[dict[str, str]]:
     """纯文本全文档机检；返回问题列表（空列表=全部通过）。
+
+    limit：返回条数上限（默认 _MAX_ISSUES）。wizard draft_checks 按章数放宽——全稿同名标题一多，
+    固定 20 条会把排在后面的禁用词 error 挤掉（2026-12-09 章节上限扩到 500）。
 
     skip_types：在封顶前丢弃的检查类型。wizard draft_checks 用它排除 empty_section——
     拼接的章节标题行后紧跟正文小节标题会产生大量空章节假阳性，若截断后才过滤，
@@ -277,15 +283,19 @@ def assemble_checks(
 
     if skip_types:
         issues = [issue for issue in issues if issue["type"] not in skip_types]
-    return issues[:_MAX_ISSUES]
+    return issues[:limit]
 
 
 # --------------------------------------------------------------------------- wizard 撰写期全稿机检（23 号 O1/O6）
 
 # 只报告不改写；severity: error=建议重生成该章，warning=人工确认
+# 全稿条数上限：章数不多时封顶 30 条；2026-12-09 章节上限扩到 500 起按「每两章一条」放宽——
+# 固定 30 条时排在后面的章节有 error 也进不了清单，自动修复与终态报告都看不到它们。
 _DRAFT_MAX_ISSUES = 30
-# 叶子节篇幅低于规划值的该比例时告警（SOP check_leaf ≥500 字的产品化：按各章规划值比例而非硬编码）
-_LEAF_WORD_RATIO = 0.5
+# 叶子节篇幅低于规划值的该比例时告警（SOP check_leaf ≥500 字的产品化：按各章规划值比例而非硬编码）。
+# 2026-12-09 起由 0.5 提到 0.7：撰写阶段对不足 70% 的正文小节已自动续写过一轮，仍不足的才值得提示
+# （此前 50 万字的任务全稿只到规划的 56%，终态机检只报出 3 条偏短提示）
+_LEAF_WORD_RATIO = 0.7
 # 叶子节篇幅高于规划值的该比例时提示（2026-10-23 预发布实测：表格+长文惯性让全稿到规划的 2 倍，
 # 超稿无判据则篇幅与费用悄悄翻倍——只提示不阻断）
 _LEAF_OVER_WORD_RATIO = 2.0
@@ -629,7 +639,7 @@ def caption_duplication_issues(sections: list[dict]) -> list[dict[str, str]]:
                           "全稿图表编号必须唯一：本章该图表及其正文引用改用本章未占用的编号"
                           % (key[0], key[1], key[2], seen[key], count),
             })
-    return issues[:8]
+    return issues[: max(8, len(sections) // 25)]
 
 
 # 图表围栏语言 → 计数（规划图缺失核对实际成稿图数；mermaid/bidfig 两种引擎）
@@ -676,7 +686,8 @@ def planned_chart_issues(
                 "detail": "本章图表规划 %d 张图，成稿仅 %d 张（计划：%s）——按图表计划补齐缺图，"
                           "图表数据与本章正文一致，不得删除既有内容" % (len(fig_plans), actual, titles),
             })
-    return issues[:12]
+    # 上限随章数放宽：固定 12 条时章数一多，后面章节缺图的 error 进不了清单、不会被自动修复
+    return issues[: max(12, len(sections) // 4)]
 
 
 def renumber_captions(sections: list[dict]) -> tuple[list[dict], dict[str, Any]]:
@@ -880,7 +891,8 @@ def draft_checks(
     """wizard 撰写完成期全稿机检（逐章 md 已含各自标题行）。
 
     sections 每项：{node_id, title, content, word_count?, article_count?, text_count?}
-    返回 [{severity, node_id, type, detail}]（node_id 为空串=全稿级），封顶 30 条。
+    返回 [{severity, node_id, type, detail}]（node_id 为空串=全稿级），章数不多时封顶 30 条、
+    随章数放宽（见 _DRAFT_MAX_ISSUES）。
 
     style_card（23 号 O4）：口径卡驱动的统一称谓/禁用词检查（不传=硬编码同义对，兼容存量）。
     planned_figures（2026-10-25）：{node_id: 大纲图表规划项列表}，启用规划图兑现核对。
@@ -918,6 +930,7 @@ def draft_checks(
     valid = [s for s in sections if isinstance(s, dict) and str(s.get("node_id") or "")]
     if not valid:
         return issues
+    max_issues = max(_DRAFT_MAX_ISSUES, len(valid) // 2)
 
     joined = "\n\n".join(str(s.get("content") or "") for s in valid)
     # 空章节检查换成本模块逐节口径：父章与直属子节同批时只写导语（合法地短）、
@@ -925,7 +938,7 @@ def draft_checks(
     # 防止 40+ 条噪音占满配额挤掉真问题；同等问题由下方 missing_content + short/overlong 覆盖。
     # ai_flavor 同理跳过拼合层（下方逐章定位更可操作，避免同一条痕既报全稿又报章节）
     for base in assemble_checks(
-        joined, skip_types=("empty_section", "ai_flavor"), style_card=style_card
+        joined, skip_types=("empty_section", "ai_flavor"), style_card=style_card, limit=max_issues
     ):
         # 口径卡禁用词（残留）升级 error（⑪）：其余 assemble 层问题维持 warning
         severity = "error" if base["type"] == "forbidden_word" else "warning"
@@ -1040,4 +1053,4 @@ def draft_checks(
     others = [item for item in issues if str(item.get("severity")) != "error"]
     overlong = [item for item in others if item.get("type") == "overlong_section"][:10]
     others = [item for item in others if item.get("type") != "overlong_section"] + overlong
-    return (errors_first + others)[:_DRAFT_MAX_ISSUES]
+    return (errors_first + others)[:max_issues]

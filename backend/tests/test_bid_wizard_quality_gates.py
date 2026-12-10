@@ -415,8 +415,10 @@ def _titles(nodes):
     return [node["title"] for node in nodes]
 
 
-# 一级章各带两个二级小节，三个一章正好凑成满额大纲
+# 一级章各带两个二级小节，三个一章正好凑成满额大纲。上限不是 3 的倍数时（500 = 3 × 166 + 2），
+# 多出来的名额给第 0 章加小节——不产生会被脱独生逻辑并掉的独生章节
 _FULL_CHAPTERS = OUTLINE_MAX_NODES // 3
+_PAD_CHILDREN = 2 + OUTLINE_MAX_NODES % 3
 
 
 def _wide_outline(prefix, extra=()):
@@ -424,8 +426,8 @@ def _wide_outline(prefix, extra=()):
     nodes = []
     for index in range(_FULL_CHAPTERS):
         nodes.append(_outline_node(f"{prefix}{index}", 1))
-        nodes.append(_outline_node(f"{prefix}{index}甲", 2))
-        nodes.append(_outline_node(f"{prefix}{index}乙", 2))
+        for name in "甲乙丙丁"[: _PAD_CHILDREN if index == 0 else 2]:
+            nodes.append(_outline_node(f"{prefix}{index}{name}", 2))
     return nodes + list(extra)
 
 
@@ -477,12 +479,14 @@ async def test_generate_spec_fits_over_limit_outline_instead_of_tail_cut():
 
 
 @pytest.mark.asyncio
-async def test_outline_limit_raised_to_120_without_changing_generation_size():
-    """上限（2026-11-25）自 60 调到 120。系统上限管「最多能有多少章」：V1 内核（向导复用）与
-    V1 接口层那份独立副本必须一致；前端 bidWizard.ts 的同名常量与之对应（改这里必须同步改那里）。
+async def test_outline_limit_raised_without_changing_generation_size():
+    """系统上限管「最多能有多少章」：V1 内核（向导复用）与 V1 接口层那份独立副本必须一致；前端
+    bidWizard.ts 的同名常量与之对应（改这里必须同步改那里）。2026-11-25 自 60 调到 120，
+    2026-12-09 自 120 调到 500（生成与审读的章节数上限扩到 500）。
 
-    生成规模不随系统上限走：真实模型把提示词里的上限当目标凑满（写 60 恰好输出 60 个节点），
-    所以规划上限单独留在 60，V1 提示词同理。工单当天的 63 个节点在新上限下原样保留，
+    生成规模不随上限走：真实模型把提示词里的上限当目标凑满（写 60 恰好输出 60 个节点），
+    所以单次调用生成的章数上限（SPEC_PASS_MAX_NODES）仍是 60，V1 提示词同理；规划上限
+    SPEC_PLAN_MAX_NODES 是分段扩写后允许的总章数。工单当天的 63 个节点在新上限下原样保留，
     排在最后的评分项响应章不再被截尾。
     """
     from pydantic import ValidationError
@@ -490,7 +494,8 @@ async def test_outline_limit_raised_to_120_without_changing_generation_size():
     from backend.agent import bid_draft_agent
     from backend.schemas import bid_draft
 
-    assert OUTLINE_MAX_NODES == 120 and wiz.SPEC_PLAN_MAX_NODES == 60
+    assert OUTLINE_MAX_NODES == 500 and wiz.SPEC_PLAN_MAX_NODES == 500
+    assert wiz.SPEC_PASS_MAX_NODES == 60 and wiz.SPEC_PASS_MAX_NODES < wiz.SPEC_PLAN_MAX_NODES
     assert bid_draft.OUTLINE_MAX_NODES == OUTLINE_MAX_NODES
 
     incident = [  # 20 个一级章各带两个二级小节 + 追加在末尾的三个评分项响应章 = 63 个
@@ -519,7 +524,7 @@ async def test_outline_limit_raised_to_120_without_changing_generation_size():
     assert len(spec) == 63 and report.overflow == 0 and report.notice == ""
     assert not wiz.gate_blocking_scoring_items(spec, _ANALYSIS)
 
-    # V1 接口层：用户自带的 120 章大纲收下，121 章拒
+    # V1 接口层：用户自带的 500 章大纲收下，501 章拒
     outline = [{"title": f"章{index}", "level": 1} for index in range(OUTLINE_MAX_NODES)]
     accepted = bid_draft.BidDraftTaskCreate(project_id="p", tender_document_id="t", outline=outline)
     assert len(accepted.outline) == OUTLINE_MAX_NODES
@@ -532,7 +537,9 @@ async def test_outline_limit_raised_to_120_without_changing_generation_size():
 @pytest.mark.asyncio
 async def test_generate_spec_within_limit_reports_nothing():
     """不超限：不取舍、说明为空——普通大纲的生成结果与修复前逐字节一致。"""
-    outputs = [_wide_outline("章", _COVERAGE_EXTRA)[:40]]
+    # 取到第 12 章末尾（第 0 章因凑整多带小节），不在章节中间截断
+    within_limit = _wide_outline("章", _COVERAGE_EXTRA)[: (1 + _PAD_CHILDREN) + 12 * 3]
+    outputs = [within_limit]
 
     class _LLM:
         async def generate_json(self, system_prompt, user_prompt):
@@ -542,7 +549,7 @@ async def test_generate_spec_within_limit_reports_nothing():
     spec = await wiz.generate_spec(
         _LLM(), analysis={}, requirements_text="", material_index_text="", report=report
     )
-    assert len(spec) == 40 and report.overflow == 0 and report.notice == ""
+    assert len(spec) == len(within_limit) == 41 and report.overflow == 0 and report.notice == ""
 
 
 @pytest.mark.asyncio
@@ -566,8 +573,8 @@ def _big_current_spec():
     spec = []
     for index in range(_FULL_CHAPTERS):
         spec.append({"title": f"第{index}章", "level": 1, "summary": "章摘要" * 100, "article_count": 1, "text_count": 400, "charts": None})
-        spec.append({"title": f"第{index}节甲", "level": 2, "summary": "节摘要" * 100, "article_count": 1, "text_count": 400, "charts": None})
-        spec.append({"title": f"第{index}节乙", "level": 2, "summary": "节摘要" * 100, "article_count": 1, "text_count": 400, "charts": None})
+        for name in "甲乙丙丁"[: _PAD_CHILDREN if index == 0 else 2]:
+            spec.append({"title": f"第{index}节{name}", "level": 2, "summary": "节摘要" * 100, "article_count": 1, "text_count": 400, "charts": None})
     spec[-2]["summary"] = "END-MARKER-末节摘要" + "节摘要" * 100
     return spec
 
