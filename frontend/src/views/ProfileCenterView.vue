@@ -74,13 +74,13 @@ const orderColumns = computed(() => [
   { title: "订单金额", dataIndex: "order_amount_cents" },
   { title: "实际付款金额", dataIndex: "actual_payment_cents" },
   { title: "优惠券", dataIndex: "coupon_amount_cents" },
-  { title: "积分抵扣金额", dataIndex: "points_amount_cents" },
-  { title: "充值点数", dataIndex: "recharge_points" },
-  { title: "赠送点数", dataIndex: "gift_points" },
-  { title: "已使用点数", dataIndex: "consumed_points" },
-  { title: "剩余点数", dataIndex: "remaining_points" },
-  { title: "点数状态", dataIndex: "points_status" },
-  { title: "点数到期时间", dataIndex: "points_expires_at" },
+  { title: "豆抵扣金额", dataIndex: "points_amount_cents" },
+  { title: "充值积分", dataIndex: "recharge_points" },
+  { title: "赠送积分", dataIndex: "gift_points" },
+  { title: "已使用积分", dataIndex: "consumed_points" },
+  { title: "剩余积分", dataIndex: "remaining_points" },
+  { title: "积分状态", dataIndex: "points_status" },
+  { title: "积分到期时间", dataIndex: "points_expires_at" },
   { title: "充值后余额", dataIndex: "current_balance_wen" },
 ]);
 
@@ -90,21 +90,21 @@ const consumptionColumns = computed(() => [
   { title: "消费时间", dataIndex: "consumed_at", width: 170 },
   { title: "结算订单", dataIndex: "settlement_order_nos", width: 180 },
   { title: "项目名称", dataIndex: "project_name" },
-  { title: "消费前点数", dataIndex: "points_before", width: 110 },
-  { title: "销售点数", dataIndex: "sales_points", width: 100 },
-  { title: "消费后剩余点数", dataIndex: "points_after", width: 120 },
-  { title: "赠送点数扣除", dataIndex: "gift_points_used", width: 110 },
-  { title: "充值点数扣除", dataIndex: "recharge_points_used", width: 110 },
-  { title: "获得积分", dataIndex: "earned_points", width: 90 },
+  { title: "消费前积分", dataIndex: "points_before", width: 110 },
+  { title: "销售积分", dataIndex: "sales_points", width: 100 },
+  { title: "消费后剩余积分", dataIndex: "points_after", width: 120 },
+  { title: "赠送积分扣除", dataIndex: "gift_points_used", width: 110 },
+  { title: "充值积分扣除", dataIndex: "recharge_points_used", width: 110 },
+  { title: "获得豆", dataIndex: "earned_points", width: 90 },
   { title: "使用人", dataIndex: "used_by", width: 110 },
-  { title: "扣点详情", dataIndex: "actions", width: 100 },
+  { title: "扣积分详情", dataIndex: "actions", width: 100 },
 ]);
 
 const couponColumns = [
   { title: "序号", dataIndex: "index", width: 70 },
   { title: "兑换码", dataIndex: "code" },
   { title: "优惠券金额", dataIndex: "amount_cents" },
-  { title: "赠送点数", dataIndex: "gift_points" },
+  { title: "赠送积分", dataIndex: "gift_points" },
   { title: "有效期", dataIndex: "valid_until" },
   { title: "状态", dataIndex: "status" },
 ];
@@ -455,9 +455,9 @@ onMounted(() => {
               </dl>
               <div class="active-order-card__balance">
                 <div class="active-order-card__balance-label">
-                  <span>剩余点数</span>
+                  <span>剩余积分</span>
                   <strong>
-                    {{ formatPoints(order.remaining_points) }} / {{ formatPoints(order.total_points) }} 点
+                    {{ formatPoints(order.remaining_points) }} / {{ formatPoints(order.total_points) }} 积分
                   </strong>
                 </div>
                 <a-progress
@@ -541,7 +541,7 @@ onMounted(() => {
                     {{ record.points_amount_cents ? formatCents(record.points_amount_cents) : "-" }}
                   </template>
                   <template v-else-if="column.dataIndex === 'consumed_points' || column.dataIndex === 'remaining_points' || column.dataIndex === 'recharge_points' || column.dataIndex === 'gift_points'">
-                    {{ formatPoints(record[column.dataIndex]) }}点
+                    {{ formatPoints(record[column.dataIndex]) }}积分
                   </template>
                   <template v-else-if="column.dataIndex === 'points_status'">
                     <span :class="['badge', orderPointsStatusClass(record.points_status)]">
@@ -552,7 +552,7 @@ onMounted(() => {
                     {{ formatDateTime(record.points_expires_at) }}
                   </template>
                   <template v-else-if="column.dataIndex === 'current_balance_wen'">
-                    {{ record.current_balance_wen != null ? `${formatPoints(record.current_balance_wen)}点` : "-" }}
+                    {{ record.current_balance_wen != null ? `${formatPoints(record.current_balance_wen)}积分` : "-" }}
                   </template>
                 </template>
               </a-table>
@@ -584,13 +584,13 @@ onMounted(() => {
                     {{ record.settlement_order_nos || "-" }}
                   </template>
                   <template v-else-if="column.dataIndex === 'points_before'">
-                    {{ formatPoints((Number(record.recharge_balance_before) || 0) + (Number(record.gift_balance_before) || 0)) }}点
+                    {{ formatPoints((Number(record.recharge_balance_before) || 0) + (Number(record.gift_balance_before) || 0)) }}积分
                   </template>
                   <template v-else-if="column.dataIndex === 'sales_points' || column.dataIndex === 'gift_points_used' || column.dataIndex === 'recharge_points_used'">
-                    {{ formatPoints(record[column.dataIndex]) }}点
+                    {{ formatPoints(record[column.dataIndex]) }}积分
                   </template>
                   <template v-else-if="column.dataIndex === 'points_after'">
-                    {{ formatPoints((Number(record.recharge_balance_after) || 0) + (Number(record.gift_balance_after) || 0)) }}点
+                    {{ formatPoints((Number(record.recharge_balance_after) || 0) + (Number(record.gift_balance_after) || 0)) }}积分
                   </template>
                   <template v-else-if="column.dataIndex === 'earned_points'">
                     {{ record.earned_points }}分
@@ -610,7 +610,7 @@ onMounted(() => {
               <h2>API Key（Skill / 开放接入）</h2>
               <p class="api-key-intro">
                 用于 WorkBuddy 技能「标捷通·AI标书检查与查重」或其他开放 API 客户端调用 AI 标书检查/查重。
-                Key 只在生成时完整展示一次，请立即复制保存；任务按点计费，与网页端同一账户余额。
+                Key 只在生成时完整展示一次，请立即复制保存；任务按积分计费，与网页端同一账户余额。
               </p>
               <div class="api-key-toolbar">
                 <a-button
@@ -690,7 +690,7 @@ onMounted(() => {
                 {{ record.benefit_type === 'cash' ? formatCents(record.amount_cents) : '-' }}
               </template>
               <template v-else-if="column.dataIndex === 'gift_points'">
-                {{ record.benefit_type === 'gift' ? `${formatPoints(record.gift_points)}点` : '-' }}
+                {{ record.benefit_type === 'gift' ? `${formatPoints(record.gift_points)}积分` : '-' }}
               </template>
               <template v-else-if="column.dataIndex === 'valid_until'">
                 {{ formatDate(record.valid_until) }}
@@ -704,11 +704,11 @@ onMounted(() => {
           </a-table>
         </a-tab-pane>
       </a-tabs>
-      <a-modal v-model:open="allocationOpen" title="本次消费扣点明细" :footer="null" width="760px">
+      <a-modal v-model:open="allocationOpen" title="本次消费扣积分明细" :footer="null" width="760px">
         <a-table :data-source="allocations" row-key="id" size="small" :pagination="false">
-          <a-table-column title="点数类型" data-index="lot_type"><template #default="{ text }">{{ text === 'gift' ? '赠送点数' : '充值点数' }}</template></a-table-column>
-          <a-table-column title="扣除点数" data-index="points"><template #default="{ text }">{{ formatPoints(text) }}</template></a-table-column>
-          <a-table-column title="每点折合价值" data-index="unit_value_yuan"><template #default="{ text }">￥{{ Number(text || 0).toFixed(6) }}</template></a-table-column>
+          <a-table-column title="积分类型" data-index="lot_type"><template #default="{ text }">{{ text === 'gift' ? '赠送积分' : '充值积分' }}</template></a-table-column>
+          <a-table-column title="扣除积分" data-index="points"><template #default="{ text }">{{ formatPoints(text) }}</template></a-table-column>
+          <a-table-column title="每积分折合价值" data-index="unit_value_yuan"><template #default="{ text }">￥{{ Number(text || 0).toFixed(6) }}</template></a-table-column>
           <a-table-column title="折合收入" data-index="folded_income_yuan"><template #default="{ text }">￥{{ Number(text || 0).toFixed(2) }}</template></a-table-column>
           <a-table-column title="该批次到期时间" data-index="expires_at"><template #default="{ text }">{{ formatDateTime(text) }}</template></a-table-column>
         </a-table>
@@ -726,7 +726,7 @@ onMounted(() => {
             <a-input v-model:value="apiKeyName" placeholder="default" :maxlength="100" />
           </a-form-item>
           <p class="api-key-intro">
-            Key 只在生成后完整展示一次。生成前请确认账户已可登录本平台并有可用点数。
+            Key 只在生成后完整展示一次。生成前请确认账户已可登录本平台并有可用积分。
           </p>
         </a-form>
       </a-modal>

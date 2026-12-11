@@ -140,7 +140,7 @@ async function notifyFreeTrialOnce() {
   Modal.info({
     title: "免费试用说明",
     content:
-      "解读招标文件与需求问卷可免费试用；生成编写大纲起需要消耗点数。" +
+      "解读招标文件与需求问卷可免费试用；生成编写大纲起需要消耗积分。" +
       "免费试用每个自然日有次数上限，用完后充值即可继续。",
     okText: "我知道了",
   });
@@ -345,7 +345,7 @@ function onRestoreProject(item: WizardListItem) {
 function onDeleteProject(item: WizardListItem) {
   Modal.confirm({
     title: "永久删除该项目？",
-    content: "素材与生成产物将永久删除、不可恢复；已消耗点数不退。请确认不再需要该项目。",
+    content: "素材与生成产物将永久删除、不可恢复；已消耗积分不退。请确认不再需要该项目。",
     okText: "永久删除",
     okType: "danger",
     cancelText: "取消",
@@ -407,7 +407,7 @@ async function withBusy(name: string, action: () => Promise<void>): Promise<bool
   } catch (error) {
     // 402 计费闸门弹「点数余额不足」提示框（含去充值入口），覆盖撰写/重生成/审读/问答等
     // 所有经 withBusy 的计费提交；其余错误维持页面文案
-    if (!notifyInsufficientBalance(error, "点数余额不足，无法发起任务。")) {
+    if (!notifyInsufficientBalance(error, "积分余额不足，无法发起任务。")) {
       pageError.value = friendlyError(error, "操作失败，请稍后重试");
     }
     return false;
@@ -579,7 +579,7 @@ async function uploadMaterialsResilient(
         const reason = friendlyError(error, "上传失败");
         if (status === 402) {
           // 弹「点数余额不足」提示框（一键去充值）；abortedReason 仍带回页面说明中止原因
-          notifyInsufficientBalance(error, "点数余额不足，已中止剩余素材上传。");
+          notifyInsufficientBalance(error, "积分余额不足，已中止剩余素材上传。");
           return { uploaded, failed, abortedReason: reason };
         }
         if (status === 409) {
@@ -624,7 +624,7 @@ function onUploadMaterials(event: Event) {
     let costText = "按实际用量计费";
     if (estimate) {
       costText = `预计索引消耗约 ${(estimate.estimated_tokens / 1000).toFixed(1)} 千 token`;
-      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 点）`;
+      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 积分）`;
     }
     const confirmed = await new Promise<boolean>((resolve) => {
       Modal.confirm({
@@ -1583,7 +1583,7 @@ function onSupplementFilesChange(event: Event) {
       let costText = "按实际用量计费";
       if (estimate) {
         costText = `预计索引消耗约 ${(estimate.estimated_tokens / 1000).toFixed(1)} 千 token`;
-        if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 点）`;
+        if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 积分）`;
       }
       const confirmed = await new Promise<boolean>((resolve) => {
         Modal.confirm({
@@ -3170,7 +3170,7 @@ function onStartReview() {
     let costText = "按实际用量计费";
     if (estimate) {
       costText = `${estimate.chapters} 章约 ${(estimate.total_words / 10000).toFixed(1)} 万字，预计约 ${(estimate.estimated_tokens / 1000).toFixed(1)} 千 token`;
-      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 点）`;
+      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 积分）`;
     }
     const confirmed = await new Promise<boolean>((resolve) => {
       Modal.confirm({
@@ -3243,7 +3243,7 @@ function onStartReviewContinue() {
     let costText = "按实际用量计费";
     if (estimate) {
       costText = `待修订 ${estimate.chapters} 章约 ${(estimate.total_words / 10000).toFixed(1)} 万字，预计约 ${(estimate.estimated_tokens / 1000).toFixed(1)} 千 token`;
-      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 点）`;
+      if (estimate.estimated_points != null) costText += `（约 ${estimate.estimated_points} 积分）`;
     }
     const confirmed = await new Promise<boolean>((resolve) => {
       Modal.confirm({
@@ -3476,10 +3476,10 @@ onUnmounted(() => {
       <img :src="logoUrl" alt="标书审查智能体" class="panel-logo">
       <div class="account-strip" aria-label="账户余额">
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconWallet})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}点</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}积分</span>
         </span>
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconPoints})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}积分</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}豆</span>
         </span>
         <RechargeEntry />
       </div>
@@ -3524,14 +3524,14 @@ onUnmounted(() => {
     <!-- 完整操作指引（2026-10-25 用户需求）：hero 常驻入口随时展开，四步主流程 + 成稿后推荐顺序 + 常见问题 -->
     <section v-if="showGuide" class="card full-guide-card">
       <h3>标书生成 · 完整操作指引</h3>
-      <p class="hint" style="margin:0 0 8px">前提：已安装标捷通插件并登录，在 Word 中打开「标书生成」进入本页；点数余额见右上角，AI 生成/审读按用量消耗点数。</p>
+      <p class="hint" style="margin:0 0 8px">前提：已安装标捷通插件并登录，在 Word 中打开「标书生成」进入本页；积分余额见右上角，AI 生成/审读按用量消耗积分。</p>
       <ol class="guide-steps">
         <li><b>步骤一 · 素材准备</b>：上传招标文件（必填，可多份）与公司素材（资质业绩、方案资料、历史标书模板等）。系统自动解析并建立素材索引，解析与索引完成前「下一步」不可点；历史标书会被识别为「历史模板」，生成大纲时参照其目录结构。</li>
         <li><b>步骤二 · 需求确认</b>：①先填「生成要求」——字数必填、选择是否配图；②点「开始检查」，AI 对照招标要求检查素材并向你提问，逐条作答（可直接采纳建议答案，也可改为实际情况）；③逐条确认「应答口径」；④其他要求写入「额外的需求」（可选）。需求变化后可点「再次检查」让 AI 复查。</li>
         <li><b>步骤三 · 编写大纲</b>：生成前可选「目录层数」（2-6 级，默认 4 级）；AI 生成目录、每章摘要与图表规划；可拖拽调整章节顺序、编辑内容，或用一句话让「AI 修改」调整。点「下一步：逐章撰写（确认大纲）」时系统会核对技术类评分项是否都有章节响应——有漏项会提示补章（可用 AI 修改或手动添加），补齐后才能确认。</li>
         <li><b>步骤四 · 逐章撰写</b>：点「开始撰写」前先在 Word 中点好要开始插入的位置（锚点）；流程固定为全文生成 → 推荐先「AI 审读优化全稿」→ 再统一写入 Word。撰写在云端进行，可离开页面，重新进入自动恢复进度。</li>
       </ol>
-      <p class="guide-sub"><b>成稿后推荐顺序</b>：①「AI 审读优化全稿」——AI 通读全文找出影响得分的问题并自动修订重点章节（消耗点数，提交前先出预估）；②机检不合格项（图表编号、占位、失效引用、措辞红线等）系统已自动修复并复检，质检报告只呈现合格状态；③「写入 Word」统一输出，写入后每章可单独重写、替换或移除；④「复制全稿文本」可粘贴到任意编辑器继续加工。</p>
+      <p class="guide-sub"><b>成稿后推荐顺序</b>：①「AI 审读优化全稿」——AI 通读全文找出影响得分的问题并自动修订重点章节（消耗积分，提交前先出预估）；②机检不合格项（图表编号、占位、失效引用、措辞红线等）系统已自动修复并复检，质检报告只呈现合格状态；③「写入 Word」统一输出，写入后每章可单独重写、替换或移除；④「复制全稿文本」可粘贴到任意编辑器继续加工。</p>
       <p class="guide-sub"><b>常见问题</b>：页面与 Word 断开→点「重新连接文档」；想把已写入内容挪到别的位置→「移除全部 AI 内容」（一次 Ctrl+Z 可整体恢复），再到目标位置「重新写入 Word」；某章不满意→在该章节上点「重生成」，完成后用「替换 Word 中本章」更新旧章。</p>
     </section>
 
@@ -3621,7 +3621,7 @@ onUnmounted(() => {
               </span>
             </li>
           </ul>
-          <p class="hint">恢复＝回到归档前进度继续生成；删除＝素材与生成产物永久清除、不可恢复（已消耗点数不退）。</p>
+          <p class="hint">恢复＝回到归档前进度继续生成；删除＝素材与生成产物永久清除、不可恢复（已消耗积分不退）。</p>
         </div>
       </section>
     </template>
@@ -4318,7 +4318,7 @@ onUnmounted(() => {
             <!-- 2026-11-29 付费墙后移：零余额用户的付费墙就在这个按钮上（解读与问卷已免费试用），
                  点下去后端回 402 并弹「去充值」；这里先常驻一行说明，不让用户点了才知道 -->
             <p v-if="zeroBalance" class="hint" style="margin:8px 0 0">
-              当前可用点数为 0：生成编写大纲需要消耗点数（解读与问卷为免费试用）。
+              当前可用积分为 0：生成编写大纲需要消耗积分（解读与问卷为免费试用）。
               <button type="button" class="link-btn" @click="openRecharge">去充值</button>
             </p>
             <div v-if="busy === 'spec'" class="status-row">
@@ -4564,7 +4564,7 @@ onUnmounted(() => {
                   type="button"
                   class="primary"
                   :disabled="Boolean(busy)"
-                  title="AI 通读全稿找出影响得分的问题并自动修订重点章节（消耗点数，提交前先出预估确认）"
+                  title="AI 通读全稿找出影响得分的问题并自动修订重点章节（消耗积分，提交前先出预估确认）"
                   @click="onStartReview"
                 >{{ busy === "review" ? "AI 审读优化中…" : "AI 审读优化全稿（推荐先做）" }}</button>
                 <button
@@ -4592,7 +4592,7 @@ onUnmounted(() => {
                 type="button"
                 class="link-btn"
                 :disabled="Boolean(busy)"
-                title="AI 通读全稿找出影响得分的问题并自动修订重点章节（消耗点数，提交前先出预估确认）"
+                title="AI 通读全稿找出影响得分的问题并自动修订重点章节（消耗积分，提交前先出预估确认）"
                 @click="onStartReview"
               >{{ busy === "review" ? "AI 审读优化中…" : "AI 审读优化全稿" }}</button>
               <button

@@ -81,7 +81,7 @@ const availableCoupons = computed(() =>
 
 const couponOptions = computed(() =>
   availableCoupons.value.map((coupon) => ({
-    label: `${coupon.benefit_type === "gift" ? `赠送${formatPoints(coupon.gift_points)}点` : `${formatYuan(coupon.amount_cents)}优惠`}（门槛${formatYuan(coupon.threshold_amount_cents)}，有效期至 ${formatDate(coupon.valid_until)}）`,
+    label: `${coupon.benefit_type === "gift" ? `赠送${formatPoints(coupon.gift_points)}积分` : `${formatYuan(coupon.amount_cents)}优惠`}（门槛${formatYuan(coupon.threshold_amount_cents)}，有效期至 ${formatDate(coupon.valid_until)}）`,
     value: coupon.id,
   })),
 );
@@ -338,7 +338,7 @@ watch(
                 class="package-divider"
                 :style="{ backgroundImage: `url(${dividerUrl})` }"
               ></span>
-              <span class="package-balance">{{ formatPoints(item.total_points) }}点</span>
+              <span class="package-balance">{{ formatPoints(item.total_points) }}积分</span>
               <span class="package-breakdown">充值{{ formatPoints(item.recharge_points) }} + 赠送{{ formatPoints(item.gift_points) }}</span>
               <span v-if="item.validity_months" class="package-validity">有效期 {{ item.validity_months }} 个月</span>
               <span class="package-price">{{ formatYuan(item.amount_cents) }}</span>
@@ -349,10 +349,10 @@ watch(
           <div class="recharge-notes">
             <div class="recharge-notes-title">会员充值说明：</div>
             <ol class="recharge-notes-list">
-              <li>标捷通智能标书检查采用有偿服务模式，用户需购买指定金额的套餐，兑换"点"数（1元人民币相当于10点检查点数），用于检查服务业务。</li>
-              <li>每次检查系统会根据检查内容的自动计算消耗的"点"数，并扣除对应的用户账户余额。</li>
-              <li>平台不定期推出优惠活动，充值指定金额，会赠送一定的检查点数，会员可多关注平台充值活动。</li>
-              <li>每消耗1点检查点，系统会赠送1积分，积分可在下次充值时使用。注意，具体可以使用的积分数量，详见充值页面提示。</li>
+              <li>标捷通智能标书检查采用有偿服务模式，用户需购买指定金额的套餐，兑换"积分"（1元人民币相当于10积分），用于检查服务业务。</li>
+              <li>每次检查系统会根据检查内容的自动计算消耗的"积分"，并扣除对应的用户账户余额。</li>
+              <li>平台不定期推出优惠活动，充值指定金额，会赠送一定的积分，会员可多关注平台充值活动。</li>
+              <li>每消耗1积分，系统会赠送1豆，豆可在下次充值时使用。注意，具体可以使用的豆数量，详见充值页面提示。</li>
               <li>各充值套餐均设有对应的有效期，请留意到期时间，有效期结束后自动清零。不同时期购买的套餐，单独计算有效期。</li>
               <li>已购买的套餐，不可转让，不可退换。</li>
             </ol>
@@ -375,15 +375,15 @@ watch(
             <strong>{{ preview ? formatYuan(preview.order_amount_cents) : "-" }}</strong>
           </div>
           <div class="summary-row">
-            <span>到账点数</span>
-            <strong>{{ formatPoints(preview?.total_points ?? selectedPackage?.total_points ?? 0) }}点</strong>
+            <span>到账积分</span>
+            <strong>{{ formatPoints(preview?.total_points ?? selectedPackage?.total_points ?? 0) }}积分</strong>
           </div>
           <div v-if="validityMonths" class="summary-row">
-            <span>点数有效期</span>
+            <span>积分有效期</span>
             <strong>{{ validityMonths }} 个月</strong>
           </div>
           <div v-if="preview?.coupon_gift_points" class="summary-row">
-            <span>赠送券额外点数</span><strong>+{{ formatPoints(preview.coupon_gift_points) }}点</strong>
+            <span>赠送券额外积分</span><strong>+{{ formatPoints(preview.coupon_gift_points) }}积分</strong>
           </div>
 
           <label class="field-label">导入优惠券</label>
@@ -412,7 +412,7 @@ watch(
             {{ formatDate(availableCoupons[0]?.valid_until) }}
           </div>
 
-          <label class="field-label">积分抵扣</label>
+          <label class="field-label">豆抵扣</label>
           <a-input-number
             v-model:value="usePoints"
             :min="0"
