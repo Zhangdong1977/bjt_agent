@@ -854,8 +854,11 @@ def pdf_annot_summary_path(parsed_md_path):
     return md.with_name(stem + _SIDECAR_SUFFIX)
 
 
-def load_pdf_annot_summary(parsed_md_path) -> dict[str, Any] | None:
-    """读旁路 JSON 里的汇总；没有（旧解析 / 非 PDF / 读不出）返回 ``None``。"""
+def load_pdf_annot_sidecar(parsed_md_path) -> dict[str, Any] | None:
+    """读正文旁的旁路 JSON 整体（summary / items / rows）。
+
+    没有（旧解析、非 PDF、写失败）、版本不对或读不出都返回 ``None``。
+    """
     import json
 
     try:
@@ -864,8 +867,14 @@ def load_pdf_annot_summary(parsed_md_path) -> dict[str, Any] | None:
         return None
     summary = data.get("summary") if isinstance(data, dict) else None
     if isinstance(summary, dict) and summary.get("v") == MARKER_VERSION:
-        return summary
+        return data
     return None
+
+
+def load_pdf_annot_summary(parsed_md_path) -> dict[str, Any] | None:
+    """读旁路 JSON 里的汇总；没有（旧解析 / 非 PDF / 读不出）返回 ``None``。"""
+    data = load_pdf_annot_sidecar(parsed_md_path)
+    return data["summary"] if data else None
 
 
 STALE_PARSE_NOTE = (
