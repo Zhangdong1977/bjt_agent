@@ -106,6 +106,9 @@ class ConversionResult:
     # 扫描件判定（PDF 路径填充，backend.parsers.scan_detection.ScanDetection.to_dict()）。
     # 同样由 document_parser 持久化到 source_metadata 供前端提示与巡检；不进 markdown。
     scan_detection: Optional[dict] = None
+    # PDF 注释外观（电子签章 / 签名域 / 图章）的逐条记录与汇总（backend.parsers.pdf_annot_appearances）。
+    # 落图的引用进 markdown；本字段由 document_parser 写成旁路 JSON 与图片预识别表的摘要行。
+    pdf_annots: Optional[dict] = None
 
 
 class DirectFileImageHandler:
@@ -825,8 +828,21 @@ class MarkitdownConverter:
 
         Extracts text and images per page, inserting image references inline
         after each page's text content.
+
+        电子签章 / 签名域 / 图章是注释外观，不在页面资源里，``get_text()`` +
+        ``get_images()`` 抽不到；逐页另走 ``PdfAnnotExtractor`` 渲染落图，引用紧跟在
+        章压住的那一行正文后面（2026-12-11，doc 46 号 §四）。
         """
         import fitz
+
+        from backend.parsers.pdf_annot_appearances import (
+            STATE_SAVED,
+            PdfAnnotExtractor,
+            annot_records,
+            annot_rows,
+            coverage_note,
+            insert_annot_lines,
+        )
 
         images_dir.mkdir(parents=True, exist_ok=True)
         images_dir_name = images_dir.name
@@ -836,6 +852,7 @@ class MarkitdownConverter:
         # 扫描件检测（2026-11-28 复盘 §6.3）：逐页记 (文本字符数, 图片数)，零额外 I/O
         per_page_text_lengths: list[int] = []
         per_page_image_counts: list[int] = []
+        annot_extractor = PdfAnnotExtractor()
 
         doc = fitz.open(str(file_path))
         if doc.is_encrypted:
@@ -873,6 +890,18 @@ class MarkitdownConverter:
             except Exception as e:
                 logger.warning(f"Failed to get images from page {page_num + 1}: {e}")
 
+            # 注释外观放在正文、图片都取完之后：提取过程会重新加载页面，之后要改用返回的页面对象
+            try:
+                page, annot_items = annot_extractor.extract_page(doc, page, page_num + 1)
+                for annot in annot_items:
+                    if annot.state == STATE_SAVED and annot.data is not None:
+                        (images_dir / annot.filename).write_bytes(annot.data)
+                        all_images.append(ImageInfo(filename=annot.filename, data=annot.data))
+                # 签章引用紧跟在章压住的那一行后面（对不上锚点的退到页末），正文行不动
+                page_text = insert_annot_lines(page_text, annot_items, images_dir_name)
+            except Exception as e:
+                logger.warning(f"Failed to extract annotation appearances on page {page_num + 1}: {e}")
+
             if page_text:
                 page_parts.append(page_text)
             page_parts.extend(page_image_refs)
@@ -905,11 +934,29 @@ class MarkitdownConverter:
         except Exception as e:
             logger.warning(f"Scanned-copy detection skipped for {file_path.name}: {e}")
 
+        # 注释外观的汇总：有没抽出来的（渲染失败 / 超出上限）在文末标注、进 parse_quality，
+        # 调用方据此写 coverage 警告——不能再报 complete
+        annot_summary = annot_extractor.summary()
+        if annot_summary["total"]:
+            logger.info(
+                f"PDF annotation appearances: {file_path.name}, {annot_summary}"
+            )
+            note = coverage_note(annot_summary)
+            if note:
+                markdown_content += "\n" + note
+
         return ConversionResult(
             markdown_content=markdown_content,
             images=all_images,
             page_count=total_pages,
             scan_detection=scan_detection,
+            parse_quality={"pdf_annots": annot_summary},
+            pdf_annots={
+                "summary": annot_summary,
+                "items": annot_records(annot_extractor.items),
+                # 图片预识别表的行：有了它们预识别不再对这些小图发 OCR
+                "rows": annot_rows(annot_extractor),
+            },
         )
 
 
