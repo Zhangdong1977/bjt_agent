@@ -247,15 +247,20 @@ def main() -> int:
 
     # H4 失联队首：不再轮询的队首超过租约（15s）后被自动摘除，后面一直在轮询的等待者随即放行
     #    （2026-12-03 FIFO 修复里防死锁的那一段，只能在真实时钟上看）。
+    #    队列分值是毫秒：同一毫秒入队的两个等待者按 id 字典序排。要让队首稳定，名字上 w1 < w2，
+    #    且 w1 入队后隔 10ms 再让 w2 来（2026-12-11 预发布主机上调用只要 1ms，"alive-" 排到了
+    #    "dead-" 前面，这一项假失败过一次）。这种并列对生产无害：同时到达的请求谁先谁后都算公平，
+    #    而且顺序一入队就固定（NX），不会反复插队。
     for suffix in ("", ":queue", ":seen"):
         client.delete(prefix + suffix)
     client.set(budget_key, "1200")
     check("H4 dead head: 700 admitted, 900 left waiting as the head",
-          r(700) is True and r(900, waiter_id="dead-waiter") is False)
+          r(700) is True and r(900, waiter_id="w1-dead") is False)
+    time.sleep(0.01)
     t_dead = time.monotonic()
     admitted_after = None
     while time.monotonic() - t_dead < 18.0:
-        if r(500, waiter_id="alive-waiter"):
+        if r(500, waiter_id="w2-alive"):
             admitted_after = time.monotonic() - t_dead
             break
         time.sleep(0.25)
