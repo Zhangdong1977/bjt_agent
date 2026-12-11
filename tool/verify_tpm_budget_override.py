@@ -207,11 +207,13 @@ def main() -> int:
     def one_by_one(n: int) -> None:
         time.sleep(max(0.0, t_start + 0.3 * n - time.monotonic()))   # 每 0.3s 到一个，到达顺序 = 线程号
         while True:
-            if r(plan[n], waiter_id=f"q{n}"):
+            got = r(plan[n], waiter_id=f"q{n}")
+            at = time.monotonic() - t_start            # 一返回就取时刻：等到锁再取会把相邻两次放行的先后颠倒
+            if got:
                 with lock:
-                    order.append((n, time.monotonic() - t_start))
+                    order.append((n, at))
                 return
-            if time.monotonic() - t_start > 80:
+            if at > 80:
                 print(f"  STARVED waiter=q{n} tokens={plan[n]}")
                 with lock:
                     order.append((n, -1.0))
@@ -225,14 +227,18 @@ def main() -> int:
         th.join(timeout=100)
     by_time = sorted(order, key=lambda x: x[1])
     first_two = by_time[:2]
-    rest = by_time[2:]
+    admit = dict(order)
+    queued_times = [admit[n] for n in range(2, len(plan))]
+    # 后到的不许比先到的早 50ms 以上：各线程按自己的 0.1s 节奏轮询，相邻两次放行只差几毫秒，
+    # 客户端取时刻有抖动；真插队会早出一整个窗口，仍然抓得到。
+    inorder = all(b >= a - 0.05 for a, b in zip(queued_times, queued_times[1:]))
     check("H2 FIFO: all admitted, the two that fit went straight through",
           len(order) == len(plan) and all(t >= 0 for _, t in order)
           and sorted(n for n, _ in first_two) == [0, 1] and all(t < 5.0 for _, t in first_two),
           f"order={[(n, round(t, 1)) for n, t in by_time]}")
     check("H2 FIFO: queued waiters admitted in arrival order after the big one slides out (<= ~one window)",
-          [n for n, _ in rest] == [2, 3, 4, 5, 6, 7] and all(59.5 <= t <= 70.0 for _, t in rest),
-          f"queued={[(n, round(t, 1)) for n, t in rest]}")
+          len(order) == len(plan) and inorder and all(59.5 <= t <= 70.0 for t in queued_times),
+          f"admissions in arrival order={[(n, round(admit[n], 2)) for n in range(2, len(plan))]}")
 
     # H3 活性：低于生效预算的稳定消费者一次都不该被挡（8 token / 100ms = 4800/min < 6000）
     for suffix in ("", ":queue", ":seen"):
