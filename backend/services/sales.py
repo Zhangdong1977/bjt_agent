@@ -389,7 +389,7 @@ async def expire_user_lots(db: AsyncSession, wallet: UserWallet) -> int:
             lot_id=lot.id,
             reference_type="credit_lot",
             reference_id=lot.id,
-            description="点数到期失效",
+            description="积分到期失效",
         )
     return len(lots)
 

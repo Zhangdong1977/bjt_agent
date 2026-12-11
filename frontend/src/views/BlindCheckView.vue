@@ -334,7 +334,7 @@ async function startCheck() {
     progressMessage.value = "已提交，等待智能体读取文档…";
     void listenTask(task.id);
   } catch (error) {
-    if (!notifyInsufficientBalance(error, "点数余额不足，无法发起暗标检查。")) {
+    if (!notifyInsufficientBalance(error, "积分余额不足，无法发起暗标检查。")) {
       errorMessage.value = errorText(error, "提交暗标检查失败");
     }
   } finally {
@@ -616,10 +616,10 @@ onUnmounted(() => {
       <img :src="logoUrl" alt="标书审查智能体" class="panel-logo">
       <div class="account-strip" aria-label="账户余额">
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconWallet})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}点</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}积分</span>
         </span>
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconPoints})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}积分</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}豆</span>
         </span>
         <RechargeEntry />
       </div>
@@ -710,7 +710,7 @@ onUnmounted(() => {
         <div class="counts"><span>严重 {{ severeCount }}</span><span>待确认 {{ summary.unknown || 0 }}</span></div>
       </div>
       <div v-if="summary.coverage_complete !== true" class="coverage-warning">{{ coverageText }}<template v-if="!blockedLabels.length">。覆盖不完整时，“未发现违规”不等于全文合规。</template></div>
-      <div v-if="waivedCancel" class="coverage-warning">本次检查因文档状态变化中止，非你主动取消，不扣点。</div>
+      <div v-if="waivedCancel" class="coverage-warning">本次检查因文档状态变化中止，非你主动取消，不扣积分。</div>
       <div v-if="errorMessage" class="error">{{ errorMessage }}</div>
       <div class="findings-scroll">
         <div v-if="!findings.length && finished" class="empty">未返回结构化发现，请重新检查。</div>

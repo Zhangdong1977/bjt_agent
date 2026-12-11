@@ -104,7 +104,7 @@ class OrderResponse(BaseModel):
     coupon_code: str | None = None
     coupon_amount_cents: int
     points_used: int
-    # 积分抵扣金额（分）
+    # 豆抵扣金额（分）
     points_amount_cents: int = 0
     expires_at: datetime
     paid_at: datetime | None = None

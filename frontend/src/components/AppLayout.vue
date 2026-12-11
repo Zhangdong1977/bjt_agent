@@ -50,7 +50,7 @@ function goOfficialSite() {
   window.open(getOfficialSiteUrl(), '_blank', 'noopener')
 }
 
-// 千分位格式化（点数/积分统一取整，不显示小数），与 BlindCheckView 的 formatMetric 保持一致
+// 千分位格式化（积分/豆统一取整，不显示小数），与 BlindCheckView 的 formatMetric 保持一致
 function formatMetric(value: number) {
   return new Intl.NumberFormat('zh-CN').format(Math.round(value || 0))
 }
@@ -73,24 +73,24 @@ function formatMetric(value: number) {
           <span
             class="metric metric--pill metric--points"
             :style="{ '--pill-icon': `url(${iconWallet})` }"
-            title="账户可用点数余额（有效订单剩余之和）"
+            title="账户可用积分余额（有效订单剩余之和）"
           >
             <span class="metric-value">{{
               billingStore.loading && !billingStore.wallet
                 ? '--'
                 : formatMetric(billingStore.balanceWen)
-            }}点</span>
+            }}积分</span>
           </span>
           <span
             class="metric metric--pill metric--points"
             :style="{ '--pill-icon': `url(${iconPoints})` }"
-            title="账户积分"
+            title="账户豆"
           >
             <span class="metric-value">{{
               billingStore.loading && !billingStore.wallet
                 ? '--'
                 : formatMetric(billingStore.points)
-            }}积分</span>
+            }}豆</span>
           </span>
           <span class="metric metric--cart" title="购物车">
             <img :src="iconCart" alt="" />

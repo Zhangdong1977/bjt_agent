@@ -48,7 +48,7 @@ class SalesPackagePayload(BaseModel):
     @model_validator(mode="after")
     def validate_points(self):
         if self.recharge_points + self.gift_points <= 0:
-            raise ValueError("套餐合计点数必须大于0")
+            raise ValueError("套餐合计积分必须大于0")
         return self
 
 

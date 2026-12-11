@@ -46,7 +46,7 @@ from backend.utils.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
 
-POINT_CENT_VALUE = 1  # 1 point = 1 cent = 0.01 CNY（充值时 1 积分抵 1 分钱）
+POINT_CENT_VALUE = 1  # 1 point = 1 cent = 0.01 CNY（充值时 1 豆抵 1 分钱）
 
 
 @dataclass(frozen=True)
@@ -414,7 +414,7 @@ async def complete_order(
             wallet = await ensure_wallet(db, current_user.id)
 
     if wallet.points < order.points_used:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="积分余额不足")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="豆余额不足")
 
     if order.coupon_id is not None:
         try:
@@ -459,7 +459,7 @@ async def complete_order(
         unit_value_yuan=decimal_value(order.unit_value_yuan),
         expires_at=expires_at,
         external_user_id=current_user.external_user_id,
-        description=f"{order.product_name}充值点数",
+        description=f"{order.product_name}充值积分",
     )
     await add_credit_lot(
         db,
@@ -471,7 +471,7 @@ async def complete_order(
         unit_value_yuan=decimal_value(order.unit_value_yuan),
         expires_at=expires_at,
         external_user_id=current_user.external_user_id,
-        description=f"{order.product_name}赠送点数",
+        description=f"{order.product_name}赠送积分",
     )
     sync_legacy_balance(wallet)
     order.recharge_balance_after = point_value(wallet.recharge_balance_points)
@@ -805,7 +805,7 @@ async def settle_task_consumption(
             # 之前 delta 独立对 sales_points 舍入，与 after-before 可能各差 1
             # （2026-09-11 复盘发现流水 delta 与余额变化不链式自洽）。
             if not waived:
-                # 减免不记钱包流水：余额、积分都没动，没有可记的变化。
+                # 减免不记钱包流水：余额、豆都没动，没有可记的变化。
                 before_wen = int(
                     (
                         decimal_value(allocation["before_recharge"])

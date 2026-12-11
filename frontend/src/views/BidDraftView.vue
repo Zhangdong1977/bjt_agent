@@ -425,7 +425,7 @@ async function startGeneration() {
     });
     trackTask(created);
   } catch (error) {
-    if (!notifyInsufficientBalance(error, "点数余额不足，无法发起 AI 标书生成。")) {
+    if (!notifyInsufficientBalance(error, "积分余额不足，无法发起 AI 标书生成。")) {
       taskErrorMessage.value = friendlyError(error, "创建标书生成任务失败");
     }
   } finally {
@@ -792,7 +792,7 @@ async function regenerateSection(node: BidDraftSectionMeta) {
     const next = await regenerateBidDraftSection(taskId.value, node.node_id);
     trackTask(next);
   } catch (error) {
-    if (!notifyInsufficientBalance(error, "点数余额不足，无法发起单节重生成。")) {
+    if (!notifyInsufficientBalance(error, "积分余额不足，无法发起单节重生成。")) {
       taskErrorMessage.value = friendlyError(error, "创建单节重生成任务失败");
     }
   } finally {
@@ -853,10 +853,10 @@ onUnmounted(() => {
       <img :src="logoUrl" alt="标书审查智能体" class="panel-logo">
       <div class="account-strip" aria-label="账户余额">
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconWallet})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}点</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}积分</span>
         </span>
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconPoints})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}积分</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}豆</span>
         </span>
         <RechargeEntry />
       </div>

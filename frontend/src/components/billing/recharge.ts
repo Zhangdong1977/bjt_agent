@@ -94,7 +94,7 @@ function statusAndDetail(error: unknown): StatusDetail {
  */
 export function notifyInsufficientBalance(
   error: unknown,
-  fallbackMessage = "点数余额不足，无法发起任务。",
+  fallbackMessage = "积分余额不足，无法发起任务。",
 ): boolean {
   const { status, detail } = statusAndDetail(error);
   if (status !== 402) return false;
@@ -113,7 +113,7 @@ export function notifyInsufficientBalance(
   const billingStore = useBillingStore();
   const points = billingStore.wallet?.total_balance_points;
   Modal.confirm({
-    title: "点数余额不足",
+    title: "积分余额不足",
     content: h("div", { style: "line-height:1.8" }, [
       h("p", { style: "margin:0" }, message),
       h(
@@ -121,7 +121,7 @@ export function notifyInsufficientBalance(
         { style: "margin:4px 0 0;color:#888;font-size:12px" },
         points == null
           ? "充值完成后即可继续发起任务。"
-          : `当前可用点数：${Math.round(points)} 点。充值完成后即可继续发起任务。`,
+          : `当前可用积分：${Math.round(points)} 积分。充值完成后即可继续发起任务。`,
       ),
     ]),
     okText: "去充值",

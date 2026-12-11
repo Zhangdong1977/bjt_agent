@@ -138,7 +138,7 @@ async function submitTask() {
     statusMessage.value = "任务已提交，等待处理…";
     startPolling(task.id);
   } catch (error) {
-    if (!notifyInsufficientBalance(error, "点数余额不足，无法发起 AI 润色。")) {
+    if (!notifyInsufficientBalance(error, "积分余额不足，无法发起 AI 润色。")) {
       errorMessage.value = friendlyError(error, "提交润色任务失败");
     }
     statusMessage.value = "";
@@ -266,10 +266,10 @@ onUnmounted(stopPolling);
       <img :src="logoUrl" alt="标书审查智能体" class="panel-logo">
       <div class="account-strip" aria-label="账户余额">
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconWallet})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}点</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.balanceWen) }}积分</span>
         </span>
         <span class="metric-pill" :style="{ '--pill-icon': `url(${iconPoints})` }">
-          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}积分</span>
+          <span>{{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.points) }}豆</span>
         </span>
         <RechargeEntry />
       </div>

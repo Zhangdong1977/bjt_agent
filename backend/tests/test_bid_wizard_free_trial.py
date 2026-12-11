@@ -641,7 +641,7 @@ async def test_free_task_settles_with_cost_but_no_charge_and_no_allocation(monke
         assert record.task_type == "bid_wizard_qa" and record.task_status == "completed"
         # 倍率快照照常落真实值（不是靠 0 倍率表达的免费）
         assert record.sales_multiplier == Decimal("4")
-        # 不扣钱包：无 allocation、无钱包流水、无积分
+        # 不扣钱包：无 allocation、无钱包流水、无豆
         assert allocate_calls == []
         assert "WalletTransaction" not in _added_types(added)
         assert "ConsumptionAllocation" not in _added_types(added)

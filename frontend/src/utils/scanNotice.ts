@@ -18,7 +18,7 @@ export interface ScanDetection {
 }
 
 export const SCANNED_PDF_NOTICE =
-  '检测到扫描件（无文本层），审查时需逐页识别图片文字，识别耗时与耗点较高';
+  '检测到扫描件（无文本层），审查时需逐页识别图片文字，识别耗时与耗积分较高';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
