@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -777,3 +778,75 @@ class TestDecorativeEndToEnd:
 
         source = inspect.getsource(baidu_ocr._lookup_annotation_text)
         assert 'DocumentImageAnnotation.status == "ok"' in source
+
+
+# ---------------------------------------------------------------------------
+# PDF 电子签章的落图：解析时已知（旁路 JSON），预识别先入库摘要行、不再 OCR（2026-12-11）
+# ---------------------------------------------------------------------------
+_SEAL_SUMMARY = "PDF签章注释｜签章注释(GoldGrid:AddSeal)｜带数字签名｜压在「投标人：某某公司（盖章）」1行文字上"
+
+
+def _write_seal_sidecar(md_path: Path, rows: list[dict]) -> None:
+    from backend.parsers import pdf_annot_appearances as m
+
+    m.pdf_annot_summary_path(str(md_path)).write_text(
+        json.dumps({"summary": {"v": 1}, "rows": rows}), encoding="utf-8"
+    )
+
+
+class TestPdfAnnotRows:
+    async def test_seal_crops_get_rows_and_are_not_ocred(self, patched, ocr, tmp_path):
+        await _make_project(tmp_path, ["page_1_annot_1.png", "page_3_img_1.png"])
+        doc = FakeDoc("d1", "bid.pdf", str(tmp_path / "bid_images"), str(tmp_path / "bid_parsed.md"))
+        _write_seal_sidecar(tmp_path / "bid_parsed.md", [
+            {"image_name": "page_1_annot_1.png", "summary": _SEAL_SUMMARY},
+            {"image_name": "page_9_annot_1.png", "summary": "PDF签章注释｜落图已不在盘上"},
+        ])
+        session = FakeSession(docs=[doc])
+        seen = []
+
+        async def on_progress(done: int, total: int) -> None:
+            seen.append((done, total))
+
+        stats = await preannotate_project_documents(
+            session, "p", "u", "t", rule_docs=["E001 签字盖章检查.md"], on_progress=on_progress,
+        )
+
+        assert ocr.calls == ["page_3_img_1.png"], "章的落图不再 OCR"
+        assert session.inserted[0] == ("d1", "page_1_annot_1.png", STATUS_OK), "摘要行先于 OCR 入库"
+        assert session.added == [], "走的是幂等 upsert，不是缺唯一索引时的回退路径"
+        seal = next(r for r in session.ok_rows["d1"] if r.image_name == "page_1_annot_1.png")
+        assert (seal.label, seal.summary) == (None, _SEAL_SUMMARY), "label 留空，摘要进工具输出"
+        assert ia.get_annotation_display("bid.pdf", "page_1_annot_1.png") == _SEAL_SUMMARY
+        assert (stats["new"], stats["cached"]) == (1, 1)
+        assert seen and all(total == 1 for _, total in seen), "进度分母不含章"
+
+    async def test_without_sidecar_nothing_changes(self, patched, ocr, tmp_path):
+        """旧解析的 PDF（提取功能上线前解析的）没有旁路文件：预识别照常。"""
+        await _make_project(tmp_path, ["image_1.png"])
+        doc = FakeDoc("d1", "bid.pdf", str(tmp_path / "bid_images"), str(tmp_path / "bid_parsed.md"))
+
+        stats = await preannotate_project_documents(FakeSession(docs=[doc]), "p", "u", "t")
+
+        assert ocr.calls == ["image_1.png"] and stats["new"] == 1
+
+    async def test_db_error_is_not_fatal(self, patched, ocr, tmp_path):
+        """摘要行入库失败：回滚后预识别照常，章的落图退回 OCR。"""
+        await _make_project(tmp_path, ["page_1_annot_1.png", "image_1.png"])
+        doc = FakeDoc("d1", "bid.pdf", str(tmp_path / "bid_images"), str(tmp_path / "bid_parsed.md"))
+        _write_seal_sidecar(tmp_path / "bid_parsed.md", [{"image_name": "page_1_annot_1.png", "summary": _SEAL_SUMMARY}])
+
+        class _FlakySession(FakeSession):
+            fail_first_insert = True
+
+            async def execute(self, stmt):
+                if self.fail_first_insert and " ".join(str(stmt).split()).startswith("INSERT INTO document_image_annotations"):
+                    self.fail_first_insert = False
+                    raise RuntimeError("db down")
+                return await super().execute(stmt)
+
+        session = _FlakySession(docs=[doc])
+        stats = await preannotate_project_documents(session, "p", "u", "t")
+
+        assert session.rollbacks == 1 and "error" not in stats and "skipped" not in stats
+        assert sorted(ocr.calls) == ["image_1.png", "page_1_annot_1.png"]

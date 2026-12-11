@@ -41,6 +41,7 @@ import uuid
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -565,6 +566,91 @@ def _build_row(
     )
 
 
+# PDF 注释外观（电子签章 / 签名域 / 图章）落图的摘要行来源：解析时已知，未经 OCR
+PROVIDER_PDF_ANNOT = "pdf-annot"
+
+
+def _pdf_annot_rows(document: Document) -> list[DocumentImageAnnotation]:
+    """从正文旁的旁路 JSON 取 PDF 电子签章落图的摘要行（只取落图确实还在的）。
+
+    label 留空：汇总层的图片取证门禁把「有标签」的图当作已经核对过；摘要照常进
+    图片清单 / 搜索输出（``_write_doc_store`` 一并带出）。
+    """
+    from backend.parsers.pdf_annot_appearances import load_pdf_annot_sidecar
+
+    if not document.parsed_markdown_path or not document.parsed_images_dir:
+        return []
+    data = load_pdf_annot_sidecar(document.parsed_markdown_path)
+    if not data:
+        return []
+    images_dir = Path(document.parsed_images_dir)
+    if not images_dir.is_dir():
+        return []
+    on_disk = {p.name for p in images_dir.iterdir() if p.is_file()}
+    return [
+        DocumentImageAnnotation(
+            id=str(uuid.uuid4()),
+            document_id=document.id,
+            image_name=item["image_name"],
+            label=None,
+            summary=item["summary"],
+            ocr_text=None,
+            provider=PROVIDER_PDF_ANNOT,
+            status=STATUS_OK,
+        )
+        for item in data.get("rows") or []
+        if item.get("image_name") in on_disk and item.get("summary")
+    ]
+
+
+def _is_expired(obj) -> bool:
+    try:
+        return bool(sa_inspect(obj).expired)
+    except Exception:  # noqa: BLE001 — 非 ORM 对象（测试里的假文档）不过期
+        return False
+
+
+async def _refresh_if_expired(session: AsyncSession, document: Document) -> None:
+    """rollback 会让会话里的对象全部过期；异步上下文下再读其属性会抛 MissingGreenlet。"""
+    if not _is_expired(document):
+        return
+    try:
+        await session.refresh(document)
+    except Exception:  # noqa: BLE001
+        logger.exception("[preannotate] 文档对象刷新失败 %s", getattr(document, "id", "?"))
+
+
+async def _upsert_pdf_annot_rows(session: AsyncSession, docs: list[Document]) -> int:
+    """给 PDF 电子签章的落图入库摘要行，先于「待识别清单」——返回入库行数。
+
+    解析时已经知道每枚章是什么（旁路 JSON），不必再逐张 OCR——一个上千枚签章的
+    项目全发一遍要十几分钟。入库后它们不在待识别清单里，也不占单任务上限。
+    不致命：出错回滚并把文档对象刷新回来，预识别照常进行（只是多花 OCR 钱）。
+    """
+    inserted = 0
+    for document in docs:
+        # 前面的文档若回滚过，会话里的对象都已过期
+        await _refresh_if_expired(session, document)
+        try:
+            rows = _pdf_annot_rows(document)
+            if not rows:
+                continue
+            doc_id = document.id
+            inserted += await _upsert_annotations(session, rows)
+            await session.commit()
+            logger.info("[preannotate] 文档 %s PDF 签章摘要行 %d 条（未 OCR）", doc_id, len(rows))
+        except Exception as exc:  # noqa: BLE001
+            # PG 事务一旦出错后续语句都会被拒，必须先 rollback
+            logger.warning("[preannotate] PDF 签章摘要行入库失败（继续预识别）: %s", exc)
+            try:
+                await session.rollback()
+            except Exception:  # noqa: BLE001
+                logger.exception("[preannotate] PDF 签章摘要行回滚失败")
+        # _upsert_annotations 的内部回退路径（缺唯一索引）自己 rollback 过，也会让对象过期
+        await _refresh_if_expired(session, document)
+    return inserted
+
+
 async def _write_doc_store(session: AsyncSession, document: Document) -> None:
     """把该文档全部 ``status=ok`` 的标签写进任务内 store（含历史标注）。
 
@@ -769,6 +855,10 @@ async def preannotate_project_documents(
                 )
             )
         ).scalars().all()
+
+        # PDF 电子签章 / 签名域 / 图章的落图：解析时已知道是什么，先把摘要行入库，
+        # 下面的进度分母与待识别清单里就没有它们（不再逐张 OCR）
+        await _upsert_pdf_annot_rows(session, docs)
 
         ocr_tool = BaiduOcrTool()
         semaphore = asyncio.Semaphore(max(1, settings.image_preannotate_concurrency))
