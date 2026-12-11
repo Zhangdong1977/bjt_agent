@@ -689,17 +689,19 @@ def _where(item: AnnotAppearance) -> str:
 
 
 def format_annot_line(items: list[AnnotAppearance], images_dir_name: str) -> str:
-    """一组注释外观在 Markdown 里的那一行：图片引用在前，说明在后。"""
+    """一组注释外观在 Markdown 里的那一行：每个落图的引用后面紧跟它自己的说明。
+
+    逐页重复的章（落图与前面某页是同一个文件）也要写清这一处压在哪行——只写「同第 N 页
+    同一枚」的话，模型会把这枚章只算在第 N 页的落点上，落款处反倒成了「公章落点对不上」
+    （2026-12-11 预发布实测）。
+    """
     saved = [item for item in items if item.state == STATE_SAVED and item.filename]
-    if not saved:
-        return ""
-    refs = " ".join(f"![{item.filename}]({images_dir_name}/{item.filename})" for item in saved)
-    notes = []
+    segments = []
     for item in saved:
+        parts = []
         if item.same_as_page is not None and item.same_as_page != item.page:
-            notes.append(f"同第 {item.same_as_page} 页同一枚（{item.kind}）")
-            continue
-        parts = [item.kind, item.subtype]
+            parts.append(f"同第 {item.same_as_page} 页同一枚")
+        parts.extend([item.kind, item.subtype])
         if item.certified:
             parts.append("带数字签名")
         if item.mod_time:
@@ -707,9 +709,10 @@ def format_annot_line(items: list[AnnotAppearance], images_dir_name: str) -> str
         where = _where(item)
         if where:
             parts.append(where)
-        notes.append("｜".join(parts))
-    label = ANNOT_LABEL if all(item.seal_like for item in saved) else ANNOT_LABEL_GENERIC
-    return f"{refs} 【{label}】" + "；".join(notes)
+        label = ANNOT_LABEL if item.seal_like else ANNOT_LABEL_GENERIC
+        ref = f"![{item.filename}]({images_dir_name}/{item.filename})"
+        segments.append(f"{ref} 【{label}】" + "｜".join(parts))
+    return "；".join(segments)
 
 
 def insert_annot_lines(page_text: str, items: list[AnnotAppearance], images_dir_name: str) -> str:
