@@ -20,6 +20,7 @@ from typing import Optional
 import httpx
 
 from backend.agent.tools.base import ToolResult
+from backend.parsers.pdf_annot_appearances import ANNOT_IMAGE_RE
 from backend.services.image_annotation import get_annotation_display
 from backend.services.ocr_image_normalizer import normalize_image_for_ocr
 from backend.utils.markdown_images import IMAGE_REF_RE
@@ -530,13 +531,26 @@ class SectionImagesTool(BaseTool):
                 if images:
                     source = f" [{name}]" if len(targets) > 1 else ""
                     result_lines.append(f"{doc_label}{source}章节 [{section_id}] 下有 {len(images)} 张图片：")
+                    # PDF 电子签章的落图同一枚章逐页出现时共用一个文件（文件名 page_N_annot_K.png）：
+                    # 只列第一次，末尾注明出现次数——否则逐页盖章的标书一节里同一条目重复几百行
+                    annot_counts: dict[str, int] = {}
                     for img in images:
+                        filename = img["filename"]
+                        if ANNOT_IMAGE_RE.match(filename):
+                            annot_counts[filename] = annot_counts.get(filename, 0) + 1
+                            if annot_counts[filename] > 1:
+                                continue
                         # doc 25 号：附预识别类型标签（如「— 会计师事务所营业执照（北京衡川…）」）
-                        ann = get_annotation_display(name, img["filename"])
+                        ann = get_annotation_display(name, filename)
                         ann_part = f" — {ann}" if ann else ""
-                        result_lines.append(f"  * [{img['image_id']}] {img['filename']}{ann_part}")
+                        result_lines.append(f"  * [{img['image_id']}] {filename}{ann_part}")
                         if len(targets) > 1:
                             img["source_doc"] = name
+                    for filename, count in annot_counts.items():
+                        if count > 1:
+                            result_lines.append(
+                                f"    （{filename} 在本节共出现 {count} 次——同一枚章逐页加盖，核对一次即可）"
+                            )
                     all_images.extend(images)
 
             if not all_images:

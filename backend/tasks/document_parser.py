@@ -389,6 +389,58 @@ async def _process_images_with_llm(
     return descriptions
 
 
+async def _persist_pdf_annot_rows(document: Document, rows: list[dict[str, str]]) -> None:
+    """给 PDF 注释外观的落图写预识别摘要行（status=ok、无 OCR 全文、label 留空）。
+
+    有了这几行，图片预识别就不再对它们逐张发 OCR——一个 1,830 个签章的项目全发一遍要
+    十几分钟、几十元，而章是什么解析时已经知道。摘要照常进图片清单 / 搜索输出；label
+    留空是因为汇总层的图片取证门禁把「有标签」的图当作已经核对过。不写只是多花 OCR
+    钱，所以失败不致命。
+    """
+    if not rows:
+        return
+    session = None
+    try:
+        from sqlalchemy import inspect as sa_inspect
+
+        session = sa_inspect(document).session
+        if session is None:
+            logger.warning("[PARSE] pdf annot rows skipped: document is not bound to a session")
+            return
+        import uuid
+
+        from backend.models.document import DocumentImageAnnotation
+        # 与图片预识别同一个幂等 upsert（唯一索引 uq_dia_document_image，迁移 050）
+        from backend.services.image_annotation import _upsert_annotations
+
+        inserted = await _upsert_annotations(
+            session,
+            [
+                DocumentImageAnnotation(
+                    id=str(uuid.uuid4()),
+                    document_id=document.id,
+                    image_name=row["image_name"],
+                    label=None,
+                    summary=row["summary"],
+                    ocr_text=None,
+                    provider="pdf-annot",
+                    status="ok",
+                )
+                for row in rows
+            ],
+        )
+        logger.info(f"[PARSE] pdf annot rows: document_id={document.id}, files={len(rows)}, inserted={inserted}")
+    except Exception as exc:
+        # PG 事务一旦出错后续语句都会被拒，必须先 rollback；这里在改动 document 之前调用，
+        # 回滚只会丢掉 status=parsing 那次 flush（_save_parsed_content 末尾会置成 parsed）
+        logger.warning(f"[PARSE] pdf annot rows failed for {document.id}: {exc}")
+        if session is not None:
+            try:
+                await session.rollback()
+            except Exception:  # noqa: BLE001
+                logger.warning("[PARSE] pdf annot rows rollback failed", exc_info=True)
+
+
 async def _save_parsed_content(file_path: Path, parsed_data: dict, document: Document, settings, document_id: str) -> dict:
     """Save parsed content to disk and update document record."""
     _publish_parse_progress(document_id, "saving", 1, 3, 0)
@@ -397,8 +449,24 @@ async def _save_parsed_content(file_path: Path, parsed_data: dict, document: Doc
     md_path = parsed_dir / f"{file_path.stem}_parsed.md"
     images_dir = parsed_dir / f"{file_path.stem}_images"
 
+    # 先于一切 document 改动：失败时它要回滚事务（见函数内注释）
+    pdf_annots = parsed_data.get("pdf_annots") or None
+    await _persist_pdf_annot_rows(document, (pdf_annots or {}).get("rows") or [])
+
     md_content = parsed_data["text"]
     md_path.write_text(md_content, encoding="utf-8")
+
+    # 电子签章 / 签名域 / 图章的逐条记录落在正文旁边的 JSON 里：审查侧据此区分新解析
+    # （看得到注释外观）与旧解析（提取功能上线前解析的，看不到电子章）
+    if pdf_annots:
+        try:
+            from backend.parsers.pdf_annot_appearances import pdf_annot_summary_path
+
+            pdf_annot_summary_path(md_path).write_text(
+                json.dumps(pdf_annots, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001 — 旁路文件只是辅助，不影响解析结果
+            logger.warning(f"[PARSE] pdf annot sidecar failed for {document_id}: {exc}")
 
     # Images are already on disk (written by DirectFileImageHandler during parsing)
     document.parsed_images_dir = str(images_dir) if parsed_data["images"] else None
@@ -1188,6 +1256,19 @@ async def _parse_pdf_with_markitdown(file_path: Path, document_id: str = "") -> 
     )
 
     # 扫描件判定（backend.parsers.scan_detection）：检测在转换器里做，这里只透传
+    from backend.parsers.pdf_annot_appearances import coverage_warnings
+
+    # 电子签章 / 签名域 / 图章（PDF 注释外观）：汇总进 parse_quality，逐条记录由
+    # _save_parsed_content 写成旁路 JSON；有没抽出来的记成 coverage 警告（不能报 complete）
+    pdf_annots = getattr(result, "pdf_annots", None) or None
+    annot_summary = (pdf_annots or {}).get("summary") or {}
+    if annot_summary.get("total"):
+        logger.info(
+            f"[MARKITDOWN] annotation appearances: {annot_summary.get('saved', 0)}/"
+            f"{annot_summary.get('total', 0)} saved, {annot_summary.get('files', 0)} files, "
+            f"blank={annot_summary.get('blank', 0)}, failed={annot_summary.get('failed', 0)}, "
+            f"truncated={annot_summary.get('truncated', 0)}, {annot_summary.get('render_ms', 0)}ms"
+        )
     return {
         "text": result.markdown_content,
         "images": [{"filename": img.filename, "data": img.data} for img in result.images],
@@ -1196,6 +1277,9 @@ async def _parse_pdf_with_markitdown(file_path: Path, document_id: str = "") -> 
         "parser_version": "pymupdf-markdown",
         "parsed_page_count": result.page_count,
         "scan_detection": getattr(result, "scan_detection", None),
+        "parse_quality": getattr(result, "parse_quality", None),
+        "warnings": coverage_warnings(annot_summary),
+        "pdf_annots": pdf_annots,
     }
 
 

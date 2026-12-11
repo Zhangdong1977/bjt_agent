@@ -49,6 +49,7 @@ from backend.agent.tools.structure_tools import (
 )
 from backend.agent.tools import MergeDeciderTool
 from backend.agent.prompt import SYSTEM_PROMPT_WITH_RULE, build_system_prompt_with_rule
+from backend.parsers.pdf_annot_appearances import describe_for_inventory
 from backend.services.usage_context import seal_required_for_rule_doc
 
 settings = get_settings()
@@ -1372,11 +1373,11 @@ class BidReviewAgent(BaseAgent):
         tender_names = [name for name, _ in self.tender_docs]
         bid_names = [name for name, _ in self.bid_docs]
         inventory_parts.append(f"招标文件（共 {len(tender_names)} 份）：")
-        for i, name in enumerate(tender_names, 1):
-            inventory_parts.append(f"  {i}. {name}")
+        for i, (name, path) in enumerate(self.tender_docs, 1):
+            inventory_parts.append(f"  {i}. {name}{describe_for_inventory(name, path)}")
         inventory_parts.append(f"投标文件（共 {len(bid_names)} 份）：")
-        for i, name in enumerate(bid_names, 1):
-            inventory_parts.append(f"  {i}. {name}")
+        for i, (name, path) in enumerate(self.bid_docs, 1):
+            inventory_parts.append(f"  {i}. {name}{describe_for_inventory(name, path)}")
         doc_inventory = "\n".join(inventory_parts)
 
         image_dir_parts = []

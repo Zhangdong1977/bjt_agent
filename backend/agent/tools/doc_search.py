@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.agent.tools.base import ToolResult
+from backend.parsers.pdf_annot_appearances import ANNOT_IMAGE_RE
 from backend.services.image_annotation import get_annotation_display
 from backend.utils.markdown_images import IMAGE_REF_RE
 from mini_agent.tools.base import Tool as BaseTool
@@ -171,18 +172,32 @@ class DocSearchTool(BaseTool):
         """从内容中提取所有markdown图片引用。
 
         返回列表: {alt_text, path, full_match, line_number}。
+
+        PDF 电子签章的落图（page_N_annot_K.png）同一枚章逐页出现时共用一个文件名：
+        只保留第一次出现、用 repeat_count 记次数——否则逐页盖章的标书会往结果里
+        塞几百条重复引用。
         """
         image_refs = []
         lines = content.split("\n")
+        annot_refs: dict[str, dict] = {}
         for i, line in enumerate(lines):
             matches = IMAGE_REF_RE.finditer(line)
             for match in matches:
-                image_refs.append({
+                name = Path(match.group(2)).name
+                is_annot = bool(ANNOT_IMAGE_RE.match(name))
+                if is_annot and name in annot_refs:
+                    annot_refs[name]["repeat_count"] += 1
+                    continue
+                ref = {
                     "alt_text": match.group(1),
                     "path": match.group(2),
                     "full_match": match.group(0),
                     "line_number": i + 1,  # 从1开始编号
-                })
+                }
+                if is_annot:
+                    ref["repeat_count"] = 1
+                    annot_refs[name] = ref
+                image_refs.append(ref)
         return image_refs
 
     # 默认上下文窗口大小（匹配行前后各N行）
