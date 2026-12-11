@@ -43,6 +43,16 @@ Design:
   caller invokes it directly.
 - **Fail open.** If Redis is unreachable the limiter lets calls through and
   logs one WARNING per process; rate limiting must never take reviews down.
+- **Runtime budget override** (2026-12-11): TokenHub raised the account quota
+  from 1M to 20M TPM, so the default budget is now 14M and the limiter is a
+  safety valve rather than the throughput regulator. The budget in effect can
+  be changed while the workers are running — ``SET <window_key>:budget
+  <positive integer>`` — and every worker applies it on its next reservation
+  (the Lua script reads the key); ``DEL`` falls back to ``LLM_TPM_BUDGET``.
+  Anything unreadable (non-numeric, zero, negative, wrong Redis type, expired
+  key) is ignored, so a typo can only mean "no override", never "block
+  everything"; lowering the budget is the one-command brake if the quota turns
+  out lower than expected.
 
 Public surface (names unchanged — existing callers need no edits)::
 
@@ -74,16 +84,20 @@ logger = logging.getLogger(__name__)
 # (the same pattern the previous limiter used for ``_max_concurrent``).
 # ---------------------------------------------------------------------------
 # Tokens per minute this system may spend on LLM calls, shared by every worker.
-# TokenHub grants 1M TPM for the whole account (review plus the task types that
-# do not go through this limiter, retries, and — measured 2026-11-29 — any
-# pre-release traffic: the two keys share the account quota).
+# TokenHub raised the account quota from 1M to 20M TPM on 2026-12-11. Until then
+# the 800k budget was the throughput regulator and every concurrent review task
+# got a smaller slice of it (2026-12-10: six concurrent tasks were all killed by
+# the 115-minute watchdog, doc 46 §3).
 #
-# 800k, not the 600k suggested in doc 33: the limiter charges an *estimate* that
-# runs ~0.87x–1.17x of billed tokens depending on Chinese vs Markdown/ASCII mix.
-# With FIFO fairness and 800k budget, normal demand passes immediately while
-# concurrent bursts queue smoothly in arrival order without hitting 1M 429s.
-# Override with LLM_TPM_BUDGET.
-_tpm_budget = max(1, int(os.getenv("LLM_TPM_BUDGET", "800000")))
+# 14M, not 20M: the quota is shared with the task types that do not go through
+# this limiter (bid-wizard writing, duplicate / blind checks, pre-release traffic
+# — the two keys share the account quota), and the limiter charges an *estimate*
+# that runs ~0.87x–1.17x of billed tokens. 14M x 1.17 plus the other traffic
+# still fits under 20M, while one review task at full speed needs ~0.5-1.1M/min,
+# so normal demand is no longer throttled — the limiter is the safety valve.
+# Override per environment with LLM_TPM_BUDGET, or at runtime with the Redis key
+# (``_budget_override_key``; no restart needed).
+_tpm_budget = max(1, int(os.getenv("LLM_TPM_BUDGET", "14000000")))
 
 # Charged when the caller gives no estimate (~a 12k-char Chinese prompt plus
 # output). Deliberately on the high side: over-charging only makes the limiter
@@ -124,27 +138,60 @@ def _wait_queue_keys() -> tuple[str, str]:
     return f"{_window_key}:queue", f"{_window_key}:seen"
 
 
+def _budget_override_key() -> str:
+    """Redis key whose positive-integer value replaces ``_tpm_budget`` from the next
+    reservation on, cluster-wide — changing the budget needs no restart (2026-12-11).
+    Lives in the same Redis db as the window (``llm_tpm:window:budget`` by default)."""
+    return f"{_window_key}:budget"
+
+
+# 每个进程只在「生效预算」变化时记一行 INFO：运行时改预算要留痕，也是发布后核对各 worker
+# 实际在用哪个预算的依据（节点 review 日志 grep 'TPM budget in effect'）。
+_last_announced_budget: int | None = None
+
+
+def _announce_budget(budget: int) -> None:
+    global _last_announced_budget
+    if budget == _last_announced_budget:
+        return
+    source = "LLM_TPM_BUDGET" if budget == _tpm_budget else f"Redis key {_budget_override_key()}"
+    logger.info("[LLMRateLimiter] TPM budget in effect: %d/min (source: %s)", budget, source)
+    _last_announced_budget = budget
+
+
 # KEYS[1]=window ZSET (admitted reservations)
 # KEYS[2]=queue ZSET  (FIFO arrival order: score = first enqueue ms, member = waiter_id)
 # KEYS[3]=seen ZSET   (waiter heartbeat lease: score = last poll ms, member = waiter_id)
+# KEYS[4]=budget override (string; a positive integer here replaces ARGV[2] for this call)
 # ARGV[1]=tokens, ARGV[2]=budget, ARGV[3]=window_ms, ARGV[4]=ttl,
 # ARGV[5]=unique_id, ARGV[6]=waiter_id ('' for one-shot try_reserve),
 # ARGV[7]=waiter_ttl_ms, ARGV[8]=now_ms_override ('' -> Redis TIME)
 #
 # Each reservation member is "<now_ms>:<unique_id>:<tokens>" scored at now_ms.
-# Returns 1 if reserved, 0 if capacity is not yet available (or another waiter
-# is ahead in the FIFO queue).
+# Returns {1|0, budget}: 1 if reserved, 0 if capacity is not yet available (or
+# another waiter is ahead in the FIFO queue); ``budget`` is the one this call
+# actually applied (ARGV[2] or the KEYS[4] override) — used only for logging.
 # A single request larger than the whole budget is always let through (it could
 # never be sent otherwise) and is still charged, so the rest of its window
 # waits — the provider would reject those anyway.
 _reserve_lua = """
 local need = tonumber(ARGV[1])
-local budget = tonumber(ARGV[2])
 local window_ms = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
 local unique_id = ARGV[5]
 local waiter_id = ARGV[6]
 local waiter_ttl_ms = tonumber(ARGV[7])
+-- 运行时预算覆盖（2026-12-11）：KEYS[4] 是正整数就用它，否则用 ARGV[2]（环境变量 / 默认值）。
+-- 读不出来的一律当没设（键不存在 / 已过期 / 类型不对 / 不是数 / 非正数 / 大得离谱）：
+-- 预算设错只会「不生效」，不会把所有调用挡在外面。pcall：键是别的类型时 GET 会报 WRONGTYPE。
+local budget = tonumber(ARGV[2])
+local override_raw = redis.pcall('GET', KEYS[4])
+if type(override_raw) == 'string' then
+  local override = tonumber(override_raw)
+  if override and override > 0 and override < 1000000000000 then
+    budget = math.floor(override)
+  end
+end
 local now_ms
 if ARGV[8] and ARGV[8] ~= '' then
   now_ms = math.floor(tonumber(ARGV[8]))
@@ -193,7 +240,7 @@ if need > budget then
   local member = tostring(now_ms) .. ':' .. unique_id .. ':' .. tostring(need)
   redis.call('ZADD', KEYS[1], now_ms, member)
   redis.call('EXPIRE', KEYS[1], ttl)
-  return 1
+  return {1, budget}
 end
 
 -- FIFO 公平：队列为空或自己是队首，且窗口容量足够时才放行，防止小请求持续插队饿死大请求。
@@ -207,7 +254,7 @@ if can_take_turn and (total + need <= budget) then
   local member = tostring(now_ms) .. ':' .. unique_id .. ':' .. tostring(need)
   redis.call('ZADD', KEYS[1], now_ms, member)
   redis.call('EXPIRE', KEYS[1], ttl)
-  return 1
+  return {1, budget}
 end
 
 -- 未放行：登记/续租排队（NX 保留首次入队时间戳以维持严格 FIFO 顺序）。
@@ -217,7 +264,7 @@ if waiter_id ~= '' then
   redis.call('EXPIRE', KEYS[2], ttl)
   redis.call('EXPIRE', KEYS[3], ttl)
 end
-return 0
+return {0, budget}
 """
 
 # KEYS[1]=queue ZSET, KEYS[2]=seen ZSET, ARGV[1]=waiter_id
@@ -309,6 +356,8 @@ class _TokenBucket:
     def __init__(self):
         self._redis_url = get_settings().redis_url
         self._redis = None
+        # 最近一次 try_reserve 实际生效的预算（含 Redis 覆盖键）；只供日志与报错文案用
+        self.last_budget_applied: int | None = None
 
     def _get_redis(self):
         if self._redis is None:
@@ -341,8 +390,8 @@ class _TokenBucket:
         queue_key, seen_key = _wait_queue_keys()
         unique_id = uuid.uuid4().hex[:12]
         now_ms_arg = "" if now is None else str(int(now * 1000))
-        return bool(self._get_redis().eval(
-            _reserve_lua, 3, _window_key, queue_key, seen_key,
+        reply = self._get_redis().eval(
+            _reserve_lua, 4, _window_key, queue_key, seen_key, _budget_override_key(),
             int(tokens),
             _tpm_budget,
             int(_window_seconds * 1000),
@@ -351,7 +400,10 @@ class _TokenBucket:
             waiter_id,
             int(_waiter_ttl_seconds * 1000),
             now_ms_arg,
-        ))
+        )
+        # 脚本回 {是否放行, 本次实际生效的预算}。预算以脚本用到的为准（可能是 Redis 覆盖键）。
+        self.last_budget_applied = int(reply[1])
+        return int(reply[0]) == 1
 
     def cancel_waiter(self, waiter_id: str) -> None:
         """Immediately remove ``waiter_id`` from the FIFO queue on timeout/cancel."""
@@ -462,11 +514,13 @@ async def reserve_llm_tokens(
                 return
 
             if reserved:
-                if tokens > _tpm_budget:
+                budget = getattr(limiter, "last_budget_applied", None) or _tpm_budget
+                if tokens > budget:
                     logger.warning(
                         "[LLMRateLimiter] request estimate %d exceeds the whole TPM budget %d; "
-                        "sent unthrottled", tokens, _tpm_budget,
+                        "sent unthrottled", tokens, budget,
                     )
+                _announce_budget(budget)
                 if waited:
                     waited_s = time.monotonic() - started
                     logger.info(
@@ -479,16 +533,19 @@ async def reserve_llm_tokens(
             now_mono = time.monotonic()
             remaining = deadline - now_mono
             if remaining <= 0:
+                budget = getattr(limiter, "last_budget_applied", None) or _tpm_budget
                 raise LLMRateLimitError(
                     f"LLM rate limit: timed out after {timeout:.0f}s waiting for {tokens} tokens "
-                    f"in the {_tpm_budget}/min budget"
+                    f"in the {budget}/min budget"
                 )
 
             if not waited:
                 waited = True
+                budget = getattr(limiter, "last_budget_applied", None) or _tpm_budget
                 logger.warning(
-                    "[LLMRateLimiter] TPM budget exhausted; waiting up to %.0fs for %d tokens",
-                    timeout, tokens,
+                    "[LLMRateLimiter] TPM budget exhausted; waiting up to %.0fs for %d tokens "
+                    "(budget %d/min)",
+                    timeout, tokens, budget,
                 )
             elif now_mono - last_tick >= _wait_tick_interval_seconds:
                 last_tick = now_mono

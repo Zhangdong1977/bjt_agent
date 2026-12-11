@@ -12,13 +12,20 @@ Lua 一致（脚本见 llm_rate_limiter._reserve_lua / _cancel_waiter_lua；假�
 - 公平与防饿死：大上下文请求在持续小请求冲击下不能被饿死（2026-12-02 线上事故回归）；
 - 租约与自愈：强杀 worker 遗留的死队首在租约过期后自动摘除，不死锁；超时/取消立即退队；
 - 上游集成：BidReviewAgent 传入长排队预算 + cancel_event + 心跳回调；MasterAgent 耗尽重试保留真实错误。
+- 运行时预算覆盖（2026-12-11，TokenHub 配额 100 万 → 2000 万）：Redis 键改预算从下一次预留起生效、
+  读不出来的一律忽略，覆盖值下安全 / 活性 / 公平照旧成立。真实 Redis 上的 Lua 另由
+  ``tool/verify_tpm_budget_override.py`` 验证（假实现测不到 WRONGTYPE、pcall 与脚本出错）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import os
 import random
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -176,7 +183,7 @@ class FakeRedis:
             return 1
         if script.strip() == limiter_mod._reserve_lua.strip():
             (
-                win_key, queue_key, seen_key,
+                win_key, queue_key, seen_key, budget_key,
                 need, budget, window_ms, ttl, unique_id, waiter_id, waiter_ttl_ms, now_ms_arg,
             ) = args
             need, budget, window_ms, ttl, waiter_ttl_ms = (
@@ -187,6 +194,8 @@ class FakeRedis:
             else:
                 # 等价于 Lua 内的 redis.call('TIME')
                 now_ms = int(self.clock.time() * 1000)
+
+            budget = self._lua_override_budget(budget_key, budget)
 
             self.zremrangebyscore(win_key, "-inf", f"({now_ms - window_ms}")
             stale_cutoff = f"({now_ms - waiter_ttl_ms}"
@@ -212,7 +221,7 @@ class FakeRedis:
                 member = f"{now_ms}:{unique_id}:{need}"
                 self.zadd(win_key, now_ms, member)
                 self.expire(win_key, ttl)
-                return 1
+                return [1, budget]
 
             head = self.zrange(queue_key, 0, 0)
             can_take_turn = (len(head) == 0) or (waiter_id != "" and head[0] == waiter_id)
@@ -223,15 +232,30 @@ class FakeRedis:
                 member = f"{now_ms}:{unique_id}:{need}"
                 self.zadd(win_key, now_ms, member)
                 self.expire(win_key, ttl)
-                return 1
+                return [1, budget]
 
             if waiter_id:
                 self.zadd(queue_key, now_ms, waiter_id, nx=True)
                 self.zadd(seen_key, now_ms, waiter_id)
                 self.expire(queue_key, ttl)
                 self.expire(seen_key, ttl)
-            return 0
+            return [0, budget]
         raise AssertionError(f"unexpected lua script: {script[:60]}")
+
+    def _lua_override_budget(self, budget_key: str, budget: int) -> int:
+        """等价于 Lua 的预算覆盖段：GET 读到正整数（且小于 1e12）就用它，其余一律保留原预算。"""
+        # 假 Redis 的 GET 不查类型。真 Redis 上对 ZSET 键 GET 报 WRONGTYPE，Lua 用 pcall 吃掉 → 当作没设
+        if budget_key in self.zsets and self._alive(budget_key):
+            return budget
+        raw = self.get(budget_key)
+        try:
+            # Lua tonumber 只认 ASCII（Python 的 float 还认全角数字）
+            override = float(raw) if isinstance(raw, str) and raw.isascii() else None
+        except ValueError:
+            override = None
+        if override is not None and override == override and override > 0 and override < 1e12:
+            return math.floor(override)
+        return budget
 
 
 def _window_tokens(redis: FakeRedis) -> int:
@@ -279,6 +303,7 @@ def env(monkeypatch):
         lambda fn, *a, **kw: _completed(fn(*a, **kw)),
     )
     monkeypatch.setattr(limiter_mod, "_tpm_budget", 10_000)
+    monkeypatch.setattr(limiter_mod, "_last_announced_budget", None)
     monkeypatch.setattr(limiter_mod, "_warned_redis_down", False)
     monkeypatch.setattr(limiter_mod, "_pool_exhausted_last_warn", float("-inf"))
     monkeypatch.setattr(limiter_mod, "_poll_seconds", (0.25, 0.5))
@@ -810,6 +835,211 @@ class TestProperties:
         finally:
             limiter_mod._tpm_budget = original_budget
         assert admitted <= budget
+
+
+# ---------------------------------------------------------------------------
+# 运行时预算覆盖（2026-12-11：TokenHub 配额 100 万 → 2000 万，预算支持热更新）
+# ---------------------------------------------------------------------------
+def _set_override(redis: FakeRedis, value, ex: int | None = None) -> None:
+    redis.set(limiter_mod._budget_override_key(), str(value), ex=ex)
+
+
+class TestBudgetOverride:
+    """``<window_key>:budget`` 里的正整数从下一次预留起生效，不用重启 worker；读不出来的一律忽略。"""
+
+    def test_override_key_is_passed_as_fourth_key(self, env):
+        clock, redis = env
+        assert limiter_mod.get_llm_rate_limiter().try_reserve(500) is True
+        assert redis.last_eval_args[:4] == (
+            limiter_mod._window_key, *limiter_mod._wait_queue_keys(), limiter_mod._budget_override_key(),
+        )
+        assert limiter_mod._budget_override_key() == limiter_mod._window_key + ":budget"
+
+    def test_lua_reads_the_override_key_defensively(self):
+        """覆盖键只能经 pcall 读：键被设成别的类型时 GET 报 WRONGTYPE，不能让整段脚本失败
+        （脚本失败=这一次调用没被限流；假 Redis 测不到，真实 Redis 上由 verify 脚本验）。"""
+        assert "redis.pcall('GET', KEYS[4])" in limiter_mod._reserve_lua
+        assert "redis.call('GET', KEYS[4])" not in limiter_mod._reserve_lua
+
+    def test_lower_budget_applies_from_the_next_reservation(self, env):
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        assert limiter.try_reserve(9_000) is True                 # 环境变量预算 10k
+        _set_override(redis, 4_000)
+        assert limiter.try_reserve(500) is False                  # 窗口内已有 9k > 新预算 4k → 等
+        clock.now += 61
+        assert limiter.try_reserve(4_000) is True
+        assert limiter.try_reserve(1) is False
+        assert limiter.last_budget_applied == 4_000
+
+    def test_higher_budget_applies_from_the_next_reservation(self, env):
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        assert limiter.try_reserve(9_500) is True                 # 10k 预算下只剩 500
+        _set_override(redis, 20_000)
+        assert limiter.try_reserve(9_000) is True                 # 同一时刻按新预算放行
+        assert limiter.try_reserve(1_500) is True                 # 20k 用满
+        assert limiter.try_reserve(1) is False
+        assert limiter.last_budget_applied == 20_000
+
+    @pytest.mark.parametrize(
+        "bad", ["abc", "0", "-5", "", "nan", "inf", "1e999", "12abc", "1,000", "１２３４５"],
+    )
+    def test_unreadable_override_is_ignored(self, env, bad):
+        """设错只会「不生效」：预算仍是环境变量那份。0 / 负数若被当成预算，任何请求都会走
+        「超过整份预算」直通；非法字符串若被当成 0 同理。"""
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        _set_override(redis, bad)
+        assert limiter.try_reserve(10_000) is True
+        assert limiter.try_reserve(1) is False
+        assert limiter.last_budget_applied == 10_000
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [("15000", 15_000), (" 16000 ", 16_000), ("1.7e4", 17_000), ("18000.9", 18_000), ("2e8", 200_000_000)],
+    )
+    def test_numeric_forms_are_floored(self, env, raw, expected):
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        _set_override(redis, raw)
+        assert limiter.try_reserve(500) is True
+        assert limiter.last_budget_applied == expected
+
+    def test_wrong_type_key_is_ignored(self, env):
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        redis.zadd(limiter_mod._budget_override_key(), 0.0, "x")  # GET 报 WRONGTYPE，被 pcall 吃掉
+        assert limiter.try_reserve(10_000) is True
+        assert limiter.try_reserve(1) is False
+        assert limiter.last_budget_applied == 10_000
+
+    def test_delete_and_expiry_revert_to_env_budget(self, env):
+        clock, redis = env
+        limiter = limiter_mod.get_llm_rate_limiter()
+        _set_override(redis, 20_000)
+        assert limiter.try_reserve(15_000) is True
+        redis.delete(limiter_mod._budget_override_key())
+        clock.now += 61
+        assert limiter.try_reserve(9_000) is True
+        assert limiter.try_reserve(1_500) is False                 # 回到 10k
+        assert limiter.last_budget_applied == 10_000
+
+        clock.now += 61
+        _set_override(redis, 30_000, ex=5)
+        assert limiter.try_reserve(20_000) is True
+        clock.now += 10                                           # 覆盖键过期
+        assert limiter.try_reserve(20_000) is True                # 超过整份预算的单个请求照旧直通并计费
+        assert limiter.last_budget_applied == 10_000
+        assert limiter.try_reserve(1) is False
+
+    async def test_queued_waiter_is_admitted_as_soon_as_budget_is_raised(self, env):
+        """排队中的等待者不用等窗口滑出：预算一调大，下一次轮询就放行。"""
+        clock, redis = env
+        async with acquire_llm_rate_limit(estimated_tokens=10_000):
+            pass
+        t0 = clock.now
+        waiter = asyncio.ensure_future(_acquire(3_000, timeout=300.0))
+        await _settle()
+        assert not waiter.done()
+        assert len(_queued_waiters(redis)) == 1
+        _set_override(redis, 20_000)
+        await asyncio.wait_for(waiter, timeout=5)
+        assert waiter.result() == 3_000
+        assert clock.now - t0 < 60, "应在一两次轮询内放行，不是等窗口滑出"
+        assert _queued_waiters(redis) == []
+
+    async def test_timeout_and_wait_messages_name_the_budget_in_effect(self, env):
+        clock, redis = env
+        async with acquire_llm_rate_limit(estimated_tokens=10_000):
+            pass
+        _set_override(redis, 4_000)
+        with pytest.raises(LLMRateLimitError) as excinfo:
+            async with acquire_llm_rate_limit(estimated_tokens=1_000, timeout=2.0):
+                pass
+        assert str(excinfo.value) == (
+            "LLM rate limit: timed out after 2s waiting for 1000 tokens in the 4000/min budget"
+        )
+
+    async def test_oversized_request_is_judged_against_the_override(self, env, caplog):
+        clock, redis = env
+        _set_override(redis, 50_000)
+        async with acquire_llm_rate_limit(estimated_tokens=20_000):   # 低于生效预算 50k：常规放行、不告警
+            pass
+        async with acquire_llm_rate_limit(estimated_tokens=60_000):
+            pass
+        oversized = [r.getMessage() for r in caplog.records if "exceeds the whole TPM budget" in r.getMessage()]
+        assert oversized == [
+            "[LLMRateLimiter] request estimate 60000 exceeds the whole TPM budget 50000; sent unthrottled"
+        ]
+
+    async def test_budget_change_is_logged_once_per_process(self, env, caplog):
+        """生效预算变了才记一行（运行时改预算要留痕；也是发布后核对各 worker 在用哪个预算的依据）。"""
+        clock, redis = env
+        caplog.set_level(logging.INFO, logger="backend.services.llm_rate_limiter")
+        async with acquire_llm_rate_limit(estimated_tokens=100):
+            pass
+        async with acquire_llm_rate_limit(estimated_tokens=100):
+            pass
+        _set_override(redis, 50_000)
+        async with acquire_llm_rate_limit(estimated_tokens=100):
+            pass
+        async with acquire_llm_rate_limit(estimated_tokens=100):
+            pass
+        assert [r.getMessage() for r in caplog.records if "TPM budget in effect" in r.getMessage()] == [
+            "[LLMRateLimiter] TPM budget in effect: 10000/min (source: LLM_TPM_BUDGET)",
+            "[LLMRateLimiter] TPM budget in effect: 50000/min (source: Redis key llm_tpm:window:budget)",
+        ]
+
+    async def test_steady_consumer_below_override_is_never_throttled(self, env):
+        clock, redis = env
+        _set_override(redis, 4_000)
+        for _ in range(100):                     # 每 3s 预留 150（窗口内最多 21 笔 = 3,150 < 覆盖值 4k）
+            clock.now += 3.0
+            async with acquire_llm_rate_limit(estimated_tokens=150):
+                pass
+        assert clock.sleeps == [], "低于生效预算的稳定消费者不应有任何等待"
+
+    @pytest.mark.parametrize("seed", range(6))
+    def test_any_60s_window_within_the_override(self, seed):
+        """随机负载下，覆盖值（6k，低于环境变量预算 10k）同样是硬上限：任意 60s 窗口放行量 ≤ 6k。"""
+        rng = random.Random(seed)
+        clock = FakeClock()
+        redis = FakeRedis(clock)
+        _set_override(redis, 6_000)
+        admitted: list[tuple[float, int]] = []
+        bucket = _BucketStub(redis)
+        for _ in range(150):
+            clock.now += rng.uniform(0, 20)
+            want = rng.choice([200, 700, 1_500, 4_000, 5_500])
+            deadline = clock.now + 400.0         # 足够长：等到就放行
+            while not bucket.try_reserve(want, now=clock.now):
+                if clock.now >= deadline:
+                    break
+                clock.now += rng.uniform(0.25, 0.6)
+            else:
+                admitted.append((clock.now, want))
+
+        assert admitted, "随机序列应至少放行一些请求"
+        assert bucket.last_budget_applied == 6_000
+        for t_i, _ in admitted:
+            window_sum = sum(n for (t, n) in admitted if t_i <= t < t_i + 60)
+            assert window_sum <= 6_000, (
+                f"seed={seed}: 60s 窗口 @{t_i:.1f} 放行 {window_sum} > 覆盖值 6000"
+            )
+
+    def test_default_budget_is_14m_for_the_20m_quota(self):
+        """没设 LLM_TPM_BUDGET 时的新进程拿到默认预算 1400 万（配额 2000 万留约 30% 余量）。"""
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(limiter_mod.__file__))))
+        env = {k: v for k, v in os.environ.items() if k != "LLM_TPM_BUDGET"}
+        env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
+        out = subprocess.run(
+            [sys.executable, "-c",
+             "import backend.services.llm_rate_limiter as m; print(m._tpm_budget, m._budget_override_key())"],
+            cwd=repo_root, env=env, capture_output=True, text=True, timeout=120,
+        )
+        assert out.returncode == 0, out.stderr[-800:]
+        assert out.stdout.split() == ["14000000", "llm_tpm:window:budget"]
 
 
 # ---------------------------------------------------------------------------
