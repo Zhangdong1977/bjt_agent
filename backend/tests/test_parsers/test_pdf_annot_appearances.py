@@ -445,12 +445,33 @@ def test_seal_without_matching_anchor_goes_to_the_end_of_the_page():
 
 
 def test_repeated_seal_and_row_neighbour_are_worded_differently():
-    line = m.format_annot_line([_item(same_as_page=3, page=5)], "x_images")
-    assert line.endswith("【PDF签章注释】同第 3 页同一枚（签章注释）")
+    # 逐页重复的章：说明里既有「与哪一页是同一枚」，也有这一处自己压在哪行
+    line = m.format_annot_line(
+        [_item(page=5, same_as_page=3, near_lines=[SIGNOFF_LINE], anchor_line=SIGNOFF_LINE)], "x_images"
+    )
+    assert line == (
+        "![page_1_annot_1.png](x_images/page_1_annot_1.png) 【PDF签章注释】同第 3 页同一枚｜签章注释｜Stamp｜压在「%s」1行文字上"
+        % SIGNOFF_LINE
+    )
     line = m.format_annot_line([_item(row_lines=["法定代表人（签字）："], position="下部")], "x_images")
     assert line.endswith("与「法定代表人（签字）：」同行")
     generic = m.format_annot_line([_item(kind="注释外观(Ink)", subtype="Ink")], "x_images")
     assert "【PDF注释外观】" in generic
+
+
+def test_each_seal_ref_is_followed_by_its_own_note():
+    """同一行上多个落图：引用与说明成对出现（2026-12-11 预发布：说明集中在行尾时，模型把章和落点对错了）。"""
+    line = m.format_annot_line(
+        [
+            _item(page=2, filename="page_2_annot_1.png", anchor_line=None, position="下部右侧"),
+            _item(page=2, filename="page_1_annot_1.png", same_as_page=1, near_lines=[SIGNOFF_LINE], anchor_line=SIGNOFF_LINE),
+        ],
+        "x_images",
+    )
+    first, second = line.split("；")
+    assert first == "![page_2_annot_1.png](x_images/page_2_annot_1.png) 【PDF签章注释】签章注释｜Stamp｜位于页面下部右侧"
+    assert second.startswith("![page_1_annot_1.png](x_images/page_1_annot_1.png) 【PDF签章注释】同第 1 页同一枚｜签章注释｜Stamp｜压在「")
+    assert m.format_annot_line([_item(state=m.STATE_BLANK)], "x_images") == ""
 
 
 def test_convert_pdf_writes_seal_images_lines_and_summary(pdf_bytes, tmp_path):
