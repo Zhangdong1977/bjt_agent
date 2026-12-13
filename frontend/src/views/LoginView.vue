@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { authApi, systemStatusApi } from '@/api/client'
@@ -111,6 +111,27 @@ function startSmsCountdown() {
 // 维护模式横幅：进页公开拉取一次。登录被拒时 extractDetail 也会显示后端 detail。
 const maintenanceOn = ref(false)
 const maintenanceReason = ref('')
+// 跑马灯当前是否显示（有公告才显示）：显示时维护横幅让出顶部的 32px
+const marqueeVisible = ref(false)
+// 维护横幅的文案会折行（原因最长 500 字），高度不定：量出实际高度写成 --banner-h，
+// 插画上的 logo 据此下移，不被横幅盖住
+const bannerEl = ref<HTMLElement | null>(null)
+const bannerHeight = ref(0)
+let bannerObserver: ResizeObserver | null = null
+watch(
+  bannerEl,
+  (el) => {
+    bannerObserver?.disconnect()
+    bannerObserver = null
+    bannerHeight.value = 0
+    if (!el || typeof ResizeObserver === 'undefined') return
+    bannerObserver = new ResizeObserver(() => {
+      bannerHeight.value = el.offsetHeight
+    })
+    bannerObserver.observe(el)
+  },
+  { flush: 'post' },
+)
 async function fetchMaintenance() {
   try {
     const m = await systemStatusApi.getMaintenance()
@@ -151,6 +172,7 @@ onMounted(() => {
   tryVstoSso()
 })
 onUnmounted(clearSmsTimer)
+onUnmounted(() => bannerObserver?.disconnect())
 
 function extractDetail(e: unknown, fallback: string): string {
   if (e && typeof e === 'object' && 'response' in e) {
@@ -370,21 +392,31 @@ async function handleResetPassword() {
 </script>
 
 <template>
-  <main class="login-page">
+  <main
+    class="login-page"
+    :class="{ 'login-page--marquee': marqueeVisible }"
+    :style="{ '--banner-h': bannerHeight + 'px' }"
+  >
     <!-- 顶部跑马灯：展示系统公告（无公告时自动隐藏） -->
-    <AnnouncementMarquee />
+    <AnnouncementMarquee v-model:visible="marqueeVisible" />
     <!-- 维护模式横幅：维护中时阻止登录并提示 -->
-    <div v-if="maintenanceOn" class="maintenance-banner" role="alert">
+    <div
+      v-if="maintenanceOn"
+      ref="bannerEl"
+      class="maintenance-banner"
+      :class="{ 'maintenance-banner--below-marquee': marqueeVisible }"
+      role="alert"
+    >
       🔧 当前系统维护中<span v-if="maintenanceReason">：{{ maintenanceReason }}</span
       >，暂无法登录。
     </div>
-    <!-- 左侧插画：靠左、高度顶满、比例不变 -->
+    <!-- 左侧插画：高度顶满、比例不变；与右侧卡片作为一个整体水平居中 -->
     <div class="login-art-wrap">
       <img class="login-art" :src="illustrationUrl" alt="" aria-hidden="true" />
       <!-- 品牌 logo：叠加在插画左上角 -->
       <img class="login-logo" :src="logoUrl" alt="标捷通" />
     </div>
-    <!-- 登录表单：靠右浮动，与图片右缘重叠产生立体感 -->
+    <!-- 登录表单：卡片左缘压在插画右缘上（立体感） -->
     <section class="login-right" aria-label="标捷通账号登录">
       <div class="login-card">
         <template v-if="!showReset">
@@ -746,6 +778,11 @@ async function handleResetPassword() {
 
 <style scoped>
 .login-page {
+  /* 版心两侧的最小留白：版心放得下时整体居中，放不下时由插画让位（见 .login-art-wrap） */
+  --page-gutter: 24px;
+  /* 卡片左缘压住插画右缘的宽度。插画随视口高度伸缩而卡片尺寸固定，所以按高度取
+     （1080 高时 135px，与原 1920×1080 下的层叠观感一致），不能按宽度取 */
+  --login-overlap: max(64px, 12.5vh);
   min-height: 100vh;
   width: 100%;
   position: relative;
@@ -754,23 +791,56 @@ async function handleResetPassword() {
   font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
   display: flex;
   align-items: stretch;
-  justify-content: flex-start;
+  /* 插画 + 卡片作为一个整体水平居中：宽屏上两侧留白对称，不再全部堆在左侧 */
+  justify-content: center;
+  padding: 0 var(--page-gutter);
   overflow: hidden;
 }
 
-/* ============ 左侧插画：靠左、高度顶满、比例不变 ============ */
+/* ============ 维护模式横幅：贴顶通栏，不参与插画/卡片的行布局 ============ */
+.maintenance-banner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 6;
+  padding: 7px 16px;
+  /* 维护原因最长 500 字：最多显示 3 行正文（超出在横幅内滚动），不盖住登录卡片 */
+  max-height: calc(3 * 22px + 15px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  background: #fff1f0;
+  border-bottom: 1px solid #ffccc7;
+  color: #D7041A;
+  font-size: 13px;
+  line-height: 22px;
+  text-align: center;
+}
+
+/* 公告跑马灯显示时让出它的 32px 高度 */
+.maintenance-banner--below-marquee {
+  top: 32px;
+}
+
+/* ============ 左侧插画：高度顶满、比例不变；空间不足时唯一让位的是它 ============ */
 .login-art-wrap {
-  flex: 0 0 auto;
+  /* 理想宽度 = 满高显示时的原图宽度；可压缩，卡片因此永远不会被视口裁掉 */
+  flex: 0 1 auto;
+  min-width: 0;
+  width: calc(100vh * 1310 / 1032);
   position: relative;
   height: 100vh;
   display: block;
 }
 
 .login-art {
-  height: 100vh;
-  width: auto;
-  object-fit: contain;
-  object-position: left top;
+  width: 100%;
+  height: 100%;
+  /* 容器被压缩时按高度铺满、从两侧裁切，标题与 AI 主视觉始终留在可见区。
+     锚点 39%：插画中部两侧的空白边距约为左 143px : 右 220px，按这个比例先裁空白——
+     压缩量在 27% 以内时两侧的文字标签都切不到（对称的 50% 会先切到左侧标签） */
+  object-fit: cover;
+  object-position: 39% center;
   display: block;
   user-select: none;
 }
@@ -778,7 +848,8 @@ async function handleResetPassword() {
 /* 品牌 logo：绝对定位叠在插画左上角 */
 .login-logo {
   position: absolute;
-  top: 36px;
+  /* 顶部有维护横幅时下移到横幅之下（--banner-h 为横幅实际高度） */
+  top: calc(36px + var(--banner-h, 0px));
   left: 48px;
   height: 40px;
   width: auto;
@@ -788,16 +859,14 @@ async function handleResetPassword() {
   z-index: 1;
 }
 
-/* ============ 右侧表单区：卡片覆盖图片右缘（立体感） ============ */
+/* ============ 右侧表单区：卡片压在插画右缘上（立体感），随版心一起居中 ============ */
 .login-right {
   flex: 0 0 auto;
-  width: 760px;
-  /* 关键：整块向左平移，使卡片左缘覆盖图片右缘约 346px */
-  margin-left: -360px;
+  /* 负外边距把卡片左缘拉到插画上，压住 --login-overlap 宽 */
+  margin-left: calc(-1 * var(--login-overlap));
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  padding-right: 6vw;
   position: relative;
   z-index: 2;
 }
@@ -1168,9 +1237,8 @@ async function handleResetPassword() {
 
 /* ============ 响应式 ============ */
 @media (max-width: 1199px) {
-  .login-right {
-    width: 560px;
-    margin-left: -160px;
+  .login-page {
+    --login-overlap: 64px;
   }
 
   .login-card {
@@ -1181,6 +1249,10 @@ async function handleResetPassword() {
 
 @media (max-width: 768px) {
   /* 窄屏：图片缩成背景，表单卡片居中显示 */
+  .login-page {
+    padding: 0;
+  }
+
   .login-art-wrap {
     position: absolute;
     inset: 0;
@@ -1192,13 +1264,20 @@ async function handleResetPassword() {
     width: 100%;
     height: 100%;
     object-fit: cover;
+    /* 背景取景锚定左上角，不跟随桌面态的裁切锚点（保持窄屏原有观感） */
+    object-position: left top;
     opacity: 0.5;
   }
 
   .login-logo {
-    top: 20px;
+    top: calc(20px + var(--banner-h, 0px));
     left: 20px;
     height: 32px;
+  }
+
+  /* 跑马灯显示时让出它的 32px（窄屏的 logo 比跑马灯矮，不避让会被压掉顶部） */
+  .login-page--marquee .login-logo {
+    top: calc(52px + var(--banner-h, 0px));
   }
 
   .login-right {
