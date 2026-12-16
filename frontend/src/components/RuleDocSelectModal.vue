@@ -81,7 +81,7 @@ function handleClose() {
   <a-modal
     :open="open"
     title="选择检查项"
-    width="620px"
+    width="660px"
     :destroy-on-close="true"
     @cancel="handleClose"
   >
@@ -92,6 +92,13 @@ function handleClose() {
       </div>
 
       <div v-else>
+        <!-- 图片解析耗积分提示：预识别按任务把项目内全部图片逐张识别，图片越多耗积分越多 -->
+        <a-alert class="rule-cost-tip" type="warning" show-icon message="图片解析会消耗积分">
+          <template #description>
+            检查过程中会对文档中的图片进行解析，并消耗对应的积分。如果文档中技术部分图片较多，请酌情考虑<strong>只对商务部分进行检查</strong>，将大大节约检查成本。
+          </template>
+        </a-alert>
+
         <p class="rule-tip">
           请选择本次需要检查的项目大类，未勾选的大类将不进行检查（默认不检查签字盖章）。
           <span class="rule-count">已选 {{ checked.length }} / {{ ruleDocs.length }} 项</span>
@@ -132,6 +139,17 @@ function handleClose() {
 </template>
 
 <style scoped>
+/* 提示条比默认收窄一档（默认上下内边距 20px）：弹窗固定距顶 100px，
+   20 个大类的勾选列表 + 提示条要在 720 高的屏幕上放得下 */
+.rule-cost-tip {
+  margin-bottom: 12px;
+  padding: 10px 16px;
+}
+
+.rule-cost-tip :deep(.ant-alert-message) {
+  margin-bottom: 4px;
+}
+
 .rule-tip {
   margin: 0 0 8px;
   color: var(--sub, #888);
@@ -142,6 +160,7 @@ function handleClose() {
 .rule-count {
   margin-left: 8px;
   color: var(--sub, #999);
+  white-space: nowrap;
 }
 
 .rule-toolbar {
