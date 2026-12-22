@@ -1210,6 +1210,9 @@ def _pdf_display_oriented_items(page, doc, infos: list, union, page_number: int)
                 raise ValueError(f"merged image is too large ({len(data)} bytes)")
             items.append((f"page_{page_number}_img_1.{image_format}", data))
             stats.merged = True
+            # 合并图是按显示方向渲染的：其中倒置存储的切片同样是「方向被纠正的实例」，汇总日志里要计入
+            # （预发布实测：整页切片的文档会记成 0 页 0 个实例，复盘按这行日志找受影响文档就找不到）
+            stats.flipped = sum(1 for info in infos if _pdf_instance_kind(info["transform"]) == "flip")
             return items, stats
         except Exception as e:
             logger.warning(

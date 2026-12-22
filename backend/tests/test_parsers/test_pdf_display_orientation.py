@@ -231,7 +231,32 @@ def test_tiled_merge_keeps_display_instance_count(tmp_path):
     assert len(items) == 1
     assert stats.instance_count == 5
     assert stats.merged is True
+    assert stats.flipped == 5, "合并页里倒置存储的切片要计入「方向被纠正的实例」"
     doc.close()
+
+
+def test_tiled_flipped_summary_log_counts_merged_slices(tmp_path, caplog):
+    """汇总日志是复盘时找受影响文档的依据：单张翻转页 + 整页切片页的文档应记 2 页 6 个实例、1 页合并。"""
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=600)
+    page.insert_image(fitz.Rect(50, 50, 350, 200), stream=_image_bytes(200, 100, 0, 255))
+    _flip_content_stream_vertically(doc, page)
+    page = doc.new_page(width=400, height=600)
+    for index in range(5):
+        gray = 255 - index * (255 // 4)
+        rect = fitz.Rect(50, 60 + index * 80, 350, 60 + (index + 1) * 80)
+        page.insert_image(rect, stream=_image_bytes(600, 160, max(gray - 40, 0), gray))
+    _flip_content_stream_vertically(doc, page)
+    pdf_path = _write(doc, tmp_path, "mixed.pdf")
+
+    with caplog.at_level("INFO", logger=m.logger.name):
+        result = m.MarkitdownConverter()._convert_pdf(pdf_path, tmp_path / "out" / "_images")
+
+    assert [image.filename for image in result.images] == ["page_1_img_1.png", "page_2_img_1.png"]
+    summary = [record.getMessage() for record in caplog.records if "orientation corrected" in record.getMessage()]
+    assert len(summary) == 1
+    assert "2 pages, 6 flipped instances" in summary[0]
+    assert "tiled slices merged on 1 pages" in summary[0]
 
 
 # ---------------------------------------------------------------------------
