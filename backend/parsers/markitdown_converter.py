@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -852,6 +853,10 @@ class MarkitdownConverter:
         # 扫描件检测（2026-11-28 复盘 §6.3）：逐页记 (文本字符数, 图片数)，零额外 I/O
         per_page_text_lengths: list[int] = []
         per_page_image_counts: list[int] = []
+        # 方向被纠正的页 / 实例、切片被合并的页：每份文档汇总打一行 info，便于复盘时检索
+        flipped_pages: set[int] = set()
+        flipped_instances = 0
+        merged_pages = 0
         annot_extractor = PdfAnnotExtractor()
 
         doc = fitz.open(str(file_path))
@@ -870,23 +875,20 @@ class MarkitdownConverter:
             per_page_image_counts.append(0)
 
             try:
-                page_images = page.get_images()
-                # 该页位图数（与是否成功落盘无关）：扫描件判定的"有页图"证据
-                per_page_image_counts[page_num] = len(page_images)
-                for img_index, img in enumerate(page_images):
-                    try:
-                        xref = img[0]
-                        base_image = doc.extract_image(xref)
-                        image_bytes = base_image["image"]
-                        image_ext = base_image["ext"]
-                        if len(image_bytes) > 10 * 1024 * 1024:
-                            continue
-                        filename = f"page_{page_num + 1}_img_{img_index + 1}.{image_ext}"
-                        (images_dir / filename).write_bytes(image_bytes)
-                        all_images.append(ImageInfo(filename=filename, data=image_bytes))
-                        page_image_refs.append(f"![{filename}]({images_dir_name}/{filename})")
-                    except Exception as e:
-                        logger.warning(f"Failed to extract image {img_index} from page {page_num + 1}: {e}")
+                # 抽图按显示方向落盘（2026-12-21 复盘 50 号 §五）：普通页走原路径、输出逐字节不变，
+                # 只有含翻转 / 旋转实例或"整页切横条"的页才纠正方向或合并——见 _display_oriented_page_images
+                page_items, image_stats = _display_oriented_page_images(page, doc, page_num + 1)
+                # 该页位图数（与是否成功落盘、是否合并无关）：扫描件判定的"有页图"证据，按显示实例数记
+                per_page_image_counts[page_num] = image_stats.instance_count
+                for filename, image_bytes in page_items:
+                    (images_dir / filename).write_bytes(image_bytes)
+                    all_images.append(ImageInfo(filename=filename, data=image_bytes))
+                    page_image_refs.append(f"![{filename}]({images_dir_name}/{filename})")
+                if image_stats.flipped:
+                    flipped_pages.add(page_num + 1)
+                    flipped_instances += image_stats.flipped
+                if image_stats.merged:
+                    merged_pages += 1
             except Exception as e:
                 logger.warning(f"Failed to get images from page {page_num + 1}: {e}")
 
@@ -910,6 +912,13 @@ class MarkitdownConverter:
                 progress_callback(page_num + 1, total_pages)
 
         doc.close()
+
+        if flipped_pages or merged_pages:
+            logger.info(
+                f"PDF image orientation corrected: {file_path.name}, "
+                f"{len(flipped_pages)} pages, {flipped_instances} flipped instances"
+                + (f", tiled slices merged on {merged_pages} pages" if merged_pages else "")
+            )
 
         markdown_content = "\n\n".join(page_parts)
         logger.info(f"PDF fitz conversion result: {len(markdown_content)} chars, {len(all_images)} images, {total_pages} pages")
@@ -993,8 +1002,306 @@ def _extract_pdf_text_with_fitz(file_path: Path) -> str:
     return "\n\n".join(text_parts)
 
 
+# ---------------------------------------------------------------------------
+# PDF 抽图按「显示方向」落盘（2026-12-21 复盘 50 号 §五）
+#
+# ``page.get_images()`` + ``doc.extract_image(xref)`` 落的是内嵌的原始位图，不管页面上是怎么画的。
+# 部分投标文件制作软件（山东港口）把每页切成横条、原图上下翻转存储、再用负行列式矩阵绘制
+# （``page.get_image_info()`` 的 transform 满足 a*d - b*c < 0）：落盘的全是倒置横条，OCR / 图片
+# 预识别 / 模型看到的都是倒图，生产成批误报「证书镜像不可识别」。
+#
+# 口径：
+# - 普通页（所有实例都是「轴对齐且正行列式」）必须走原来的 ``get_images`` + ``extract_image``
+#   路径，文件名、顺序、字节都不变——绝大多数 PDF 完全不受影响；
+# - 只有含翻转 / 旋转实例的页、或符合「整页切横条」条件的页才纠正方向或合并；
+# - 任何异常都退回原行为，解析不能因此失败。
+#
+# 注意坐标：``get_image_info`` 的 transform / bbox 在**未旋转**的页面坐标系里，而 ``page.rect``
+# 随 /Rotate 变化——比较页宽页高要用未旋转矩形，渲染裁剪要乘 ``rotation_matrix`` 换回去。
+# ---------------------------------------------------------------------------
+
+# 单图落盘上限：沿用改动前的「>10MB 跳过」语义
+_PDF_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+# 合并渲染的长边上限：超大页不至于渲染出几百 MB 的位图
+_PDF_MERGE_RENDER_MAX_LONG_SIDE = 4000
+_PDF_MERGE_MIN_SLICES = 3
+_PDF_MERGE_MIN_WIDTH_RATIO = 0.6
+_PDF_MERGE_MAX_X_SPREAD_PT = 2.0
+_PDF_MERGE_MAX_GAP_PT = 6.0
+_PDF_MERGE_MIN_HEIGHT_RATIO = 0.6
+# 条数到了这个数、又满足其余切片条件的，并集不足页高 60% 也合并（生产样本第 5 页：
+# 12 条首尾相接、占页高 41%）
+_PDF_MERGE_DENSE_SLICES = 6
+# 合并图按切片原始分辨率渲染（扫描件小字能否认出来取决于它），上限防超大位图
+_PDF_MERGE_MAX_ZOOM = 8.0
+_PDF_MERGE_JPEG_QUALITY = 90
+# 普通实例的 c 常常是 -0.0，判定轴对齐必须用容差而不是看符号
+_PDF_AXIS_TOLERANCE = 1e-6
+
+
+def _pdf_merge_tiled_slices_enabled() -> bool:
+    """应急开关：``PDF_MERGE_TILED_SLICES`` 取 0/false/no/off 时只纠正方向、不合并切片（默认开）。"""
+    return os.environ.get("PDF_MERGE_TILED_SLICES", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@dataclass
+class _PdfPageImageStats:
+    """一页图片抽取的统计：显示实例数（合并也不变）、被纠正方向的实例数、是否合并。"""
+
+    instance_count: int = 0
+    flipped: int = 0
+    merged: bool = False
+
+
+def _pdf_instance_kind(transform) -> str:
+    """按绘制矩阵给显示实例分类：``plain``（轴对齐、正行列式）/ ``flip``（轴对齐、有翻转）/ ``skew``（其余）。"""
+    a, b, c, d = transform[0], transform[1], transform[2], transform[3]
+    if abs(b) <= _PDF_AXIS_TOLERANCE and abs(c) <= _PDF_AXIS_TOLERANCE:
+        if a >= 0 and d >= 0:
+            return "plain"
+        return "flip"
+    return "skew"
+
+
+def _pdf_page_unrotated_rect(page):
+    """``get_image_info`` 所在的未旋转页面矩形（``page.rect`` 在 /Rotate 非 0 时已经转过了）。"""
+    rect = page.rect
+    if page.rotation:
+        rect = rect * page.derotation_matrix
+    return rect
+
+
+def _pdf_tiled_slice_union(infos: list, page_rect):
+    """判定「整页被切成上下相邻的横条」，满足全部条件时返回各条 bbox 的并集，否则 None。
+
+    实例数 ≥ 3；每条宽度 ≥ 页宽 60% 且 x0 / x1 一致（≤2pt）；按 y 排序后相邻间隙 ≤ 6pt；
+    并集高度 ≥ 页高 60%（或条数 ≥ 6）。条件刻意收紧：页面上并排的小图、带页眉页脚 logo 的
+    扫描页都不该被合并；且只有本就要纠正方向的页才会走到这里（见 _display_oriented_page_images）。
+    """
+    if len(infos) < _PDF_MERGE_MIN_SLICES:
+        return None
+    bboxes = [tuple(float(v) for v in info["bbox"]) for info in infos]
+    if any(bbox[2] - bbox[0] < _PDF_MERGE_MIN_WIDTH_RATIO * page_rect.width for bbox in bboxes):
+        return None
+    if max(b[0] for b in bboxes) - min(b[0] for b in bboxes) > _PDF_MERGE_MAX_X_SPREAD_PT:
+        return None
+    if max(b[2] for b in bboxes) - min(b[2] for b in bboxes) > _PDF_MERGE_MAX_X_SPREAD_PT:
+        return None
+    rows = sorted(bboxes, key=lambda b: b[1])
+    for upper, lower in zip(rows, rows[1:]):
+        if lower[1] - upper[3] > _PDF_MERGE_MAX_GAP_PT:
+            return None
+    union = (
+        min(b[0] for b in bboxes),
+        min(b[1] for b in bboxes),
+        max(b[2] for b in bboxes),
+        max(b[3] for b in bboxes),
+    )
+    union_height = union[3] - union[1]
+    if (
+        union_height < _PDF_MERGE_MIN_HEIGHT_RATIO * page_rect.height
+        and len(bboxes) < _PDF_MERGE_DENSE_SLICES
+    ):
+        return None
+    return union
+
+
+def _pdf_clamp_zoom(raw_zoom: float, low: float, high: float) -> float:
+    if not raw_zoom or raw_zoom <= 0:
+        return low
+    return min(max(raw_zoom, low), high)
+
+
+def _pdf_render_page_region(page, bbox, zoom: float, image_format: str = "png") -> bytes:
+    """按显示方向渲染页面的一块区域（PNG，或 JPG）。``bbox`` 是未旋转坐标系里的矩形。"""
+    import fitz
+
+    clip = fitz.Rect(bbox) & _pdf_page_unrotated_rect(page)
+    if clip.is_empty:
+        raise ValueError(f"image bbox {bbox} does not intersect the page")
+    if page.rotation:
+        clip = clip * page.rotation_matrix
+    clip = clip & page.rect
+    pixmap = page.get_pixmap(clip=clip, matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    if image_format == "jpg":
+        return pixmap.tobytes("jpg", jpg_quality=_PDF_MERGE_JPEG_QUALITY)
+    return pixmap.tobytes("png")
+
+
+def _pdf_reorient_image(raw: bytes, ext: str, flip_horizontal: bool, flip_vertical: bool) -> tuple[str, bytes]:
+    """把原始位图翻转回显示方向。源是 JPEG 的仍存 JPEG（quality=92），否则存 PNG。"""
+    import io
+
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(raw))
+    image.load()
+    if flip_horizontal:
+        image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    if flip_vertical:
+        image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    buffer = io.BytesIO()
+    if ext in ("jpeg", "jpg"):
+        if image.mode not in ("RGB", "L", "CMYK"):
+            image = image.convert("RGB")
+        image.save(buffer, format="JPEG", quality=92)
+        return ext, buffer.getvalue()
+    image.save(buffer, format="PNG")
+    return "png", buffer.getvalue()
+
+
+def _pdf_sources_are_jpeg(doc, infos) -> bool:
+    """各切片的内嵌位图是否都是 JPEG（只看 XObject 的 Filter，不解码位图）；拿不准按不是处理。"""
+    try:
+        for info in infos:
+            xref = info.get("xref") or 0
+            if not xref or "DCTDecode" not in str(doc.xref_get_key(xref, "Filter")[1]):
+                return False
+        return True
+    except Exception:  # noqa: BLE001 — 只是选存储格式，失败就存 PNG
+        return False
+
+
+def _pdf_legacy_page_images(page, doc, page_number: int) -> tuple[list[tuple[str, bytes]], _PdfPageImageStats]:
+    """改动前的抽图方式：``get_images`` + ``extract_image``，原样落盘（普通页与异常兜底都用它）。"""
+    page_images = page.get_images()
+    items: list[tuple[str, bytes]] = []
+    for img_index, img in enumerate(page_images):
+        try:
+            xref = img[0]
+            base_image = doc.extract_image(xref)
+            image_bytes = base_image["image"]
+            image_ext = base_image["ext"]
+            if len(image_bytes) > _PDF_IMAGE_MAX_BYTES:
+                continue
+            filename = f"page_{page_number}_img_{img_index + 1}.{image_ext}"
+            items.append((filename, image_bytes))
+        except Exception as e:
+            logger.warning(f"Failed to extract image {img_index} from page {page_number}: {e}")
+    return items, _PdfPageImageStats(instance_count=len(page_images))
+
+
+def _pdf_display_oriented_items(page, doc, infos: list, union, page_number: int):
+    """新路径：按显示实例逐个落盘；``union`` 非 None 时整页切片合并渲染成一张。"""
+    items: list[tuple[str, bytes]] = []
+    stats = _PdfPageImageStats(instance_count=len(infos))
+
+    if union is not None:
+        try:
+            widths = [info["bbox"][2] - info["bbox"][0] for info in infos]
+            # 取各切片「原始像素宽 / 显示宽」的最大值：合并图不比原始切片更糊（上限见常量）
+            zoom = _pdf_clamp_zoom(
+                max(info["width"] / width for info, width in zip(infos, widths) if width > 0),
+                1.0,
+                _PDF_MERGE_MAX_ZOOM,
+            )
+            long_side = max(union[2] - union[0], union[3] - union[1]) * zoom
+            if long_side > _PDF_MERGE_RENDER_MAX_LONG_SIDE:
+                zoom *= _PDF_MERGE_RENDER_MAX_LONG_SIDE / long_side
+            # 源切片都是 JPEG 时合并图也存 JPEG：扫描件存 PNG 体积翻好几倍，动辄超 10MB 上限
+            image_format = "jpg" if _pdf_sources_are_jpeg(doc, infos) else "png"
+            data = _pdf_render_page_region(page, union, zoom, image_format)
+            if len(data) > _PDF_IMAGE_MAX_BYTES:
+                raise ValueError(f"merged image is too large ({len(data)} bytes)")
+            items.append((f"page_{page_number}_img_1.{image_format}", data))
+            stats.merged = True
+            return items, stats
+        except Exception as e:
+            logger.warning(
+                f"Failed to merge tiled slices on page {page_number}, extracting slices one by one: {e}"
+            )
+
+    for index, info in enumerate(infos, start=1):
+        kind = _pdf_instance_kind(info["transform"])
+        bbox = tuple(info["bbox"])
+        raw: Optional[tuple[str, bytes]] = None
+        try:
+            xref = info.get("xref") or 0
+            if not xref:
+                raise ValueError("inline image has no xref")
+            base_image = doc.extract_image(xref)
+            raw = (base_image["ext"], base_image["image"])
+        except Exception as e:
+            logger.warning(f"Failed to extract image {index} from page {page_number}: {e}")
+
+        if kind == "flip" and raw is not None:
+            try:
+                ext, data = _pdf_reorient_image(
+                    raw[1], raw[0], info["transform"][0] < 0, info["transform"][3] < 0
+                )
+                if len(data) > _PDF_IMAGE_MAX_BYTES:
+                    logger.warning(f"Skipped flipped image {index} on page {page_number}: larger than 10MB")
+                    continue
+                items.append((f"page_{page_number}_img_{index}.{ext}", data))
+                stats.flipped += 1
+                continue
+            except Exception as e:
+                logger.warning(
+                    f"Failed to flip image {index} on page {page_number}, rendering it instead: {e}"
+                )
+
+        # 非轴对齐 / Pillow 处理失败 / 取不到原始位图：按显示方向渲染
+        try:
+            bbox_width = bbox[2] - bbox[0]
+            zoom = _pdf_clamp_zoom(info["width"] / bbox_width if bbox_width > 0 else 0, 1.0, 4.0)
+            data = _pdf_render_page_region(page, bbox, zoom)
+            if len(data) > _PDF_IMAGE_MAX_BYTES:
+                logger.warning(f"Skipped rendered image {index} on page {page_number}: larger than 10MB")
+                continue
+            items.append((f"page_{page_number}_img_{index}.png", data))
+        except Exception as e:
+            logger.warning(f"Failed to render image {index} on page {page_number}: {e}")
+            if raw is not None and len(raw[1]) <= _PDF_IMAGE_MAX_BYTES:
+                items.append((f"page_{page_number}_img_{index}.{raw[0]}", raw[1]))
+    return items, stats
+
+
+def _display_oriented_page_images(page, doc, page_number: int) -> tuple[list[tuple[str, bytes]], _PdfPageImageStats]:
+    """抽出一页的图片，按显示方向返回 ``[(filename, bytes), ...]`` 与统计。
+
+    普通页（全部实例轴对齐、正行列式）走 ``_pdf_legacy_page_images``，输出与改动前逐字节一致；
+    含翻转 / 旋转实例的页走 ``_pdf_display_oriented_items``，其中版式是「整页切横条」的把切片
+    合并成一张。判定或新路径出任何异常都退回原行为并告警，解析本身不能失败。
+    """
+    infos = None
+    try:
+        infos = page.get_image_info(xrefs=True)
+    except Exception as e:
+        logger.warning(f"Failed to inspect image placement on page {page_number}: {e}")
+
+    if infos is not None:
+        needs_display_path = any(_pdf_instance_kind(info["transform"]) != "plain" for info in infos)
+        union = None
+        # 只在本就要纠正方向的页上合并：没有翻转 / 旋转实例的普通页即使版式像切片也走原路径，
+        # 输出与改动前逐字节一致
+        if needs_display_path and _pdf_merge_tiled_slices_enabled():
+            try:
+                union = _pdf_tiled_slice_union(infos, _pdf_page_unrotated_rect(page))
+            except Exception as e:
+                logger.warning(f"Failed to check tiled slices on page {page_number}: {e}")
+        if needs_display_path:
+            try:
+                return _pdf_display_oriented_items(page, doc, infos, union, page_number)
+            except Exception as e:
+                logger.warning(
+                    f"Display-oriented image extraction failed on page {page_number}, "
+                    f"falling back to raw extraction: {e}"
+                )
+
+    return _pdf_legacy_page_images(page, doc, page_number)
+
+
 def _extract_pdf_images(file_path: Path, images_dir: Path) -> list[ImageInfo]:
-    """Extract embedded images from PDF using PyMuPDF."""
+    """Extract embedded images from PDF using PyMuPDF.
+
+    与 ``_convert_pdf`` 共用 ``_display_oriented_page_images``：翻转 / 切片页同样按显示方向落盘，
+    不留第二份只做 ``extract_image`` 的实现。
+    """
     import fitz
 
     images: list[ImageInfo] = []
@@ -1010,20 +1317,11 @@ def _extract_pdf_images(file_path: Path, images_dir: Path) -> list[ImageInfo]:
         for page_num in range(min(len(doc), max_pages)):
             page = doc[page_num]
             try:
-                for img_index, img in enumerate(page.get_images()):
-                    try:
-                        xref = img[0]
-                        base_image = doc.extract_image(xref)
-                        image_bytes = base_image["image"]
-                        image_ext = base_image["ext"]
-                        if len(image_bytes) > 10 * 1024 * 1024:
-                            continue
-                        filename = f"page_{page_num + 1}_img_{img_index + 1}.{image_ext}"
-                        images_dir.mkdir(parents=True, exist_ok=True)
-                        (images_dir / filename).write_bytes(image_bytes)
-                        images.append(ImageInfo(filename=filename, data=image_bytes))
-                    except Exception as e:
-                        logger.warning(f"Failed to extract image {img_index} from page {page_num + 1}: {e}")
+                page_items, _stats = _display_oriented_page_images(page, doc, page_num + 1)
+                for filename, image_bytes in page_items:
+                    images_dir.mkdir(parents=True, exist_ok=True)
+                    (images_dir / filename).write_bytes(image_bytes)
+                    images.append(ImageInfo(filename=filename, data=image_bytes))
             except Exception as e:
                 logger.warning(f"Failed to get images from page {page_num + 1}: {e}")
 
