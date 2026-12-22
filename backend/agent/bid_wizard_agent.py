@@ -59,6 +59,15 @@ from backend.agent.bid_doc_checks import (
     strip_leading_title_headings,
     subject_is_software_bid,
 )
+# 审读-修订轮的招标原文证据与回查门禁（2026-12-21 复盘 50 号 §六）
+from backend.agent.bid_review_evidence import (
+    TenderEvidence,
+    extract_tokens,
+    guard_absence_findings,
+    lost_tender_facts,
+    render_evidence,
+    tender_context_text,
+)
 from backend.agent.bidfig import (
     INVALID_PLACEHOLDER,
     bidfig_fence_payloads,
@@ -1493,15 +1502,16 @@ def rejection_items_text(analysis: dict[str, Any] | None) -> str:
 
 
 def tender_requirements_text(analysis: dict[str, Any] | None) -> str:
-    """招标要求原文 → 注入审读/修订 prompt（第 3 轮质量轮：审读意见凭臆断「招标文件只明确
+    """招标要求区 → 注入审读/修订 prompt（第 3 轮质量轮：审读意见凭臆断「招标文件只明确
     2026-12-10 一个锚点」把招标明文工期 150 天降格为我方建议工期——Reader/Revise 必须能
     对照招标原文核验数值类意见，审读事实断言须可核验）。旧向导无该字段时为空。
+
+    2026-12-21 起内容与标注都改了（复盘 50 号 §六）：此前这段叫「招标要求原文」却只是解读要点的前
+    20 条、合计 3,000 字——最高限价表里的成品尺寸、评分表的分值构成、第 21 条之后的续签条款都不在
+    里面，ec41cf6e 据此把招标明文判成「未给出/无依据」并自动删了。现在给项目概况 + 评分标准 +
+    全部需求要点，并写明是系统归纳、不是原文（原文片段另由 TenderEvidence 按章节检索）。
     """
-    items = analysis.get("tender_requirements") if isinstance(analysis, dict) else None
-    if not isinstance(items, list):
-        return ""
-    lines = [f"- {str(raw or '').strip()[:200]}" for raw in items[:20] if str(raw or '').strip()]
-    return "\n".join(lines)[:3_000]
+    return tender_context_text(analysis)
 
 
 def score_coverage_matrix(
@@ -4922,6 +4932,38 @@ def _auto_fix_overlong_ratio() -> float:
         return AUTO_FIX_OVERLONG_RATIO
     return value if value > 0 else 0.0
 
+# confirm 态（口径卡待确认）条目的写法：软件标沿用固定口径词；印刷、施工、货物类标书里
+# 「本项目建设内容 / 需求确认阶段固化」是病句（2026-12-21 复盘 50 号 §六：ec41cf6e 修订后
+# 9 章 16 行「属本项目建设内容」、19 章 62 行「需求确认阶段」——是审读口径自己要求写的）
+_CONFIRM_WORDING_SOFTWARE = (
+    "confirm 态条目写「本项目建设内容（具体规则需求确认阶段固化）」并保留交付时限锚点"
+)
+_CONFIRM_WORDING_NEUTRAL = (
+    "口径卡与编写需求里标为待确认的事项保留（请补充）占位与交付时限锚点、用面向采购人的交付性表述"
+    "说明确认时点（如「具体参数在合同签订后与采购人书面确认」），不写「本项目建设内容」"
+    "「需求确认阶段固化」这类软件项目口径词"
+)
+
+
+def confirm_wording(is_software_bid: bool | None) -> str:
+    """Reader 口径里 confirm 态条目的写法：判定为非软件标用中性写法；软件标与拿不准的沿用原口径。"""
+    return _CONFIRM_WORDING_NEUTRAL if is_software_bid is False else _CONFIRM_WORDING_SOFTWARE
+
+
+def tender_evidence_block(
+    evidence: TenderEvidence | None, *texts: str, extra: str = ""
+) -> str:
+    """招标原文检索片段的 prompt 文本：按 texts 里出现的尺寸 / 标准号 / 数值 / 引号短语到招标文件
+    解析全文里检索命中的原文行（纯逻辑、不调模型）。没有招标原文时给一句实话。"""
+    if evidence is None or not evidence.available:
+        return (
+            "（未取到招标文件解析文本，无法检索原文片段——下「招标文件未给出」类断言前，"
+            "须能在招标要求要点或编写需求里指出出处）"
+        )
+    tokens = [token for token in extract_tokens("\n".join(texts + (extra,))) if token.kind != "generic"]
+    return render_evidence(evidence.excerpts(tokens))
+
+
 REVIEW_FINDINGS_SYSTEM_PROMPT = (
     "你是资深投标文件审读专家（Reader）。逐章审读投标文件章节，找出影响得分的实质问题。"
     "只输出一个合法 JSON 对象，不要输出任何其他文字或代码块标记。"
@@ -4933,8 +4975,11 @@ __OUTLINE_TEXT__
 ## 编写需求（含应答口径与口径卡）
 __REQUIREMENTS_TEXT__
 
-## 招标要求原文（工期/数值/承诺类口径以此为准；对承诺数值提意见前先与此比对）
+## 招标要求要点（系统归纳，不是原文——要点里没有的，不等于招标文件没有）
 __TENDER_REQ_TEXT__
+
+## 招标文件原文检索片段（系统按本批章节里的尺寸、标准号、数值、引号短语从招标文件全文检索；片段里出现的规格、数量、时限、分值、名称都是招标明文）
+__TENDER_EVIDENCE_TEXT__
 
 ## 招标★（废标/否决）条款清单（条款号与要点，★响应表/风险响应引用其编号）
 __REJECTION_ITEMS_TEXT__
@@ -4958,12 +5003,11 @@ __CHAPTERS__
    描述一致（如逐阶段进度推送不得画成末端单一环节）、统一称谓混用、（请补充）该确认却未确认
    （含图表内占位：mermaid 节点标签/表格单元格里的「请补充」应改为建议值或移出图表——同主题他章已给
    出的建议值可直接复用）、★响应表/需求对照表的编号与口径列素材无实际条款号时用条款功能名标注
-   （如「★（招标文件上传能力）」）替代裸（请补充）、confirm 态条目写「本项目建设内容（具体规则需求
-   确认阶段固化）」并保留交付时限锚点、把新数据对象/功能划归其他模块的扩写与编写需求和大纲的模块
-   边界不一致、自曝内部实现短板或运维细节的表述（如「该节点内存偏紧」「任务路由漏配会滞留」「某工具
-   不可靠不作为唯一依赖」「计费口径/计费状态」「插件发版」等内部运营/研发用语——私有化交付场景无对外
-   计费与发版概念，应改为面向交付的能力与保障表述）、同一技术机制在不同章的主次口径不一致
-   （如同一解析链路两章各认不同主引擎）、
+   （如「★（招标文件上传能力）」）替代裸（请补充）、__CONFIRM_WORDING__、把新数据对象/功能划归其他
+   模块的扩写与编写需求和大纲的模块边界不一致、自曝内部实现短板或运维细节的表述（如「该节点内存偏紧」
+   「任务路由漏配会滞留」「某工具不可靠不作为唯一依赖」「计费口径/计费状态」「插件发版」等内部运营/
+   研发用语——私有化交付场景无对外计费与发版概念，应改为面向交付的能力与保障表述）、同一技术机制在
+   不同章的主次口径不一致（如同一解析链路两章各认不同主引擎）、
    套话/模板腔成片（「AI 味」浓、整段无实质信息量）或残留思考过程/写作说明/对话语气
    （「好的，」「以下是」「接下来我们」「本章将介绍」类表述）——修订时按措辞铁律重写该类段落；
 3. low=可改可不改的建议；
@@ -4975,29 +5019,61 @@ __CHAPTERS__
    同一交付承诺）在多章表述不一致或互相矛盾时，归并为一条 high，node_id 填最先出现该主题的章节，
    issue 中写明全稿应统一成的口径结论与依据；严禁对同一主题在不同章各提一条方向相反的意见
    （如一处要求补承诺、另一处要求删数值）——修订代理将按归并结论跨章对齐。
-   对工期/交付/验收等承诺数值提意见前，先比对上方「招标要求原文」——招标文件明文取值是硬要求，
-   严禁建议降格为「我方建议工期/以双方确认为准」类弱化表述；意见中「招标文件只明确/未明确某值」
-   类事实断言必须能在招标要求原文或编写需求中找到出处（写明出处），找不到出处就不要下该断言；
+   对工期/交付/验收等承诺数值提意见前，先比对上方「招标要求要点」与「招标文件原文检索片段」——
+   招标文件里有的工期、尺寸、分值、时限、名称是硬要求：严禁建议降格为「我方建议工期/以双方确认
+   为准」类弱化表述，更不得以「招标文件未给出/无依据/虚构/擅自」为由要求删除或改写；意见中
+   「招标文件只明确/未明确某值」类事实断言必须能在招标文件原文检索片段、招标要求要点或编写需求中
+   找到出处（写明出处），找不到出处就不要下该断言——不得以「要点或片段里没有」推断「招标文件没有」
+   （系统只归纳了要点、只检索了部分原文）。正文如实标注不确定性的表述（如「★／▲（按原文标注）」
+   「以采购人确认为准」）不是缺陷，除非检索片段、要点或编写需求里找得到确定的取值或类别。
    归并意见要求多章同步时，在 issue 中点名关联章节号（如「并见 1.1、1.3」），系统会同步下发。"""
 
-REVIEW_REVISE_SYSTEM_PROMPT = (
-    "你是资深投标文件编写专家（Revise）。按审读意见修订指定章节：保留既有正确内容与结构，"
-    "只修审读意见指出的问题处，不做无关扩写；输出修订后的完整章节正文（Markdown，"
-    "不含本节标题，系统会自动添加；不要输出解释或前言）。"
-    "公司资质、业绩、项目、人员与数据必须与原文/素材一致，不得新增素材之外的事实；"
-    "素材与需求都未覆盖的事实性内容用“（请补充）”占位。"
-    "涉及验收指标数值、部署/算力/数据边界、交付承诺等全稿性口径时，"
-    "须与「全稿口径基准」保持一致，不得本章另立一套说法；基准互相矛盾时以编写需求/招标要求为准并采用一致表述。"
+# 修订系统提示词里随标的物类型变化的那一段：能力三态是软件项目口径，非软件标（印刷、施工、货物）
+# 不得把「本项目建设内容 / 需求确认阶段固化」写进标书（2026-12-21 复盘 50 号 §六）
+_REVISE_STANCE_SOFTWARE = (
     "编写需求中的能力三态是硬口径：build/confirm 态能力严禁改写为「已具备/已实现/可现场演示」等现有能力表述，"
     "删除（请补充）占位说明时必须保留对应三态口径措辞（本项目建设内容/需求确认阶段固化），宁可留占位不可虚构已实现。"
-    "审读意见与招标要求原文或编写需求冲突时，以后者为准：不得执行把招标明文工期/承诺数值"
-    "降格为「我方建议值/以双方确认为准」的意见，该类意见按招标原文取值改回正面承诺。"
-    # 2026-10-25 复盘：修订（含超稿压缩）会随手重排题注编号——修订章表1-5 与未修订章
-    # 表3-3 撞号、表1-2..1-4 凭空消失；编号唯一权威在系统侧确定性重排
-    "图表题注编号（图X-Y/表X-Y）与正文「见图/见表」引用保持原样对应：不得自行改排、"
-    "重新起号或增删编号（编号由系统统一编排）；压缩篇幅优先删文字，严禁删除图表、题注或其正文引用。"
-    + _WIZARD_WORDING_RULES
 )
+_REVISE_STANCE_NEUTRAL = (
+    "编写需求/口径卡里标为待确认（confirm）的事项是硬口径：严禁改写为「已具备/已实现/已提供/可现场演示」"
+    "等既成事实，宁可保留（请补充）占位；删除占位说明时须保留「待与采购人在合同签订后书面确认」的交付性表述。"
+    "本标不是软件项目：审读意见若要求写入「本项目建设内容」「需求确认阶段固化」这类能力三态措辞，"
+    "只执行其中「待确认事项不得写成既成事实」的部分，正文一律用面向采购人的交付性表述，"
+    "不得出现这类软件项目口径词。"
+)
+_REVISE_TENDER_FACTS_RULES = (
+    "招标要求要点与招标文件原文检索片段里出现的规格、数量、时限、分值、名称是招标明文："
+    "不得以「招标文件未规定/无依据/自拟」为由删除、改写或降格——审读意见与它们冲突时以招标原文为准，"
+    "该条意见不执行，只修订意见里与招标原文不冲突的部分。"
+    "「（请补充）」只在招标要点、原文片段、编写需求或素材里找得到取值时才填成确定值；"
+    "正文如实标注不确定性的表述（如「★／▲（按原文标注）」「以采购人确认为准」）不得凭空改成确定取值或类别。"
+)
+
+
+def review_revise_system_prompt(is_software_bid: bool | None = True) -> str:
+    """修订系统提示词：三态那一段按标的物类型取（非软件标用中性写法）。"""
+    stance = _REVISE_STANCE_NEUTRAL if is_software_bid is False else _REVISE_STANCE_SOFTWARE
+    return (
+        "你是资深投标文件编写专家（Revise）。按审读意见修订指定章节：保留既有正确内容与结构，"
+        "只修审读意见指出的问题处，不做无关扩写；输出修订后的完整章节正文（Markdown，"
+        "不含本节标题，系统会自动添加；不要输出解释或前言）。"
+        "公司资质、业绩、项目、人员与数据必须与原文/素材一致，不得新增素材之外的事实；"
+        "素材与需求都未覆盖的事实性内容用“（请补充）”占位。"
+        "涉及验收指标数值、部署/算力/数据边界、交付承诺等全稿性口径时，"
+        "须与「全稿口径基准」保持一致，不得本章另立一套说法；基准互相矛盾时以编写需求/招标要求为准并采用一致表述。"
+        + stance
+        + _REVISE_TENDER_FACTS_RULES
+        + "审读意见与招标要求原文或编写需求冲突时，以后者为准：不得执行把招标明文工期/承诺数值"
+        "降格为「我方建议值/以双方确认为准」的意见，该类意见按招标原文取值改回正面承诺。"
+        # 2026-10-25 复盘：修订（含超稿压缩）会随手重排题注编号——修订章表1-5 与未修订章
+        # 表3-3 撞号、表1-2..1-4 凭空消失；编号唯一权威在系统侧确定性重排
+        "图表题注编号（图X-Y/表X-Y）与正文「见图/见表」引用保持原样对应：不得自行改排、"
+        "重新起号或增删编号（编号由系统统一编排）；压缩篇幅优先删文字，严禁删除图表、题注或其正文引用。"
+        + _WIZARD_WORDING_RULES
+    )
+
+
+REVIEW_REVISE_SYSTEM_PROMPT = review_revise_system_prompt(True)
 
 REVIEW_REVISE_USER_TEMPLATE = """## 投标文件大纲（整体结构）
 __OUTLINE_TEXT__
@@ -5005,7 +5081,7 @@ __OUTLINE_TEXT__
 ## 编写需求（含应答口径与口径卡）
 __REQUIREMENTS_TEXT__
 
-## 招标要求原文（工期/数值/承诺类口径以此为准，不得凭印象改写）
+## 招标要求要点与招标文件原文检索片段（工期/数值/承诺类口径以此为准，不得凭印象改写；这里出现的规格、数量、时限、分值、名称都是招标明文）
 __TENDER_REQ_TEXT__
 
 ## 招标★（废标/否决）条款清单（条款号与要点，★响应表/风险响应引用其编号）
@@ -5294,6 +5370,52 @@ class BidWizardReviewAgent:
                 "bid-wizard review revision failure mark failed: task=%s node=%s", self.task_id, node_id
             )
 
+    async def _load_tender_evidence(self, wizard: Any) -> TenderEvidence | None:
+        """招标原文索引：项目下全部招标文件的解析全文（与解读步骤的 _merged_tender_markdown 同源）。
+
+        读不到（老项目的招标文件已删 / 解析产物不在）返回 None——回查门禁与原文片段都不做，
+        审读退回只看要点的旧行为；任何异常都不能影响审读本身。
+        """
+        try:
+            async with self.session_factory() as db:
+                rows = (
+                    await db.execute(
+                        select(Document)
+                        .where(
+                            Document.project_id == wizard.project_id,
+                            Document.doc_type == "tender",
+                        )
+                        .order_by(Document.created_at.asc())
+                    )
+                ).scalars().all()
+            from backend.config import get_settings
+
+            workspace = Path(get_settings().workspace_path)
+            parts: list[str] = []
+            for document in rows:
+                if not document.parsed_markdown_path:
+                    continue
+                path = Path(document.parsed_markdown_path)
+                if not path.is_absolute():
+                    path = workspace / path
+                try:
+                    parts.append(
+                        await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
+                    )
+                except OSError:
+                    logger.warning(
+                        "bid-wizard review tender markdown unreadable: task=%s path=%s",
+                        self.task_id,
+                        document.parsed_markdown_path,
+                    )
+            if not parts:
+                logger.info("bid-wizard review tender evidence unavailable: task=%s", self.task_id)
+                return None
+            return await asyncio.to_thread(TenderEvidence, "\n\n".join(parts))
+        except Exception:
+            logger.exception("bid-wizard review tender evidence load failed: task=%s", self.task_id)
+            return None
+
     async def _revise_section(
         self,
         node: dict[str, Any],
@@ -5307,6 +5429,8 @@ class BidWizardReviewAgent:
         global_findings_text: str = "",
         rejection_items_text: str = "",
         tender_text: str = "",
+        tender_evidence: TenderEvidence | None = None,
+        is_software_bid: bool | None = True,
     ) -> dict[str, Any]:
         self._publish("section_started", {"node_id": node["node_id"], "title": node["title"]})
         await self._ensure_section_row(node)
@@ -5337,7 +5461,9 @@ class BidWizardReviewAgent:
                 "1-2 个自然段、只概述本章定位与各小节安排，严禁展开任何小节正文、"
                 "输出小节标题、表格或图示；导语过短不是问题，与子节重复才是问题。"
             )
-        body = strip_code_fence(await self.llm.generate(REVIEW_REVISE_SYSTEM_PROMPT, user_prompt))
+        body = strip_code_fence(
+            await self.llm.generate(review_revise_system_prompt(is_software_bid), user_prompt)
+        )
         if not body:
             raise RuntimeError(f"章节「{node['title']}」修订结果为空")
         body = clamp_mermaid_blocks(close_unterminated_mermaid_fence(body))
@@ -5735,6 +5861,8 @@ class BidWizardReviewAgent:
                         global_findings_text=global_findings_text,
                         rejection_items_text=rejections_text,
                         tender_text=tender_text,
+                        # 机检修订同样按标的物类型取提示词：非软件标不得写进能力三态口径词
+                        is_software_bid=subject_is_software_bid(analysis),
                     )
                 except BidWizardCancelled:
                     raise
@@ -5874,6 +6002,10 @@ class BidWizardReviewAgent:
         scoring_items = scoring_items_of(context["analysis"])
         rejections_text = rejection_items_text(context["analysis"])
         tender_text = tender_requirements_text(context["analysis"])
+        # 招标原文证据与回查门禁（2026-12-21 复盘 50 号 §六）：审读此前只看得到 20 条解读要点，
+        # 要点里没有的尺寸/分值/条款被成批判成「招标文件未给出」并自动删掉
+        tender_evidence = await self._load_tender_evidence(wizard)
+        is_software_bid = subject_is_software_bid(context["analysis"])
         spec_by_id = {str(node.get("node_id")): node for node in spec}
 
         # ① 审读（Reader）：按章分批；单批失败不终止整轮（审读是增值非必需环节）。
@@ -5925,7 +6057,9 @@ class BidWizardReviewAgent:
                         REVIEW_FINDINGS_USER_TEMPLATE.replace("__OUTLINE_TEXT__", _outline_text(spec))
                         .replace("__REQUIREMENTS_TEXT__", (requirements_text or "无")[:SPEC_CONTEXT_MAX_CHARS])
                         .replace("__TENDER_REQ_TEXT__", tender_text or "（无）")
+                        .replace("__TENDER_EVIDENCE_TEXT__", tender_evidence_block(tender_evidence, chapters_text))
                         .replace("__REJECTION_ITEMS_TEXT__", rejections_text or "（无）")
+                        .replace("__CONFIRM_WORDING__", confirm_wording(is_software_bid))
                         .replace("__CHAPTERS__", chapters_text),
                     )
                     findings.extend(normalize_review_findings(payload, valid_nodes))
@@ -5935,6 +6069,26 @@ class BidWizardReviewAgent:
                 except Exception:
                     logger.exception("bid-wizard review findings batch failed: task=%s", self.task_id)
             findings = findings[:review_findings_limit(len(chapters))]
+
+        # ①.4 回查门禁（2026-12-21 复盘 50 号 §六）：断言「招标文件未给出 X」而 X 在招标原文里检索
+        # 得到的意见降为 low——必须排在跨章传播（①.7）与修订选章（②）之前，降下来的既不传播也不修订；
+        # 续修轮带过来的上轮意见（carried_findings）同样过一遍。没有招标原文时不动
+        guard_downgraded: list[dict[str, str]] = []
+        try:
+            findings, guard_downgraded = guard_absence_findings(findings, tender_evidence)
+            if guard_downgraded:
+                self._publish("review_findings", {"total": len(findings)})
+                logger.warning(
+                    "bid-wizard review tender guard downgraded %d findings: task=%s %s",
+                    len(guard_downgraded),
+                    self.task_id,
+                    [
+                        "%s:%s" % (item.get("node_id"), str(item.get("issue") or "")[:60])
+                        for item in guard_downgraded[:12]
+                    ],
+                )
+        except Exception:
+            logger.exception("bid-wizard review tender guard failed: task=%s", self.task_id)
 
         # ①.5 口径冲突定向收敛（2026-10-24 第 2 轮质量轮）：机检检出跨章口径冲突后，
         # 涉事章若无 Reader finding 就不会进修订集（上轮统一方案只落实到有意见的 2.4/2.5
@@ -6033,11 +6187,21 @@ class BidWizardReviewAgent:
         self._publish("phase", {"phase": "revising", "section_total": len(actionable)})
         # 全稿口径基准：跨章 high 发现注入每个修订调用——口径/指标/承诺类问题跨章可见，
         # 修订代理才能按同一结论对齐（2026-10-24 质量轮：验收指标四章分裂、在线算力三套说法）；
-        # 固定首行=口径呈现基准（第 3 轮质量轮：1.4 口径声明与 1.2 口径定义分裂为裸（请补充））
+        # 固定首行=口径呈现基准（第 3 轮质量轮：1.4 口径声明与 1.2 口径定义分裂为裸（请补充））。
+        # 首行里 confirm 态的写法随标的物类型取：非软件标不写「本项目建设内容」类口径词（复盘 50 号 §六）
+        if is_software_bid is False:
+            baseline = (
+                "全稿口径呈现基准：待确认（confirm）事项一律保留（请补充）占位与交付时限锚点，"
+                "用面向采购人的交付性表述说明确认时点，不写「本项目建设内容」「需求确认阶段固化」"
+                "这类软件项目口径词；"
+            )
+        else:
+            baseline = (
+                "全稿口径呈现基准：confirm 态条目一律写「本项目建设内容（具体规则需求确认阶段固化）」"
+                "并保留交付时限锚点；"
+            )
         global_findings_text = (
-            "全稿口径呈现基准：confirm 态条目一律写「本项目建设内容（具体规则需求确认阶段固化）」"
-            "并保留交付时限锚点；口径声明/对照表内不以裸「（请补充）」作为口径值，"
-            "素材无实际编号时用功能名标注。\n"
+            baseline + "口径声明/对照表内不以裸「（请补充）」作为口径值，素材无实际编号时用功能名标注。\n"
             + "\n".join(
                 "- [%s] %s %s：%s"
                 % (item["severity"], item["node_id"], item["where"] or "", item["issue"])
@@ -6046,6 +6210,8 @@ class BidWizardReviewAgent:
             )
         )[:4_200] or "（无）"
         revised_map: dict[str, dict[str, Any]] = {}
+        # 修订回看拦下的章（修订稿把招标原文里有、驱动意见质疑过的规格/分值/时限删没了——保留审读前正文）
+        rejected_revisions: list[dict[str, Any]] = []
         for node_id in actionable:
             self._check_cancel()
             node = spec_by_id.get(node_id)
@@ -6057,8 +6223,19 @@ class BidWizardReviewAgent:
                 for item in findings
                 if item["node_id"] == node_id and item["severity"] in ("high", "medium")
             ]
+            # 本章的招标原文片段：按本章正文 + 驱动意见里点名的尺寸/数值/短语检索——被质疑的取值
+            # 在招标原文里有没有，修订模型当场看得到
+            node_tender_text = (
+                (tender_text or "")
+                + "\n\n【招标文件原文检索片段（按本章正文与审读意见检索）】\n"
+                + tender_evidence_block(
+                    tender_evidence,
+                    chapter["content"][:REVIEW_REVISE_INPUT_MAX_CHARS],
+                    extra="\n".join(str(item.get("issue") or "") for item in node_findings),
+                )
+            )
             try:
-                revised_map[node_id] = await self._revise_section(
+                result = await self._revise_section(
                     node,
                     current_content=chapter["content"],
                     node_findings=node_findings,
@@ -6070,8 +6247,16 @@ class BidWizardReviewAgent:
                     fig_mode=fig_mode,
                     global_findings_text=global_findings_text,
                     rejection_items_text=rejections_text,
-                    tender_text=tender_text,
+                    tender_text=node_tender_text,
+                    tender_evidence=tender_evidence,
+                    is_software_bid=is_software_bid,
                 )
+                if result.get("revision_rejected"):
+                    rejected_revisions.append(
+                        {"node_id": node_id, "lost": list(result["revision_rejected"])}
+                    )
+                    continue
+                revised_map[node_id] = result
             except BidWizardCancelled:
                 raise
             except Exception as exc:
@@ -6133,6 +6318,17 @@ class BidWizardReviewAgent:
             "revision_pending_total": len(revision_pending),
             "word_count": sum(int(item.get("word_count") or 0) for item in final_sections),
             "auto_fix": auto_fix_info,
+            # 招标原文回查（2026-12-21 复盘 50 号 §六）：被门禁降级的意见（原文里能检索到的「招标文件
+            # 未给出」断言）、修订回看拦下未采用的章（修订稿删了招标明文）；没有招标原文时两项皆空
+            "tender_guard": {
+                "evidence_available": bool(tender_evidence is not None and tender_evidence.available),
+                "downgraded_total": len(guard_downgraded),
+                "downgraded": [
+                    {"node_id": item.get("node_id"), "severity": item.get("severity")}
+                    for item in guard_downgraded
+                ],
+                "revision_rejected": rejected_revisions,
+            },
         }
         summary["doc_checks"] = checks
         try:
