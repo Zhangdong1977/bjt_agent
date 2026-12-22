@@ -31,6 +31,12 @@ from backend.services.review_consolidation.common import (
     row_inline_severity,
     rule_doc_code,
 )
+from backend.services.review_consolidation.e_seal import (
+    apply_e_seal_process_guard,
+    bid_has_platform_seals,
+    e_seal_note,
+    find_e_seal_clause,
+)
 from backend.services.review_consolidation.grouping import group_items
 from backend.services.review_consolidation.llm import CallBudget, ConsolidationLlm
 from backend.services.review_consolidation.scoring import (
@@ -213,6 +219,41 @@ async def _run_parts(parts: list[tuple[str, Any]], ctx: ConsolidationContext) ->
                 ctx.degraded.append(f"{PART_LABELS.get(name, name)}阶段异常，已降级")
 
 
+async def _e_seal_process_guard(ctx: ConsolidationContext) -> None:
+    """平台后置签章守卫（2026-12-21 复盘 50 号 §三）：招标文件规定投标文件在电子平台加盖 CA 电子签章、
+    且本次任务没有在任何图片里检出投标人印章、也没看到 PDF 签章注释（送审的是未签章草稿）时，E001 的
+    「未盖章」类行降为 minor、不涉废标、不标待确认，「未签字 / 签字栏空白」类行改为 major + 待确认
+    （委托代理人签字多数要线下手写后扫描插入，不能一概当流程性放过）。必须排在判定表之后、总体报告
+    组装之前——严重段看到的才是改过的等级。任何失败只是不降级。"""
+    try:
+        from backend.services.review_consolidation.conflicts import seal_facts_from_tool_calls
+
+        if not any((row.get("rule_code") or "").upper() == "E001" for row in ctx.rows):
+            return
+        e001_calls = ctx.tool_calls_by_rule.get("E001") or []
+        # 文件里已经检出投标人印章、或解析出了 PDF 签章注释：不是未签章的草稿，缺章结论照旧
+        if seal_facts_from_tool_calls(e001_calls) or bid_has_platform_seals(e001_calls):
+            return
+        clause = await asyncio.to_thread(find_e_seal_clause, ctx.tender_docs)
+        if not clause:
+            return
+        handled = apply_e_seal_process_guard(ctx.rows, clause)
+        if not handled:
+            return
+        ctx.stats["e_seal_process"] = sum(1 for r in handled if r.get("e_seal_kind") == "seal")
+        ctx.stats["e_seal_signature"] = sum(1 for r in handled if r.get("e_seal_kind") == "signature")
+        ctx.degraded.append(e_seal_note(clause, handled))
+        logger.info(
+            "[Consolidation] e-seal process guard handled %d rows for task=%s: %s | clause=%s",
+            len(handled),
+            ctx.task_id,
+            [f"{r.get('key')}:{r.get('e_seal_kind')}:{str(r.get('title') or '')[:30]}" for r in handled[:12]],
+            clause[:120],
+        )
+    except Exception:  # noqa: BLE001 — 守卫失败只是不降级
+        logger.exception("[Consolidation] e-seal process guard failed")
+
+
 async def run_stage1(ctx: ConsolidationContext) -> None:
     """A 原子化与 C1 评分台账并行（共用阶段预算）；各自失败互不影响；末尾按判定表定级."""
     ctx.started_at = time.monotonic()
@@ -222,6 +263,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
         ctx.rows = _apply_e001_filter(ctx, p0_rows(ctx))
         ctx.rows_initialized = True
         table_pass(ctx)
+        await _e_seal_process_guard(ctx)
         return
     try:
         ctx.llm, ctx.budget = _make_llm(ctx), CallBudget(ctx.options.budget_seconds)
@@ -231,6 +273,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
         ctx.rows_initialized = True
         ctx.degraded.append("汇总层 LLM 客户端创建失败，清单按检查项粒度给出")
         table_pass(ctx)
+        await _e_seal_process_guard(ctx)
         return
 
     parts: list[tuple[str, Any]] = []
@@ -246,6 +289,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
     # 判定表在这里就定级：后面 build_report_input 组装总体报告的严重段时看到的才是最终等级
     # （38 号复盘：严重段用的是定级前的等级，16 条 critical 落错了段）
     table_pass(ctx)
+    await _e_seal_process_guard(ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -795,7 +839,8 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
     for row in rows:
         if row.get("hint"):
             continue                # 提示性行不计涉废标（它们的行键本就不会进风险条目，这里再拦一道）
-        if row["key"] in judged:
+        # 平台后置签章的流程行（e_seal_process）即使被总体报告点名也不算涉废标
+        if row["key"] in judged and not row.get("e_seal_process"):
             row["rejection_related"] = True
 
     _finalize_rejection_risk(ctx, report, rows)
@@ -820,6 +865,10 @@ def finish(ctx: ConsolidationContext, report: dict) -> dict:
     checklist["stats"]["e001_filtered"] = ctx.stats.get("e001_filtered", 0)
     # 印章冲突行数（E001 检出印章、别的规则说没盖章 → 待确认）：巡检与排障时不用逐行翻
     checklist["stats"]["seal_conflicts"] = ctx.stats.get("seal_conflicts", 0)
+    # 平台后置签章守卫处理过的条数（单位章类 / 签字类）；没动过就不写，清单 stats 的结构保持原样
+    if "e_seal_process" in ctx.stats:
+        checklist["stats"]["e_seal_process"] = ctx.stats["e_seal_process"]
+        checklist["stats"]["e_seal_signature"] = ctx.stats.get("e_seal_signature", 0)
     report["action_checklist"] = checklist
     report["schema_version"] = 2
     return checklist
@@ -870,6 +919,7 @@ def log_line(ctx: ConsolidationContext, checklist: dict) -> str:
         f"/compliant={table.get('compliant_statement', 0)}/low_label={table.get('table_low_label', 0)} "
         f"groups={ctx.stats.get('groups', 0)} ledger={ctx.ledger_status} score={score} "
         f"conflicts={ctx.stats.get('conflicts', 0)} seal_conflicts={ctx.stats.get('seal_conflicts', 0)} "
+        f"e_seal={ctx.stats.get('e_seal_process', 0)}/sig={ctx.stats.get('e_seal_signature', 0)} "
         f"degraded={len(checklist.get('degraded') or [])} llm={llm_stats} "
         f"risk={ctx.stats.get('rejection_level', '-')} page_limit={ctx.page_limit or '-'} "
         f"elapsed={time.monotonic() - ctx.started_at:.1f}s"
