@@ -1232,6 +1232,16 @@ def _pdf_display_oriented_items(page, doc, infos: list, union, page_number: int)
         except Exception as e:
             logger.warning(f"Failed to extract image {index} from page {page_number}: {e}")
 
+        if kind == "plain" and raw is not None:
+            # 同一页上轴对齐、正行列式的实例：原始位图本来就是显示方向，原样落盘——与改动前逐字节一致、
+            # 不降分辨率。此前它落到下面的渲染分支，最多按 4 倍出图（生产只读冒烟：翻转的整页扫描图
+            # 旁边一枚 994×994 的印章图被渲染成 452×452）
+            if len(raw[1]) > _PDF_IMAGE_MAX_BYTES:
+                logger.warning(f"Skipped image {index} on page {page_number}: larger than 10MB")
+                continue
+            items.append((f"page_{page_number}_img_{index}.{raw[0]}", raw[1]))
+            continue
+
         if kind == "flip" and raw is not None:
             try:
                 ext, data = _pdf_reorient_image(
