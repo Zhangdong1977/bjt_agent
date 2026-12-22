@@ -259,6 +259,43 @@ def test_tiled_flipped_summary_log_counts_merged_slices(tmp_path, caplog):
     assert "tiled slices merged on 1 pages" in summary[0]
 
 
+def _flip_first_image_matrix(doc, page) -> None:
+    """混合页：只把第一张图的绘制矩阵改成上下颠倒（每次 insert_image 各写一个内容流）。"""
+    xref = page.get_contents()[0]
+    stream = doc.xref_stream(xref)
+    match = CM_RE.search(stream)
+    assert match is not None, "合成页的内容流里没有 cm"
+    a, b, c, d, e, f = (float(v) for v in match.groups())
+    doc.update_stream(
+        xref,
+        stream[: match.start()] + b"%g %g %g %g %g %g cm" % (a, b, c, -d, e, f + d) + stream[match.end():],
+    )
+
+
+def test_plain_instance_on_mixed_page_keeps_native_bytes(tmp_path):
+    """翻转图旁边并排的普通实例（印章图）：原始位图本来就是显示方向，原样落盘——与改动前逐字节一致、
+    保持原生分辨率。此前它被按最多 4 倍渲染（生产只读冒烟：994×994 的印章图成了 452×452）。"""
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_image(fitz.Rect(90, 75, 504, 661), stream=_image_bytes(600, 800, 0, 255))
+    page.insert_image(fitz.Rect(402, 432, 514, 546), stream=_image_bytes(994, 994, 90, 90))
+    _flip_first_image_matrix(doc, page)
+    kinds = [m._pdf_instance_kind(info["transform"]) for info in page.get_image_info(xrefs=True)]
+    assert kinds == ["flip", "plain"]
+
+    items, stats = m._display_oriented_page_images(page, doc, 1)
+    legacy, _ = m._pdf_legacy_page_images(page, doc, 1)
+
+    assert [name for name, _ in items] == ["page_1_img_1.png", "page_1_img_2.png"]
+    assert (stats.instance_count, stats.flipped, stats.merged) == (2, 1, False)
+    top, bottom = _half_brightness(items[0][1])
+    assert top > 200 and bottom < 60, "翻转图翻回显示方向"
+    with Image.open(io.BytesIO(items[1][1])) as image:
+        assert image.size == (994, 994), "普通实例不能被降分辨率渲染"
+    assert items[1][1] == legacy[1][1], "普通实例与改动前逐字节一致"
+    doc.close()
+
+
 # ---------------------------------------------------------------------------
 # (c) 普通页：文件名、md 引用、图片字节与改动前完全一致
 # ---------------------------------------------------------------------------
