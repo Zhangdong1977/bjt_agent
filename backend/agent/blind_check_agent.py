@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import hashlib
 import logging
@@ -64,13 +65,25 @@ SCAN_TIMEOUT_MAX_SECONDS = 480
 CHARACTERS_PER_SECOND = 1500
 SECONDS_PER_PARAGRAPH = 0.01
 # 秒级完成、与文档规模无关（或近似无关）的工具：不受证据阶段预算跳过影响。
+# word_check_objects 只数对象、与段落数无关（生产 599 页文档实测 1–4 s），2026-12-22 曾被
+# 当成重工具按预算跳过，用户看到的是「必要的文档检查工具未成功完成：word_check_objects」。
 LIGHT_TOOLS = frozenset(
     {
         "word_get_overview",
         "word_check_page_setup",
         "word_check_headers_footers",
         "word_check_signatures",
+        "word_check_objects",
+    }
+)
+# 单次调用几秒到几十秒、耗时随页数/段数增长但远低于全文逐段扫描的工具：确定性阶段排在
+# 轻量工具之后、全文扫描之前，所以几乎总能执行；只有证据预算已耗尽时才跳过。
+# word_check_blank_pages 逐页取文字，599 页实测 75 s，此前归在 LIGHT 里并不合适。
+MEDIUM_TOOLS = frozenset(
+    {
         "word_check_blank_pages",
+        "word_check_format",
+        "word_search",
     }
 )
 # 全文扫描类：耗时随文档线性增长，按规模放宽超时；前两者另按段落范围分块。
@@ -190,7 +203,13 @@ BLIND_CHECK_SYSTEM_PROMPT = """
 
 每个确定性工具的结果都包含 coverage、checked_count、violation_count 和 unknown_reasons。
 coverage 不是 complete 时，对应维度不能写成 compliant：有违规证据就判 violation，否则该维度卡输出 unknown。
+唯一的例外是数据里带 tolerated_partial=true（目前只有字体与字号）：它表示全文已逐段检查、没有违规，
+只是目录条目、域代码这类少量特殊字符的字体属性 Word 读不出来。这种结果按已检查的部分下结论：
+没有违规就输出 compliant 卡，并在 description 末尾用一句话说明「少量特殊字符（目录项、域代码等）
+的字体属性无法读取，未计入判定」；不要因为它输出 unknown 卡。
 覆盖度本身由系统在结果页顶部统一提示，不要单独为“某项检查覆盖不完整”输出卡片。
+确定性阶段已对全文扫描过的维度（结果 scope.kind 为 whole_document），研判阶段不要换参数再扫一遍全文：
+同一维度以已有结果为准，需要补充事实时优先用 word_search、word_check_format 这类秒级工具。
 
 最终 findings 的 title/description 面向最终用户（标书编制人员）：用平实中文表述，
 不要出现英文工具名（word_*）、coverage/checked_count/rule=0 等内部字段；引用工具结论时用中文
@@ -212,6 +231,22 @@ findings 按暗标要求维度组织——每个维度一张卡：
 只在视觉身份线索维度输出一张待确认卡，不要在身份线索、图片对象、签章等多个维度反复提及。
 “与招标文件一致”“统一封面/目录”这类需要参照招标文件才能比对的要求，合并为一张“需人工对照招标文件”的
 待确认卡，不逐维度展开。requirement_parse_notes 列出的每个维度各输出一张待确认卡（说明无法自动核对的原因）。
+unsupported_requirements 列出的是当前版本 Word 插件读不到的格式维度（如段落对齐方式、首行缩进、加粗）：
+把它们合并成一张 verdict=unknown 的卡，列明各维度并提示人工在 Word 中核对；word_check_format 的采样
+（含 alignment）只能作为「抽查 N 段未发现异常」的补充说明写进 description，不能据此判合规。
+dimension_interpretations 只说明检查参数是从要求文本的哪种说法来的，不要为它们单独出卡。
+
+文件属性按 metadata_assessment 下结论（事实来自 mandatory_overview 的 metadata）：
+- identity_fields 有内容，或 suspicious_content_fields 非空（标题、关键词等含单位名称）→ violation：
+  文件属性残留作者/单位等信息，建议清除文档属性后再提交。
+- identity_fields 为空、自定义属性里只有 WPS/Office 的编辑环境记录（KSO*、ICV 等：账号数字 ID、
+  设备标识哈希、版本号）→ 这不是可读的供应商名称，判 compliant，并在 description 里建议提交前
+  一并清除；不要输出「需人工确认是否清理」的待确认卡。
+- identity_fields 为空且 other_custom_properties 也为空时，不要输出文件属性的 unknown 卡。
+
+要求「不得设置封面、目录」时封面与目录合并为一张卡：结合 mandatory_evidence 里的 word_check_format
+首段采样、word_search「目录」结果和文档概览判断——文档开头就是正文标题和正文、没有目录标题或带页码的
+目录条目，即判 compliant；只有找不到任何相关证据时才判 unknown。
 
 severity 口径：violation 卡一律填 critical（用户界面只区分“严重”与“待确认”两类）；compliant/unknown 卡填 info。
 - 每张 finding 的 rule_references 列出它吸收了哪些工具规则（rule_id，如 "paragraph.line_spacing"、
@@ -444,7 +479,16 @@ class BlindCheckAgent(BaseAgent):
             # 保证任务总能在预算内收尾而不是被总时限打断。
             error = "证据采集时间预算已用尽，跳过该项检查"
             self.budget_notes.append(f"{tool_name}: {error}")
-            observation = {"tool": tool_name, "success": False, "content": "", "error": error, "data": {}}
+            # skipped_for_budget 把「没来得及查」和「查了但失败」分开：前者对用户说
+            # 「因时间不足未检查」，后者才是工具报错（2026-12-22 两者曾被写成同一句话）。
+            observation = {
+                "tool": tool_name,
+                "success": False,
+                "content": "",
+                "error": error,
+                "data": {},
+                "skipped_for_budget": True,
+            }
             self._tool_observations.append(observation)
             return observation
         result = await tool.execute(**arguments)
@@ -577,8 +621,9 @@ class BlindCheckAgent(BaseAgent):
             ],
             snapshot_id=self.snapshot_id,
         )
-        deterministic_observations: list[dict[str, Any]] = []
         parsed_arguments, requirement_notes = _build_deterministic_arguments(self.requirement_text)
+        unsupported = _unsupported_dimensions(self.requirement_text)
+        plan: list[tuple[str, dict[str, Any], bool]] = []
         for tool_name in _select_deterministic_tools(self.requirement_text):
             arguments: dict[str, Any] = {"snapshot_id": self.snapshot_id}
             if tool_name == "word_check_page_setup":
@@ -607,19 +652,37 @@ class BlindCheckAgent(BaseAgent):
                     "不得插入图片" in self.requirement_text
                     and "除外" not in self.requirement_text
                 )
+            plan.append((tool_name, arguments, True))
+        # 封面/目录/对齐/缩进的廉价证据（首段采样、「目录」检索）排在全文扫描之前：后面预算
+        # 耗尽、来不及进研判阶段时，模型手里也有据可判，而不是一律待确认（2026-12-22 两个
+        # 23 分钟的任务都是这样把「是否设置封面、目录」写成了待确认）。
+        for tool_name, arguments in _supplementary_evidence_plan(self.requirement_text, self.snapshot_id):
+            plan.append((tool_name, arguments, False))
+        # 轻量 → 中等 → 全文扫描：秒级工具先落地，预算再紧也不会把 1 秒的检查挤掉。
+        plan.sort(key=lambda item: _tool_tier(item[0]))
+
+        deterministic_observations: list[dict[str, Any]] = []
+        supplementary_observations: list[dict[str, Any]] = []
+        for tool_name, arguments, deterministic in plan:
             observation = await self._collect_tool(tool_name, **arguments)
-            _apply_echo_verification(observation, tool_name, arguments)
-            deterministic_observations.append(observation)
+            if deterministic:
+                _apply_echo_verification(observation, tool_name, arguments)
+                deterministic_observations.append(observation)
+            else:
+                supplementary_observations.append(observation)
+        _mark_tolerated_partial(deterministic_observations)
         mandatory_evidence = [
             _compact_observation_for_agent(identity_observation),
             *[_compact_observation_for_agent(item) for item in deterministic_observations],
+            *[_compact_observation_for_agent(item) for item in supplementary_observations],
         ]
-        mandatory_failures = [
-            item
-            for item in mandatory_evidence
-            if not item["success"]
+        # 补充证据失败只少一条线索，不算「必要的检查没做成」；核心维度 = 身份扫描 + 确定性工具。
+        core_observations = [identity_observation, *deterministic_observations]
+        skipped_items = [item for item in core_observations if item.get("skipped_for_budget")]
+        failed_items = [
+            item for item in core_observations if not item.get("success") and not item.get("skipped_for_budget")
         ]
-        coverage = _build_coverage_report(mandatory_evidence)
+        coverage = _build_coverage_report(core_observations)
         if _requirement_needs_dark_scope(self.requirement_text) and not _scope_is_confirmed(self.scope):
             coverage["scope"] = {
                 "status": "unknown",
@@ -630,6 +693,8 @@ class BlindCheckAgent(BaseAgent):
                     "当前页面未提供暗标部分的页码、书签或段落范围，工具按整个活动文档检查"
                 ],
             }
+        overview_data = overview.get("data") if isinstance(overview.get("data"), dict) else {}
+        metadata_assessment = _assess_metadata(overview_data.get("metadata"))
         context = {
             "requirement_text": self.requirement_text,
             # 解析器无法结构化的要求维度：模型不得据工具默认参数把它们判成违规或合规。
@@ -637,8 +702,15 @@ class BlindCheckAgent(BaseAgent):
             "mandatory_overview": overview,
             "mandatory_evidence": mandatory_evidence,
             "coverage_contract": coverage,
+            "metadata_assessment": metadata_assessment,
             "instructions": "现在继续调查必要证据，并最终严格输出 JSON。",
         }
+        # 只在有内容时带键，老模型的既有上下文形状不变。
+        if unsupported:
+            context["unsupported_requirements"] = unsupported
+        interpretations = _dimension_interpretations(self.requirement_text)
+        if interpretations:
+            context["dimension_interpretations"] = interpretations
         legacy_story_note = _legacy_story_note(deterministic_observations)
         if legacy_story_note:
             # 旧版插件的格式事实不带 story 标记：页眉页脚事实会混进格式维度，
@@ -695,16 +767,19 @@ class BlindCheckAgent(BaseAgent):
         findings.extend(_uncovered_dimension_findings(findings, deterministic_observations))
         if not findings:
             findings = [_unknown_finding("当前检查没有获得可判定的证据")]
-        if mandatory_failures:
-            failed_tools = "、".join(item["tool"] for item in mandatory_failures)
-            findings.append(
-                _unknown_finding(f"必要的文档检查工具未成功完成：{failed_tools}")
-            )
+        findings = _settle_deterministic_dimensions(
+            findings,
+            deterministic_observations,
+            metadata_assessment,
+            self.requirement_text,
+            unsupported,
+        )
         # 覆盖度不再逐工具物化成待确认卡（同一根因曾在 4 张卡里重复出现），只经
         # summary.coverage_incomplete_details 在结果页顶部统一提示。
         # 解析不出的要求维度已随 requirement_parse_notes 交给模型主笔，代码只在模型
         # 完全没提到该维度时兜底一张，避免“模型卡 + 代码卡”双报。
         findings.extend(_unresolved_requirement_findings(requirement_notes, findings))
+        findings.extend(_unsupported_dimension_findings(unsupported, findings))
         identity_data = identity_observation.get("data") or {}
         # 无文字图形对象的视觉线索事实已在 identity 观察里交给模型（prompt 要求只出一张
         # 视觉维度待确认卡），代码不再另出一张，否则与模型卡、覆盖卡三重重复。
@@ -720,12 +795,11 @@ class BlindCheckAgent(BaseAgent):
                 }
             )
             findings.append(truncated_finding)
-        if degraded_reason is not None:
-            budget_finding = _unknown_finding(
-                f"{degraded_reason}：以上结论基于已采集证据的一次性汇总，未能完成调查的维度已按待确认处理。"
-            )
-            budget_finding.update({"title": "检查在时间预算内未完全完成", "category": "other"})
-            findings.append(budget_finding)
+        # 「预算内没做完」只出一张卡：降级原因、因时间不足没查的维度、真正失败的工具写在
+        # 一起。此前是两张标题同为「无法确认暗标合规性」的卡，被跳过的工具还带着英文工具名。
+        incomplete_finding = _incomplete_run_finding(degraded_reason, skipped_items, failed_items)
+        if incomplete_finding is not None:
+            findings.append(incomplete_finding)
         summary = _summarize(findings, parsed.get("summary"), coverage=coverage)
         summary["time_budget"] = {
             "total_seconds": self.total_budget_seconds,
@@ -773,11 +847,23 @@ _DETERMINISTIC_RULE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "word_check_headers_footers": ("页眉", "页脚", "页码", "页数"),
     "word_check_blank_pages": ("空白页", "空白页面", "不得插入空白"),
     "word_check_text_style": ("字体", "字号", "宋体", "四号", "黑字", "黑色", "rgb", "倾斜", "下划线", "白底"),
-    "word_check_paragraph_format": ("行间距", "行距", "固定值", "段前", "段后", "28磅", "28 磅"),
+    # 「段落前后不设置空行」没有「段前/段后」字样，此前选不中段落工具，模型只能在研判阶段
+    # 自己再扫一遍全文（2026-12-22 两个任务各多花 5–6 分钟，把时间预算吃光）。
+    "word_check_paragraph_format": (
+        "行间距", "行距", "固定值", "段前", "段后", "28磅", "28 磅", "空行", "段落前后", "段落间距", "段落之间",
+    ),
     "word_check_heading_numbering": ("标题", "编号", "序号", "级", "重新开始", "重新编号"),
     "word_check_objects": ("图片", "图表", "图形", "logo", "徽标", "特殊标记", "白底黑字"),
     "word_check_signatures": ("签章", "签名", "电子签", "电子印章"),
 }
+
+# 确定性阶段的执行档次：数值越小越先跑。
+def _tool_tier(tool_name: str) -> int:
+    if tool_name in LIGHT_TOOLS:
+        return 0
+    if tool_name in MEDIUM_TOOLS:
+        return 1
+    return 2
 
 
 def _select_deterministic_tools(requirement_text: str) -> list[str]:
@@ -785,7 +871,8 @@ def _select_deterministic_tools(requirement_text: str) -> list[str]:
 
     Identity scanning is always run separately.  If a requirement is too
     vague to classify, run the complete deterministic baseline rather than
-    silently skipping a rule.
+    silently skipping a rule.  返回顺序：秒级工具 → 中等耗时工具 → 全文扫描
+    （sort 是稳定排序，同档内保持上表的顺序）。
     """
     text = (requirement_text or "").lower()
     selected = [
@@ -795,7 +882,22 @@ def _select_deterministic_tools(requirement_text: str) -> list[str]:
     ]
     if not selected:
         selected = list(_DETERMINISTIC_RULE_KEYWORDS)
-    return selected
+    return sorted(selected, key=_tool_tier)
+
+
+def _supplementary_evidence_plan(requirement_text: str, snapshot_id: str | None) -> list[tuple[str, dict[str, Any]]]:
+    """封面/目录/对齐/缩进类要求的廉价证据：首段与均匀采样 + 「目录」检索。
+
+    都不是确定性检查（采样只有几十段、检索只按字面），所以不进覆盖度报告，只给模型研判用；
+    放在全文扫描之前执行，是为了预算耗尽时也有据可判。
+    """
+    text = requirement_text or ""
+    plan: list[tuple[str, dict[str, Any]]] = []
+    if any(keyword in text for keyword in ("封面", "目录", "对齐", "缩进")):
+        plan.append(("word_check_format", {"snapshot_id": snapshot_id, "requirements": text[:50_000]}))
+    if "目录" in text:
+        plan.append(("word_search", {"snapshot_id": snapshot_id, "query": "目录", "max_results": 20}))
+    return plan
 
 
 # ---------------------------------------------------------------------------
@@ -821,12 +923,30 @@ _KNOWN_FONTS = (
 _CN_NUMERAL_CHARS = "一二三四五六七八九十百千万零〇"
 _CN_NUMERAL_CLASS = "[" + _CN_NUMERAL_CHARS + "]+"
 _LEVEL_NAMES = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_MARGIN_NUMBER = r"(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)"
+# 单边的写法：「上边距 2.5 厘米」「上 2.5cm」「上边距为 2.5 厘米」。前置的排除字符挡掉
+# 「以上 2 厘米」这类不是页边距的说法；「页眉距上边界 1.5 厘米」「装订线距左边 0.5 厘米」
+# 是页眉页脚/装订线到页边的距离，匹配前剔除（不能靠 lookbehind：「页边距上边距」里也有「距上」，
+# 所以后面只认「边界」「边」，不认「边距」）。
+_MARGIN_SIDE_PREFIX = r"(?<![以超])"
+_MARGIN_DISTANCE = re.compile(
+    r"距\s*[上下左右]?\s*(?:边界|边)\s*(?:为|是|：|:)?\s*\d+(?:\.\d+)?\s*(?:厘米|㎝|cm|CM)"
+)
 _MARGIN_SIDE_PATTERNS = {
-    "margin_top_cm": r"上\s*(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)",
-    "margin_bottom_cm": r"下\s*(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)",
-    "margin_left_cm": r"左\s*(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)",
-    "margin_right_cm": r"右\s*(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)",
+    "margin_top_cm": _MARGIN_SIDE_PREFIX + r"上(?:边距|页边距|边|面)?(?:均|都|各)?(?:为|是|：|:)?\s*" + _MARGIN_NUMBER,
+    "margin_bottom_cm": _MARGIN_SIDE_PREFIX + r"下(?:边距|页边距|边|面)?(?:均|都|各)?(?:为|是|：|:)?\s*" + _MARGIN_NUMBER,
+    "margin_left_cm": _MARGIN_SIDE_PREFIX + r"左(?:边距|页边距|边|面)?(?:均|都|各)?(?:为|是|：|:)?\s*" + _MARGIN_NUMBER,
+    "margin_right_cm": _MARGIN_SIDE_PREFIX + r"右(?:边距|页边距|边|面)?(?:均|都|各)?(?:为|是|：|:)?\s*" + _MARGIN_NUMBER,
 }
+# 成对的写法：「上下边距 2.5 厘米」「左右均 2 厘米」。
+_MARGIN_PAIR_PATTERNS = (
+    (("margin_top_cm", "margin_bottom_cm"), r"上下(?:边距|页边距|边)?(?:均|都|各)?(?:为|是|：|:)?\s*" + _MARGIN_NUMBER),
+    (("margin_left_cm", "margin_right_cm"), r"左右(?:边距|页边距|边)?(?:均|都|各)?(?:为|是|：|:)?\s*" + _MARGIN_NUMBER),
+)
+# 「其余均为 2 厘米」「其他三边 2cm」：给没有单独写数值的边补值。
+_MARGIN_REST_PATTERN = (
+    r"(?:其余|其它|其他|另外三边|余下)(?:的)?(?:三边|边距|边)?(?:均|都|各|为|是|：|:|\s)*" + _MARGIN_NUMBER
+)
 
 
 def _parse_font_name(text: str) -> str | None:
@@ -897,15 +1017,31 @@ def _parse_margins(text: str) -> dict[str, Any]:
     if "边距" not in text:
         return {"mode": "unmentioned"}
     sides: dict[str, float] = {}
-    for key, pattern in _MARGIN_SIDE_PATTERNS.items():
-        match = re.search(pattern, text)
+    scoped = _MARGIN_DISTANCE.sub("", text)
+
+    def record(match: re.Match[str] | None, *keys: str) -> None:
         if match and 0.5 <= float(match.group(1)) <= 10:
-            sides[key] = float(match.group(1))
+            for key in keys:
+                sides[key] = float(match.group(1))
+
+    for keys, pattern in _MARGIN_PAIR_PATTERNS:
+        record(re.search(pattern, scoped), *keys)
+    for key, pattern in _MARGIN_SIDE_PATTERNS.items():
+        record(re.search(pattern, scoped), key)
+    rest = re.search(_MARGIN_REST_PATTERN, scoped)
+    if sides and len(sides) < 4 and rest and 0.5 <= float(rest.group(1)) <= 10:
+        # 「页边距要求上边距 2.5 厘米，其余均为 2 厘米」：只写了上边，其余三边取「其余」的值。
+        # 此前这种写法落成「四边均为 2 厘米」，每份文档都多出一条页边距假违规，模型还得重查一遍。
+        for key in _MARGIN_SIDE_PATTERNS:
+            sides.setdefault(key, float(rest.group(1)))
     if len(sides) == 4:
         return {"mode": "per_side", **sides}
-    uniform = re.search(r"(?:均|统一)[^\d]{0,6}(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)", text)
+    if rest:
+        # 提到「其余 X 厘米」却认不全是哪几边：宁可不比数值，也不按统一边距误判。
+        return {"mode": "unparsed"}
+    uniform = re.search(r"(?:均|统一)[^\d]{0,6}(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)", scoped)
     if not uniform:
-        uniform = re.search(r"(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)[^\n。；]{0,8}边距", text)
+        uniform = re.search(r"(\d+(?:\.\d+)?)\s*(?:厘米|㎝|cm|CM)[^\n。；]{0,8}边距", scoped)
     if uniform and 0.5 <= float(uniform.group(1)) <= 10:
         return {"mode": "uniform", "cm": float(uniform.group(1))}
     return {"mode": "unparsed"}
@@ -966,6 +1102,75 @@ def _parse_heading_policy(text: str) -> tuple[str, bool]:
     return "none", has_format_clause
 
 
+# 「段落前后不设置空行」「段前段后不留空行」「不得出现任何空行」：位置词与动词都可省略，
+# 但必须落到「空行」两个字上（「空白页」「行距」不算）。
+_NO_EMPTY_LINE = re.compile(
+    r"(?:段落|段)?(?:前后|之间|间|前|后)?(?:均|都|应|须|需|一律)?"
+    r"(?:不|不得|禁止|无须|无需|不宜|不允许|不可|不能|无|没有|未)(?:得|再|另|额外)?"
+    r"(?:设置|设|留|保留|添加|插入|出现|有空|有)?(?:任何|多余|额外)?(?:的)?(?:空行|空白行)"
+)
+# 只说表格/图片里的空行、对齐、缩进时，不按正文段落的要求处理。
+_TABLE_FIGURE_WORDS = ("表内", "表格", "表头", "表中", "单元格", "图表", "图内", "图中", "图片", "图、表")
+
+
+def _requirement_units(text: str) -> list[str]:
+    """把粘贴的要求切成「一条要求一个单元」：按句号切，再在「1、」「2.」这类条目号前切。
+
+    条目内部常用分号、换行分隔（「…首行缩进\\n2 字符；段落前后不设置空行；」），不能按它们切，
+    否则「2 字符」会和「首行缩进」分家。
+    """
+    units: list[str] = []
+    for sentence in re.split(r"[。]", text):
+        units.extend(re.split(r"(?<![\d.])(?=\d{1,2}\s*[、.．](?!\d))", sentence))
+    return [unit for unit in units if unit.strip()]
+
+
+def _requires_no_empty_lines(text: str) -> bool:
+    return any(
+        _NO_EMPTY_LINE.search(unit) and not any(word in unit for word in _TABLE_FIGURE_WORDS)
+        for unit in _requirement_units(text)
+    )
+
+
+def _dimension_interpretations(requirement_text: str) -> list[str]:
+    """要求文本的某种说法被折算成了工具参数时，告诉模型是怎么折算的（不单独出卡）。"""
+    text = requirement_text or ""
+    interpretations: list[str] = []
+    if _requires_no_empty_lines(text) and "段前" not in text and "段后" not in text:
+        interpretations.append(
+            "「段落前后不设置空行」已按段前、段后间距均为 0 磅核对；间距均为 0 即判 compliant，"
+            "可在 description 末尾提醒用户确认没有用空段落代替间距，不要因此输出待确认卡"
+        )
+    return interpretations
+
+
+_ALIGNMENT_WORDS = ("左对齐", "两端对齐", "居中对齐", "右对齐", "分散对齐")
+
+
+def _unsupported_dimensions(requirement_text: str) -> list[str]:
+    """要求里写了、但当前版本插件的只读工具读不到的格式维度。
+
+    段落对齐方式、首行缩进、加粗在插件工具里都没有对应参数（word_check_format 只采样几十段，
+    且不含缩进与加粗）。模型看到这份清单后合并成一张待确认卡，而不是每轮各写一套措辞；
+    生产近 60 天的待确认卡里「左对齐与首行缩进需人工核对」一族是出现最多的一类。
+    左侧/右侧/悬挂缩进不属于首行缩进；只说表内、图中文字的条目也不算正文要求。
+    """
+    labels: list[str] = []
+    for unit in _requirement_units(requirement_text or ""):
+        scoped_to_table = any(word in unit for word in _TABLE_FIGURE_WORDS)
+        if scoped_to_table:
+            continue
+        if "对齐" in unit:
+            word = next((word for word in _ALIGNMENT_WORDS if word in unit), "")
+            labels.append(f"段落对齐方式（{word}）" if word else "段落对齐方式")
+        if re.search(r"(?<![左右侧挂])缩进", unit):
+            match = re.search(r"首行缩进\s*(?:为|是|：|:)?\s*(\d+(?:\.\d+)?)\s*字[符]?", unit)
+            labels.append(f"首行缩进（{match.group(1)} 字符）" if match else "首行缩进")
+        if "加粗" in unit:
+            labels.append("文字加粗")
+    return list(dict.fromkeys(labels))
+
+
 def _build_deterministic_arguments(requirement_text: str) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """把粘贴的要求解析成确定性工具参数；解析不出的维度跳过并返回待确认说明。"""
     text = requirement_text or ""
@@ -1009,14 +1214,22 @@ def _build_deterministic_arguments(requirement_text: str) -> tuple[dict[str, dic
         para_args["check_line_spacing"] = False
     before = re.search(r"段前[^\d]{0,8}(\d+(?:\.\d+)?)", text)
     after = re.search(r"段后[^\d]{0,8}(\d+(?:\.\d+)?)", text)
-    if before or after or "段前" in text or "段后" in text:
+    no_empty_lines = _requires_no_empty_lines(text)
+    if before or after or "段前" in text or "段后" in text or no_empty_lines:
         para_args["check_space"] = True
         if before:
             para_args["space_before_pt"] = float(before.group(1))
         if after:
             para_args["space_after_pt"] = float(after.group(1))
+        if no_empty_lines and not (before or after):
+            # 「段落前后不设置空行」「段前段后不留空行」：按段前/段后间距均为 0 核对。此前这两种
+            # 写法要么解析不出来、要么落成「数值未解析」的待确认，确定性阶段不查间距，模型只能在
+            # 研判阶段把全文再扫一遍（2026-12-22：5–6 分钟，吃光时间预算）。
+            para_args["space_before_pt"] = 0.0
+            para_args["space_after_pt"] = 0.0
         if ("段前" in text and not before) or ("段后" in text and not after):
-            notes.append("要求提到段前/段后间距但数值未能完全解析，相应间距需人工确认")
+            if not no_empty_lines:
+                notes.append("要求提到段前/段后间距但数值未能完全解析，相应间距需人工确认")
     else:
         para_args["check_space"] = False
     arguments["word_check_paragraph_format"] = para_args
@@ -1212,6 +1425,8 @@ def _compact_observation_for_agent(observation: dict[str, Any]) -> dict[str, Any
             compact["data"][key] = value
     if not compact["data"] and observation.get("content"):
         compact["content"] = str(observation.get("content"))[:20_000]
+    if observation.get("skipped_for_budget"):
+        compact["skipped_for_budget"] = True
     return compact
 
 
@@ -1257,7 +1472,255 @@ def _build_coverage_report(observations: list[dict[str, Any]]) -> dict[str, Any]
             "violation_count": violation_count,
             "unknown_reasons": [str(item)[:500] for item in reasons[:20]],
         }
+        if data.get("tolerated_partial") is True:
+            # 见 _mark_tolerated_partial：coverage 照实保留 partial，但不再挡总结论。
+            report[tool]["tolerated"] = True
+            report[tool]["status"] = "pass"
     return report
+
+
+# 字体检查里可以容忍的「读不出」：插件对目录条目、域代码所在的段落取不到字体名/颜色
+# （Word 与 WPS 实测均如此，见 49 号文档 2026-12-23 条），于是几乎每份带目录的标书
+# text_style 都是 partial——生产近 60 天 58 个有结果的任务 58 个都是这一条原因，
+# 干净文档因此永远拿不到「通过」。
+_TOLERATED_TEXT_STYLE_REASON = "部分文字的字体属性混合、未定义或无法读取"
+
+
+def _mark_tolerated_partial(observations: list[dict[str, Any]]) -> list[str]:
+    """字体检查「全文已扫、零违规、只有特殊字符读不出」时打上 tolerated_partial。
+
+    条件卡得很死：只认 word_check_text_style；coverage 是 partial；没有任何违规；没有未覆盖的
+    段落区间（分块失败）；没有截断；unknown_reasons 全部是那一条读不出的原因。其他任何
+    partial（字符数超上限、违规明细超 300 条、插件版本过旧、窗口失败）都不容忍。
+    返回被打标的工具名，供日志与测试断言。
+    """
+    tolerated: list[str] = []
+    for observation in observations:
+        if observation.get("tool") != "word_check_text_style" or not observation.get("success"):
+            continue
+        data = observation.get("data") if isinstance(observation.get("data"), dict) else {}
+        violations = data.get("violations") if isinstance(data.get("violations"), list) else []
+        if violations or _safe_nonnegative_int(data.get("violation_count")) > 0:
+            continue
+        if data.get("coverage") != "partial" or data.get("truncated") is True:
+            continue
+        scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+        if scope.get("uncovered_ranges"):
+            continue
+        reasons = [str(item) for item in (data.get("unknown_reasons") or [])]
+        if not reasons or not all(_TOLERATED_TEXT_STYLE_REASON in reason for reason in reasons):
+            continue
+        data["tolerated_partial"] = True
+        tolerated.append(str(observation.get("tool")))
+    return tolerated
+
+
+# ---- 文件属性：哪些是身份、哪些只是编辑软件留下的环境记录 ------------------------
+# 事实全部来自 word_get_overview 的 metadata。此前交给模型自由裁量，同一份文档上一轮判
+# 「需人工确认是否清理」、下一轮判违规（2026-12-22 三个任务），这里把口径定成规则。
+_METADATA_IDENTITY_FIELDS = ("author", "last_author", "company", "manager")
+_METADATA_CONTENT_FIELDS = ("title", "subject", "category", "keywords", "comments")
+# 软件自己的通用署名，不是人也不是单位。
+_GENERIC_METADATA_VALUES = frozenset(
+    {
+        "user", "users", "administrator", "admin", "windows", "windows user", "default",
+        "microsoft", "microsoft office", "ms office", "wps", "wps office", "kingsoft", "office",
+        "默认", "用户", "微软",
+    }
+)
+_METADATA_ORG_WORDS = ("公司", "集团", "有限", "研究院", "设计院", "事务所", "合作社", "委员会", "银行")
+# WPS / Office 写进自定义属性的编辑环境记录：产品版本号、安装/设备标识、模板保存记录。
+_ENVIRONMENT_PROPERTY = re.compile(r"^(?:KSO|ICV|ICBF|WPS)", re.IGNORECASE)
+
+
+def _decode_opaque_record(value: str) -> list[str]:
+    """WPS 的模板保存记录是一段 base64 JSON；只报里面的字段名，不展开值。"""
+    try:
+        stripped = value.strip()
+        decoded = json.loads(base64.b64decode(stripped + "=" * (-len(stripped) % 4)).decode("utf-8"))
+    except Exception:
+        return []
+    return sorted(str(key) for key in decoded) if isinstance(decoded, dict) else []
+
+
+def _assess_metadata(metadata: Any) -> dict[str, Any]:
+    """把文档属性分成四类交给模型研判；``identity_risk`` 为真时绝不能判合规。"""
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    def text(key: str) -> str:
+        value = metadata.get(key)
+        return value.strip()[:200] if isinstance(value, str) and value.strip() else ""
+
+    identity = {
+        key: text(key)
+        for key in _METADATA_IDENTITY_FIELDS
+        if text(key) and text(key).lower() not in _GENERIC_METADATA_VALUES
+    }
+    suspicious = {
+        key: text(key)
+        for key in _METADATA_CONTENT_FIELDS
+        if text(key) and any(word in text(key) for word in _METADATA_ORG_WORDS)
+    }
+    environment: dict[str, Any] = {}
+    others: dict[str, str] = {}
+    for key, value in metadata.items():
+        if (
+            not isinstance(key, str)
+            or not key.startswith("custom:")
+            or not isinstance(value, str)
+            or not value.strip()
+        ):
+            continue
+        name = key[len("custom:"):]
+        if _ENVIRONMENT_PROPERTY.match(name):
+            entry: dict[str, Any] = {"value_prefix": value.strip()[:40]}
+            fields = _decode_opaque_record(value)
+            if fields:
+                entry["record_fields"] = fields
+            environment[name] = entry
+        else:
+            others[name] = value.strip()[:200]
+    return {
+        "identity_fields": identity,
+        "suspicious_content_fields": suspicious,
+        "environment_records": environment,
+        "other_custom_properties": others,
+        "identity_risk": bool(identity or suspicious),
+    }
+
+
+_TEXT_STYLE_RULE_PREFIX = "text."
+_METADATA_RULE_PREFIX = "metadata."
+
+
+def _compliant_finding(
+    category: str, title: str, description: str, rule_references: list[str]
+) -> dict[str, Any]:
+    return {
+        "category": category,
+        "severity": "info",
+        "verdict": "compliant",
+        "title": title,
+        "description": description,
+        "evidence_text": None,
+        "page_number": None,
+        "paragraph_index": None,
+        "location": {},
+        "rule_reference": None,
+        "rule_references": list(rule_references),
+        "evidences": [],
+        "confidence": 0.6,
+    }
+
+
+def _tolerated_text_style_card(
+    observation: dict[str, Any], rule_references: list[str], requirement_text: str, unsupported: list[str]
+) -> dict[str, Any]:
+    data = observation.get("data") if isinstance(observation.get("data"), dict) else {}
+    expected = data.get("expected") if isinstance(data.get("expected"), dict) else {}
+    checked = _safe_nonnegative_int(data.get("checked_count"), data.get("checked_characters"))
+    names: list[str] = []
+    topics: list[str] = []
+    if expected.get("font"):
+        names.append(f"字体（{expected['font']}）")
+        topics.append("字体")
+    if expected.get("size_pt") is not None:
+        names.append(f"字号（{float(expected['size_pt']):g} 磅）")
+        topics.append("字号")
+    # 插件对颜色有内置期望值（黑），要求没提颜色时不能写成「核对了颜色」。
+    if expected.get("color_rgb") is not None and re.search(r"颜色|黑色|黑字|rgb", requirement_text or ""):
+        names.append("文字颜色")
+        topics.append("颜色")
+    extras = []
+    if expected.get("no_italic"):
+        extras.append("倾斜")
+    if expected.get("no_underline"):
+        extras.append("下划线")
+    if extras:
+        names.append("、".join(extras))
+        topics.append("修饰")
+    scope = f"全文已检查 {checked:,} 个字符" if checked else "全文已逐段检查"
+    description = (
+        f"{scope}，未发现与要求不符的{'、'.join(names)}。"
+        "少量特殊字符（目录条目、域代码等）的字体属性 Word 无法读取，未计入判定。"
+    )
+    if any("加粗" in label for label in unsupported):
+        description += "「不得加粗」当前版本的插件无法检查，请人工核对标题与正文是否加粗。"
+    return _compliant_finding("format", f"文字{'、'.join(topics)}未发现违规", description, rule_references)
+
+
+def _metadata_clear_card(assessment: dict[str, Any], rule_references: list[str]) -> dict[str, Any]:
+    environment = assessment.get("environment_records") or {}
+    description = "作者、最后修改者、单位等文件属性为空（或为软件通用名称），未发现可识别供应商身份的信息。"
+    if environment:
+        fields = {field for entry in environment.values() for field in entry.get("record_fields", [])}
+        hints = []
+        if "userId" in fields:
+            hints.append("账号数字 ID")
+        if "hdid" in fields:
+            hints.append("设备标识哈希")
+        hints.append("软件版本号")
+        description += (
+            f"文档自定义属性带有 WPS/Office 的编辑环境记录（{len(environment)} 项：{'、'.join(hints)}），"
+            "不显示单位或人员名称，建议提交前在「文件 → 文档属性」中一并清除。"
+        )
+    return _compliant_finding("metadata", "文件属性未发现供应商身份信息", description, rule_references)
+
+
+def _settle_deterministic_dimensions(
+    findings: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    metadata_assessment: dict[str, Any],
+    requirement_text: str,
+    unsupported: list[str],
+) -> list[dict[str, Any]]:
+    """事实已经确定的维度，不再保留模型的「待确认」卡。
+
+    ADR-0002 规定发现由模型主笔，这里开两个很窄的口子，且都只在事实没有裁量余地时生效：
+    1. 字体检查被打上 tolerated_partial（全文已扫、零违规、只差特殊字符读不出）——模型仍
+       输出纯字体维度的 unknown 卡时，换成一张如实说明的 compliant 卡；
+    2. 文件属性里没有任何身份字段、也没有看不懂的自定义属性——模型的文件属性 unknown 卡
+       换成 compliant 卡并附清理建议。
+    卡片引用的规则里只要混有其他维度，就不动它。
+    """
+    tolerated = next(
+        (
+            observation
+            for observation in observations
+            if observation.get("tool") == "word_check_text_style"
+            and (observation.get("data") or {}).get("tolerated_partial") is True
+        ),
+        None,
+    )
+    metadata_clear = (
+        isinstance(metadata_assessment, dict)
+        and not metadata_assessment.get("identity_risk")
+        and not metadata_assessment.get("other_custom_properties")
+    )
+    settled: list[dict[str, Any]] = []
+    for finding in findings:
+        if finding.get("verdict") == "unknown":
+            refs = [str(ref) for ref in (finding.get("rule_references") or [])]
+            # 卡里引用了可定位的段落证据，说明模型是看到了具体文字才写待确认（例如采样里
+            # 某段像是另一种字体）——这不是「读不出属性」，保留模型的判断。
+            cites_document_text = any(
+                isinstance(evidence, dict) and evidence.get("locateable") for evidence in (finding.get("evidences") or [])
+            )
+            if tolerated is not None and not cites_document_text and refs and all(
+                ref.startswith(_TEXT_STYLE_RULE_PREFIX) for ref in refs
+            ):
+                settled.append(_tolerated_text_style_card(tolerated, refs, requirement_text, unsupported))
+                continue
+            mentions_properties = "属性" in f"{finding.get('title') or ''}{finding.get('description') or ''}"
+            metadata_only = (refs and all(ref.startswith(_METADATA_RULE_PREFIX) for ref in refs)) or (
+                not refs and finding.get("category") == "metadata" and mentions_properties
+            )
+            if metadata_clear and metadata_only:
+                settled.append(_metadata_clear_card(metadata_assessment, refs))
+                continue
+        settled.append(finding)
+    return settled
 
 
 def _safe_nonnegative_int(*values: Any) -> int:
@@ -1315,6 +1778,10 @@ def _coverage_incomplete_details(coverage: dict[str, Any]) -> list[dict[str, Any
     for tool, item in coverage.items():
         if not isinstance(item, dict) or item.get("coverage") == "complete":
             continue
+        if item.get("tolerated") is True:
+            # 已容忍的 partial 不进提示条：对应维度出的是带一句说明的 compliant 卡，
+            # 提示条再说「不能视为合规」会和卡片自相矛盾。
+            continue
         reasons = item.get("unknown_reasons") if isinstance(item.get("unknown_reasons"), list) else []
         details.append(
             {
@@ -1354,6 +1821,41 @@ def _unresolved_requirement_findings(
         )
         results.append(unresolved)
     return results
+
+
+# unsupported_requirements 清单里每个维度用哪个词判断「模型已经提到过」。
+_UNSUPPORTED_TOPICS = ("对齐", "缩进", "加粗")
+
+
+def _unsupported_dimension_findings(
+    labels: list[str], findings: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """插件读不到的维度合并成一张待确认卡；模型已经逐个提到的不重复出卡。"""
+    if not labels:
+        return []
+    corpus = "\n".join(
+        f"{finding.get('title') or ''}\n{finding.get('description') or ''}" for finding in findings
+    )
+    missing = []
+    for label in labels:
+        topics = [topic for topic in _UNSUPPORTED_TOPICS if topic in label]
+        if topics and not all(topic in corpus for topic in topics):
+            missing.append(label)
+    if not missing:
+        return []
+    finding = _unknown_finding(
+        "当前版本的 Word 插件不能自动读取以下格式设置，本次检查未覆盖："
+        + "、".join(missing)
+        + "。请在 Word 中人工核对这些设置。"
+    )
+    finding.update(
+        {
+            "category": "format",
+            "title": "以下格式要求未能自动检查，需人工核对",
+            "rule_reference": "、".join(missing),
+        }
+    )
+    return [finding]
 
 
 def _referenced_rule_ids(findings: list[dict[str, Any]], known_rule_ids: set[str]) -> set[str]:
@@ -1551,6 +2053,50 @@ def _unknown_finding(description: str, evidence: str | None = None) -> dict[str,
     }
 
 
+def _incomplete_run_finding(
+    degraded_reason: str | None,
+    skipped_items: list[dict[str, Any]],
+    failed_items: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """「这次检查没做完」只出一张卡；什么都没缺时返回 None。
+
+    2026-12-22 生产：时间预算耗尽的任务出两张标题都是「无法确认暗标合规性」的卡，一张写
+    「必要的文档检查工具未成功完成：word_check_objects」——其实那个工具只要 1 秒，是被预算
+    规则跳过的，用户看到的是一句看不懂的工具报错。现在把三件事分开说：为什么没做完、哪些
+    维度因时间不足没查、哪些工具是真的失败了（带中文维度名和原因）。
+    """
+    skipped_labels = list(
+        dict.fromkeys(
+            _BLIND_TOOL_LABELS.get(str(item.get("tool")), str(item.get("tool"))) for item in skipped_items
+        )
+    )
+    if not degraded_reason and not skipped_labels and not failed_items:
+        return None
+    sentences: list[str] = []
+    if degraded_reason:
+        sentences.append(f"{degraded_reason}，本次结论基于已采集的证据作出。")
+    if skipped_labels:
+        sentences.append(f"因时间不足未能检查：{'、'.join(skipped_labels)}。")
+    if failed_items:
+        details = "；".join(
+            "{}（{}）".format(
+                _BLIND_TOOL_LABELS.get(str(item.get("tool")), str(item.get("tool"))),
+                str(item.get("error") or "工具调用失败")[:200],
+            )
+            for item in failed_items
+        )
+        sentences.append(f"以下检查项未能完成：{details}。")
+    sentences.append("未检查的维度无法判定是否合规；文档较大时本机扫描耗时较长，可稍后重新发起检查。")
+    finding = _unknown_finding("".join(sentences))
+    finding.update(
+        {
+            "title": "检查未完整完成" if (degraded_reason or skipped_labels) else "部分检查项未能执行，建议重新检查",
+            "category": "other",
+        }
+    )
+    return finding
+
+
 # 证据只能锚定在正文故事：页眉/页脚/脚注等非正文故事的事实不提供点击定位。
 _NON_MAIN_STORIES = {"header", "footer", "footnote", "endnote", "comment", "textbox"}
 
@@ -1706,12 +2252,22 @@ def _summarize(
     result = {"overall": overall, **counts}
     if isinstance(coverage, dict):
         result["coverage"] = coverage
+        # tolerated 的维度 coverage 仍是 partial（顶部提示条与 coverage_incomplete_tools 都不再列它，
+        # 单独记在 coverage_tolerated 里），不参与「没查全不许 pass」的门禁。
+        tolerated = [
+            tool
+            for tool, item in coverage.items()
+            if isinstance(item, dict) and item.get("coverage") != "complete" and item.get("tolerated") is True
+        ]
         incomplete = [
-            tool for tool, item in coverage.items()
-            if isinstance(item, dict) and item.get("coverage") != "complete"
+            tool
+            for tool, item in coverage.items()
+            if isinstance(item, dict) and item.get("coverage") != "complete" and tool not in tolerated
         ]
         result["coverage_complete"] = not incomplete
         result["coverage_incomplete_tools"] = incomplete
+        if tolerated:
+            result["coverage_tolerated"] = tolerated
         # 覆盖不完整的用户可读明细（中文标签 + 原因），结果页顶部提示条用它替代
         # 原先逐工具物化的待确认卡。
         result["coverage_incomplete_details"] = _coverage_incomplete_details(coverage)

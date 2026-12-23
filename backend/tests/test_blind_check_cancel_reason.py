@@ -627,10 +627,14 @@ class _LLMCallingOneTool:
             # 确定性阶段全成功；接下来研判阶段模型自己调的这一次工具才失败
             self._broker.fail_on = self._tool_name
             self._broker.error = self._error
-            # Message.tool_calls 是 pydantic 模型，必须给真的 ToolCall（SimpleNamespace 过不了校验）
+            # Message.tool_calls 是 pydantic 模型，必须给真的 ToolCall（SimpleNamespace 过不了校验）。
+            # 参数必须与确定性阶段真正不同（这里是另一个字号）：分块工具对「维度是已扫过的
+            # 全文结果的子集」的调用会直接复用结果、不再调插件，那次失败就触发不到了。
             from mini_agent.schema.schema import FunctionCall, ToolCall
 
-            function = FunctionCall(name=self._tool_name, arguments={"snapshot_id": "snap-1"})
+            function = FunctionCall(
+                name=self._tool_name, arguments={"snapshot_id": "snap-1", "expected_size_pt": 12}
+            )
             tool_call = ToolCall(id="call-1", type="function", function=function)
             return SimpleNamespace(
                 content="",
