@@ -385,9 +385,9 @@ onUnmounted(() => {
             v-if="billingStore.parseRemaining !== null"
             class="metric-pill"
             :style="{ '--pill-icon': `url(${iconPoints})` }"
-            title="解析剩余次数（招标文件解析独立次数池，每次解析消耗 1 次，与 AI 次数分开）"
+            title="解析剩余次数（经发：解析原值隐藏，显示与 AI 剩余次数一致）"
           >
-            <span>解析剩余 {{ formatMetric(billingStore.parseRemaining ?? 0) }} 次</span>
+            <span>解析剩余 {{ billingStore.loading && !billingStore.wallet ? "--" : formatMetric(billingStore.rechargeBalance) }} 次</span>
           </span>
         </template>
         <template v-else>
