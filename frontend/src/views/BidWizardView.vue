@@ -86,7 +86,12 @@ import {
 } from "@/api/bidWizard";
 import { documentsApi, projectsApi } from "@/api/client";
 import type { Document } from "@/types";
-import { useVstoBridge } from "@/composables/useVstoBridge";
+import {
+  useVstoBridge,
+  VSTO_CAPABILITY,
+  type VstoStyleDescription,
+  type VstoStyleInfo,
+} from "@/composables/useVstoBridge";
 import { useAuthStore } from "@/stores/auth";
 import { useBillingStore } from "@/stores/billing";
 import { prepareChartAssets, splitMermaidFences, svgToDataUrl } from "@/utils/chartAssets";
@@ -2777,6 +2782,15 @@ async function writeSection(nodeId: string) {
   return writeSectionForRow(sectionTaskId(nodeId), nodeId);
 }
 
+/** 章节行上的「写入 Word」：先过样式提示（同一页面只提示第一次）再写本章。
+ *  writeSection 本身不提示——「重新定位插入点」的续写与自动推进队列是已经提示过的那一次写入的继续。 */
+function onWriteSectionFromRow(nodeId: string) {
+  void (async () => {
+    if (!(await ensureStylesBeforeWrite("row"))) return;
+    await writeSection(nodeId);
+  })();
+}
+
 /** 「重新写入 Word」批量动作可跨任务消费各章最新内容（决策 31），故接受行级 task_id。 */
 async function writeSectionForRow(rowTaskId: string, nodeId: string) {
   if (!rowTaskId) return;
@@ -3359,10 +3373,290 @@ function onRemoveAllSections() {
   });
 }
 
+// =============================================================== 写入 Word 前的样式提示
+
+/** 用户每次往文档里新插入章节之前先过一次样式提示（始终提示，不判断样式是不是默认值，只把读到的值摆出来）。
+ *  面板的话、按钮行为与 bjt.vsto.style.* 三条消息以三方约定为准；换算写成纯函数，便于按同样的输入核对输出。 */
+const STYLE_GATE_INTRO =
+  "AI 撰写的内容按当前 Word 文档的样式排版：大纲第几级就用「标题几」样式，正文用「正文」样式。文档样式还是默认值时，写进去的标题、字体、行距和首行缩进都不符合标书要求。";
+/** 旧插件没有打开样式设置窗口的能力：改为指引去功能区。 */
+const STYLE_GATE_LEGACY_HINT =
+  "请在 Word 功能区「标捷通」选项卡的「文档格式设置」组里点「标题及正文格式设置」，设置完回到这里点「开始写入」。";
+const STYLE_GATE_OPENED = "已打开样式设置窗口。在窗口里设好后点「确定」，再回到这里点「开始写入」。";
+/** 打开失败那句后面接的话（失败句自身以「。」收尾，这里不再以「。」开头）。 */
+const STYLE_GATE_OPEN_FAILED_SUFFIX =
+  "也可以在 Word 功能区「标捷通」选项卡的「文档格式设置」组里点「标题及正文格式设置」。";
+
+/** 字号名称对照（磅 → 中文字号）；不在表里的只显示「N磅」。 */
+const FONT_SIZE_NAMES: ReadonlyArray<readonly [number, string]> = [
+  [42, "初号"], [36, "小初"], [26, "一号"], [24, "小一"], [22, "二号"], [18, "小二"], [16, "三号"], [15, "小三"],
+  [14, "四号"], [12, "小四"], [10.5, "五号"], [9, "小五"], [7.5, "六号"], [6.5, "小六"], [5.5, "七号"], [5, "八号"],
+];
+
+/** 数值去掉多余的尾零（2 → "2"，1.5 → "1.5"）。 */
+function styleNumber(value: number): string {
+  return String(Math.round(value * 100) / 100);
+}
+
+function fontSizeLabel(sizePt: number | null): string {
+  if (sizePt === null) return "";
+  const named = FONT_SIZE_NAMES.find(([pt]) => pt === sizePt);
+  return named ? `${named[1]}（${sizePt}磅）` : `${sizePt}磅`;
+}
+
+/** 首行缩进：字符缩进优先（负值为悬挂）；字符缩进读不到而磅值不为 0 按磅显示；为 0 显示「无首行缩进」；都读不到则省去。 */
+function indentLabel(style: VstoStyleInfo): string {
+  const chars = style.first_line_indent_chars;
+  if (chars !== null && chars !== 0) {
+    return `${chars < 0 ? "悬挂" : "首行"}缩进 ${styleNumber(Math.abs(chars))} 字符`;
+  }
+  if (chars === null) {
+    const points = style.first_line_indent_pt;
+    if (points === null) return "";
+    if (points !== 0) return `${points < 0 ? "悬挂" : "首行"}缩进 ${styleNumber(Math.abs(points))} 磅`;
+  }
+  return "无首行缩进";
+}
+
+function lineSpacingLabel(style: VstoStyleInfo): string {
+  const points = style.line_spacing_pt;
+  switch (style.line_spacing_rule) {
+    case "single":
+      return "单倍行距";
+    case "one_point_five":
+      return "1.5 倍行距";
+    case "double":
+      return "2 倍行距";
+    case "multiple":
+      // multiple 的磅值是 12 × 倍数：最多保留一位小数
+      return points === null ? "" : `${styleNumber(Math.round((points / 12) * 10) / 10)} 倍行距`;
+    case "exactly":
+      return points === null ? "" : `固定值 ${styleNumber(points)} 磅`;
+    case "at_least":
+      return points === null ? "" : `最小值 ${styleNumber(points)} 磅`;
+    default:
+      return "";
+  }
+}
+
+/** 一种样式的一行：`正文：宋体 / Times New Roman · 小四（12磅） · 首行缩进 2 字符 · 1.5 倍行距`；读不到的节省去。 */
+function styleLine(name: string, style: VstoStyleInfo): string {
+  const parts = [
+    [style.font_far_east, style.font_ascii]
+      .filter((item): item is string => typeof item === "string" && item !== "")
+      .join(" / "),
+    fontSizeLabel(style.size_pt),
+    indentLabel(style),
+    lineSpacingLabel(style),
+  ];
+  if (style.bold === true) parts.push("加粗");
+  return `${name}：${parts.filter(Boolean).join(" · ")}`;
+}
+
+/** 插件回的 data 宽松校验：正文与标题都没有就当作读取失败。 */
+function normalizeStyleDescription(data: unknown): VstoStyleDescription | null {
+  if (!data || typeof data !== "object") return null;
+  const source = data as Partial<VstoStyleDescription>;
+  const headings = (Array.isArray(source.headings) ? source.headings : []).filter(
+    (item) => item && typeof item === "object",
+  );
+  const normal = source.normal && typeof source.normal === "object" ? source.normal : null;
+  if (!normal && !headings.length) return null;
+  const preset =
+    source.preset && typeof source.preset === "object"
+      ? { available: source.preset.available === true, has_body: source.preset.has_body === true }
+      : null;
+  return { normal, headings, preset };
+}
+
+const styleGate = reactive({
+  open: false,
+  loading: false,
+  failed: false,
+  description: null as VstoStyleDescription | null,
+  opening: false,
+  applying: false,
+  notice: "",
+  noticeTone: "ok" as "ok" | "error",
+});
+const styleGateLines = computed(() => {
+  const description = styleGate.description;
+  if (!description) return [];
+  const lines: string[] = [];
+  if (description.normal) lines.push(styleLine("正文", description.normal));
+  description.headings.forEach((heading, index) => {
+    const level = Number.isInteger(heading.level) && heading.level > 0 ? heading.level : index + 1;
+    lines.push(styleLine(`标题 ${level}`, heading));
+  });
+  return lines;
+});
+const canDescribeStyles = computed(() => bridge.hasCapability(VSTO_CAPABILITY.styleDescribe));
+/** 旧插件没有 style.window.open：不给「打开样式设置」，改为正文后面的一句指引。 */
+const canOpenStyleSettings = computed(() => bridge.hasCapability(VSTO_CAPABILITY.styleWindowOpen));
+/** 「套用常用设置」：插件带 style.preset.apply 且 describe 回的 preset.available 为 true；describe 没回来之前不显示。 */
+const canApplyStylePreset = computed(
+  () =>
+    bridge.hasCapability(VSTO_CAPABILITY.stylePresetApply) &&
+    !styleGate.loading &&
+    !styleGate.failed &&
+    styleGate.description?.preset?.available === true,
+);
+let styleGateResolve: ((proceed: boolean) => void) | null = null;
+let styleGateLoadSeq = 0; // 面板关闭或重新读取后，晚到的旧结果不再更新面板
+let styleGateApplySeq = 0;
+/** 这一页上章节行上的「写入 Word」是否已经过「行上提示 → 开始写入」：有过之后，再点行上的按钮直接写；
+ *  点「取消」不记，下一次点仍然提示。统一写入按钮那次「开始写入」不算数（它本来就每次都提示）。 */
+let styleGateRowWriteStarted = false;
+
+function setStyleGateNotice(text: string, tone: "ok" | "error") {
+  styleGate.notice = text;
+  styleGate.noticeTone = tone;
+}
+
+/** 失败回显以插件给的 error（或桥超时那句）为准：不是以 prefix 开头的才在前面补上；句末没有「。」才补一个。 */
+function styleFailureText(prefix: string, reason: string): string {
+  const source = reason.trim() || "未知错误";
+  const text = source.startsWith(prefix) ? source : `${prefix}${source}`;
+  return text.endsWith("。") ? text : `${text}。`;
+}
+
+/** 读当前文档样式（面板打开时、「重新读取」、「套用常用设置」成功后各一次）；15 秒没回复由桥超时，按失败显示。 */
+async function loadDocumentStyles() {
+  if (!canDescribeStyles.value) return;
+  const seq = ++styleGateLoadSeq;
+  styleGate.loading = true;
+  styleGate.failed = false;
+  styleGate.description = null;
+  try {
+    const result = await bridge.describeStyles();
+    if (seq !== styleGateLoadSeq) return;
+    const description = result.success ? normalizeStyleDescription(result.data) : null;
+    if (!description) {
+      styleGate.failed = true;
+      return;
+    }
+    styleGate.description = description;
+  } catch {
+    if (seq !== styleGateLoadSeq) return;
+    styleGate.failed = true;
+  } finally {
+    if (seq === styleGateLoadSeq) styleGate.loading = false;
+  }
+}
+
+function openStyleGate() {
+  styleGate.notice = "";
+  styleGate.open = true;
+  void loadDocumentStyles();
+}
+
+function closeStyleGate(proceed: boolean) {
+  styleGate.open = false;
+  styleGateLoadSeq += 1;
+  styleGateApplySeq += 1;
+  const settle = styleGateResolve;
+  styleGateResolve = null;
+  if (settle) settle(proceed);
+}
+
+/** 写入 Word 之前的样式提示，返回能不能接着写。kind="all"（统一写入按钮）每次都提示；
+ *  kind="row"（章节行上的「写入 Word」）同一页面只提示到用户点了一次「开始写入」为止。不在 Word 插件环境里
+ *  （浏览器直接打开）不提示。各入口都在 withBusy 之前调用：点「取消」时什么都不会发生。 */
+async function ensureStylesBeforeWrite(kind: "all" | "row"): Promise<boolean> {
+  if (!bridge.available.value) return true;
+  if (styleGate.open) return false; // 面板已经开着：等用户处理那一次，这次的点击不写入
+  if (kind === "row" && styleGateRowWriteStarted) return true;
+  openStyleGate();
+  const proceed = await new Promise<boolean>((resolve) => {
+    styleGateResolve = resolve;
+  });
+  if (kind === "row" && proceed) styleGateRowWriteStarted = true;
+  return proceed;
+}
+
+function onStyleGateCancel() {
+  closeStyleGate(false);
+}
+
+function onStyleGateStart() {
+  closeStyleGate(true);
+}
+
+/** 打开插件的「标题及正文格式设置」窗口（10 秒超时）；面板不关。 */
+async function onStyleGateOpenSettings() {
+  if (styleGate.opening) return;
+  styleGate.opening = true;
+  try {
+    const result = await bridge.openStyleSettings();
+    if (!styleGate.open) return;
+    if (result.success) {
+      setStyleGateNotice(STYLE_GATE_OPENED, "ok");
+    } else {
+      setStyleGateNotice(`${styleFailureText("打开样式设置窗口失败：", result.error || "")}${STYLE_GATE_OPEN_FAILED_SUFFIX}`, "error");
+    }
+  } catch (error) {
+    if (!styleGate.open) return;
+    // 超时 / 桥不可用：沿用桥给的报错句
+    const reason = error instanceof Error && error.message ? error.message : "";
+    setStyleGateNotice(`${styleFailureText("打开样式设置窗口失败：", reason)}${STYLE_GATE_OPEN_FAILED_SUFFIX}`, "error");
+  } finally {
+    styleGate.opening = false;
+  }
+}
+
+/** 把插件保存的常用设置套到当前文档的样式定义上（30 秒超时），期间按钮不可点；成功后自动重新读取一次样式。 */
+async function onStyleGateApplyPreset() {
+  if (styleGate.applying) return;
+  styleGate.applying = true;
+  const seq = ++styleGateApplySeq;
+  try {
+    const result = await bridge.applyStylePreset();
+    if (!styleGate.open || seq !== styleGateApplySeq) return;
+    const data = result.data;
+    if (!result.success) {
+      // no_preset：插件给的是完整的一句（「还没有保存过常用设置。请在…」），原样显示；其余按通则补前缀、补句号
+      const noPreset = result.code === "no_preset" ? (result.error || "").trim() : "";
+      setStyleGateNotice(noPreset || styleFailureText("套用常用设置失败：", result.error || ""), "error");
+      return;
+    }
+    const levels = Array.isArray(data?.heading_levels)
+      ? data.heading_levels.filter((level) => typeof level === "number")
+      : [];
+    const bodyApplied = data?.body_applied === true;
+    const headingText = levels.length ? `标题 ${levels.join("、")}` : "";
+    let text: string;
+    if (headingText && bodyApplied) {
+      text = `已套用常用设置：${headingText}、正文。`;
+    } else if (headingText) {
+      text = `已套用常用设置里的${headingText}。这份常用设置不含正文格式，正文样式没有变；要连正文一起套用，请在样式设置窗口里设好后点「设为常用设置」。`;
+    } else if (bodyApplied) {
+      text = "已套用常用设置：正文。";
+    } else {
+      text = "这份常用设置里没有勾选任何标题级别，也不含正文格式，没有套用任何样式。";
+    }
+    setStyleGateNotice(text, "ok");
+    await loadDocumentStyles();
+  } catch (error) {
+    if (!styleGate.open || seq !== styleGateApplySeq) return;
+    const reason = error instanceof Error && error.message ? error.message : "";
+    setStyleGateNotice(styleFailureText("套用常用设置失败：", reason), "error");
+  } finally {
+    styleGate.applying = false;
+  }
+}
+
 /** 「重新写入 Word」批量动作（决策 31）：锚点重建到当前光标，按权威清单顺序重写待写入章节
- *（不调 LLM、不计费，复用既有逐章写入；亦覆盖"换一份新 Word 文档整本重写"场景）。 */
+ *（不调 LLM、不计费，复用既有逐章写入；亦覆盖"换一份新 Word 文档整本重写"场景）。
+ * 统一写入按钮每次点都先过样式提示（提示在 withBusy 之前：点「取消」不建锚点、不发写入消息）。 */
 function onRewriteAllSections() {
   if (!wizard.value || taskRunning.value || busy.value || !bridge.available.value) return;
+  void (async () => {
+    if (!(await ensureStylesBeforeWrite("all"))) return;
+    await rewriteAllSections();
+  })();
+}
+
+async function rewriteAllSections() {
   void withBusy("writing", async () => {
     const rows = await listLatestSections(wizard.value!.id);
     const writable = rows.filter((row) => row.status === "generated");
@@ -3462,6 +3756,7 @@ function resetLocalState() {
 onMounted(bootstrap);
 onUnmounted(() => {
   clearBridgeConnectTimer();
+  if (styleGateResolve) closeStyleGate(false); // 面板开着时页面被关：未决的那次确认按「不写入」收尾
   stopTenderPoll();
   stopMaterialPoll();
   stopTaskStream();
@@ -4725,7 +5020,8 @@ onUnmounted(() => {
                   v-if="section.status === 'generated' && !writingNode"
                   type="button"
                   class="link-btn"
-                  @click="writeSection(section.node_id)"
+                  data-testid="section-write"
+                  @click="onWriteSectionFromRow(section.node_id)"
                 >写入 Word</button>
                 <button type="button" class="link-btn" @click="previewSection(section.node_id)">预览</button>
                 <!-- 任务结束后即可重生成（后端只要求任务终态 + 章节在当前大纲内）：失败、取消时没轮到的章节同样放行——
@@ -4776,6 +5072,66 @@ onUnmounted(() => {
           </blockquote>
         </template>
       </div>
+    </a-modal>
+
+    <!-- 写入 Word 前的样式提示：始终提示（不判断样式是不是默认值）；文案与按钮顺序照三方约定，
+         data-testid 供本机验证脚本定位。遮罩不可点关闭，「取消」与右上角关闭都不写入 -->
+    <a-modal
+      :open="styleGate.open"
+      title="写入前先设置文档样式"
+      :mask-closable="false"
+      width="520px"
+      @cancel="onStyleGateCancel"
+    >
+      <div class="style-gate" data-testid="wizard-style-gate">
+        <p class="style-gate-intro">{{ STYLE_GATE_INTRO }}</p>
+        <p v-if="!canOpenStyleSettings" class="style-gate-intro style-gate-legacy">{{ STYLE_GATE_LEGACY_HINT }}</p>
+        <section v-if="canDescribeStyles" class="style-gate-summary" data-testid="style-gate-summary">
+          <div class="style-gate-summary-head">
+            <span>当前文档样式</span>
+            <button
+              type="button"
+              class="link-btn"
+              data-testid="style-gate-refresh"
+              :disabled="styleGate.loading || styleGate.applying"
+              @click="loadDocumentStyles"
+            >重新读取</button>
+          </div>
+          <p v-if="styleGate.loading" class="style-gate-state">正在读取当前文档的样式…</p>
+          <p v-else-if="styleGate.failed" class="style-gate-state is-failed">读取当前文档的样式失败</p>
+          <ul v-else-if="styleGateLines.length" class="style-gate-lines">
+            <li v-for="line in styleGateLines" :key="line">{{ line }}</li>
+          </ul>
+        </section>
+        <p
+          v-if="styleGate.notice"
+          class="style-gate-notice"
+          :class="styleGate.noticeTone"
+          data-testid="style-gate-notice"
+        >{{ styleGate.notice }}</p>
+      </div>
+      <template #footer>
+        <div class="style-gate-footer">
+          <button
+            v-if="canOpenStyleSettings"
+            type="button"
+            class="ghost"
+            data-testid="style-gate-open"
+            :disabled="styleGate.opening || styleGate.applying"
+            @click="onStyleGateOpenSettings"
+          >{{ styleGate.opening ? "正在打开…" : "打开样式设置" }}</button>
+          <button
+            v-if="canApplyStylePreset"
+            type="button"
+            class="ghost"
+            data-testid="style-gate-preset"
+            :disabled="styleGate.applying"
+            @click="onStyleGateApplyPreset"
+          >{{ styleGate.applying ? "正在套用…" : "套用常用设置" }}</button>
+          <button type="button" class="ghost" data-testid="style-gate-cancel" @click="onStyleGateCancel">取消</button>
+          <button type="button" class="primary" data-testid="style-gate-start" @click="onStyleGateStart">开始写入</button>
+        </div>
+      </template>
     </a-modal>
   </div>
 </template>
@@ -5087,6 +5443,20 @@ button.ghost:disabled{opacity:.5;cursor:not-allowed}
 .preview-body{max-height:60vh;overflow:auto}
 .preview-text{white-space:pre-wrap;font-family:inherit;font-size:12.5px;line-height:1.8;margin:0}
 .preview-mermaid{border-left:3px solid #d9d9d9;margin:6px 0;padding:4px 10px;color:#777}
+/* 写入 Word 前的样式提示面板（a-modal 内容；文案照三方约定，这里只管排版） */
+.style-gate-intro{margin:0 0 10px;line-height:1.75}
+.style-gate-legacy{color:#555}
+.style-gate-summary{margin:0 0 10px;padding:8px 10px;border:1px solid #f0f0f0;border-radius:7px;background:#fafafa}
+.style-gate-summary-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;font-size:12px;font-weight:600}
+.style-gate-summary-head .link-btn{font-weight:400}
+.style-gate-lines{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:3px;font-size:12px;line-height:1.7;color:#333;word-break:break-all}
+.style-gate .style-gate-state{margin:0;font-size:12px;line-height:1.7;color:#777}
+.style-gate .style-gate-state.is-failed{color:#cf1322}
+.style-gate .style-gate-notice{margin:0;padding:8px 10px;border:1px solid transparent;border-radius:7px;font-size:12px;line-height:1.7}
+.style-gate .style-gate-notice.ok{background:#f6ffed;border-color:#b7eb8f;color:#237804}
+.style-gate .style-gate-notice.error{background:#fff2f0;border-color:#ffccc7;color:#a8071a}
+.style-gate-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px}
+.style-gate-footer .ghost:disabled,.style-gate-footer .primary:disabled{opacity:.5;cursor:not-allowed}
 /* 顶部区域响应式断点与暗标检查页一致（Word 任务面板默认 500px 宽，命中 560 档） */
 @media (max-width:560px){.wizard-page{padding:0 8px 28px}.brand-line{margin:0 -8px}.panel-header{min-height:56px}.panel-logo{width:96px}.metric-pill{height:27px;min-width:80px;font-size:10px}.metric-pill::before{width:15px;height:18px;flex-basis:15px}.blind-card{padding:14px 12px;margin-bottom:9px;border-radius:9px}.hero-card h1{font-size:19px}.document-state{align-items:flex-start;flex-wrap:wrap}.document-name{flex-basis:100%;margin-left:14px}.stage-bar{margin-bottom:9px;border-radius:9px}}
 @media (max-width:390px){.panel-header{align-items:flex-start;flex-direction:column;padding:10px 3px}.account-strip{width:100%}.metric-pill{flex:1}}

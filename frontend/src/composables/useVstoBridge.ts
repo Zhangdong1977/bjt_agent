@@ -23,6 +23,57 @@ export interface VstoBridgeResult {
   [key: string]: unknown;
 }
 
+/** 插件在 bjt.vsto.context 里报出的能力标记（如 style.describe）；旧插件没有这个字段。 */
+export const VSTO_CAPABILITY = {
+  styleDescribe: "style.describe",
+  stylePresetApply: "style.preset.apply",
+  styleWindowOpen: "style.window.open",
+} as const;
+
+/** 当前文档一种样式（正文或标题 N）的定义；插件读不到的项为 null。 */
+export interface VstoStyleInfo {
+  font_far_east: string | null;
+  font_ascii: string | null;
+  size_pt: number | null;
+  bold: boolean | null;
+  color: string | null;
+  line_spacing_rule:
+    | "single"
+    | "one_point_five"
+    | "double"
+    | "at_least"
+    | "exactly"
+    | "multiple"
+    | null;
+  line_spacing_pt: number | null;
+  first_line_indent_chars: number | null;
+  first_line_indent_pt: number | null;
+}
+
+/** bjt.vsto.style.describe 成功时的 data。 */
+export interface VstoStyleDescription {
+  normal: VstoStyleInfo | null;
+  /** 固定六项，level 为 1–6；某一级读不到时只有 level、其余字段为 null。 */
+  headings: Array<VstoStyleInfo & { level: number }>;
+  preset: { available: boolean; has_body: boolean } | null;
+}
+
+export interface VstoDescribeStylesResult extends VstoBridgeResult {
+  data?: VstoStyleDescription | null;
+}
+
+/** bjt.vsto.style.preset.apply 成功时的 data。 */
+export interface VstoStylePresetApplyData {
+  heading_levels: number[];
+  body_applied: boolean;
+}
+
+export interface VstoApplyStylePresetResult extends VstoBridgeResult {
+  data?: VstoStylePresetApplyData | null;
+}
+
+export type VstoOpenStyleSettingsResult = VstoBridgeResult;
+
 type VstoWindow = Window & {
   chrome?: {
     webview?: {
@@ -42,6 +93,9 @@ const RESULT_TYPES = new Set([
   "bjt.vsto.material.list.result",
   "bjt.vsto.material.upload.result",
   "bjt.vsto.sections.remove.result",
+  "bjt.vsto.style.describe.result",
+  "bjt.vsto.style.preset.apply.result",
+  "bjt.vsto.style.window.open.result",
 ]);
 
 function newRequestId(prefix: string) {
@@ -54,6 +108,8 @@ export function useVstoBridge() {
   const available = ref(false);
   const contextReady = ref(false);
   const documentContext = ref<VstoDocumentContext | null>(null);
+  /** 插件报的能力标记；bjt.vsto.context 没带 capabilities（旧插件）时为空数组。 */
+  const capabilities = ref<string[]>([]);
   const pending = new Map<
     string,
     {
@@ -102,6 +158,9 @@ export function useVstoBridge() {
       if (next.document_key && next.document_revision && next.snapshot_id) {
         documentContext.value = next;
         contextReady.value = true;
+        capabilities.value = Array.isArray(data.capabilities)
+          ? data.capabilities.filter((item): item is string => typeof item === "string")
+          : [];
       }
       return;
     }
@@ -339,6 +398,26 @@ export function useVstoBridge() {
     );
   }
 
+  /** 插件是否报出了某个能力标记（见 VSTO_CAPABILITY）。 */
+  function hasCapability(name: string) {
+    return capabilities.value.includes(name);
+  }
+
+  /** 读当前文档正文与标题 1–6 的样式定义及常用设置可不可用（只读；失败时 success=false）。 */
+  function describeStyles(options: { timeoutMs?: number } = {}) {
+    return request({ type: "bjt.vsto.style.describe" }, options.timeoutMs ?? 15_000) as Promise<VstoDescribeStylesResult>;
+  }
+
+  /** 把插件保存的常用设置套到当前文档的样式定义上（不刷全文已有段落、不保存文档）。 */
+  function applyStylePreset(options: { timeoutMs?: number } = {}) {
+    return request({ type: "bjt.vsto.style.preset.apply" }, options.timeoutMs ?? 30_000) as Promise<VstoApplyStylePresetResult>;
+  }
+
+  /** 打开插件的「标题及正文格式设置」窗口；窗口显示出来即回复，不等它关闭。 */
+  function openStyleSettings(options: { timeoutMs?: number } = {}) {
+    return request({ type: "bjt.vsto.style.window.open" }, options.timeoutMs ?? 10_000) as Promise<VstoOpenStyleSettingsResult>;
+  }
+
   onMounted(() => {
     const bridge = webview();
     if (!bridge) return;
@@ -362,6 +441,11 @@ export function useVstoBridge() {
     available,
     contextReady,
     documentContext,
+    capabilities,
+    hasCapability,
+    describeStyles,
+    applyStylePreset,
+    openStyleSettings,
     requestSelection,
     insertMarkdown,
     replaceSelection,
