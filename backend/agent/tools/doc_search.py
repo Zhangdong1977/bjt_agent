@@ -589,8 +589,12 @@ class DocSearchTool(BaseTool):
 
         # 收集所有文档的搜索结果
         all_matches: list[dict] = []
+        total_lines = 0
+        image_count = 0
         for name, path in targets.items():
             _, lines = self._load_document(Path(path))
+            total_lines += len(lines)
+            image_count += sum(len(IMAGE_REF_RE.findall(line)) for line in lines)
             matches = self._search_by_keyword(lines, query, context_lines=context_lines)
             for m in matches:
                 m["source_doc"] = name
@@ -640,6 +644,15 @@ class DocSearchTool(BaseTool):
         # 格式化结果
         display_matches = all_matches[:10]
         formatted = [f"🔍 在{doc_label}书中找到 **{len(all_matches)}** 处提到\"{query}\"：\n"]
+        # 命中数到了单次上限 = 实际更多、结果被截断。必须明说：2026-12-29 生产反馈，模型把一次
+        # 「找到 100 处」的图片清单当成全文，把 615 页的扫描标书当成 55 页，报了一串「全篇未见」
+        if len(all_matches) >= MAX_LINES_PER_QUERY:
+            size_note = f"文档共 {total_lines} 行" + (f"、{image_count} 张图片" if image_count else "")
+            formatted.append(
+                f"⚠️ 结果已截断：单次最多返回 {MAX_LINES_PER_QUERY} 处，实际匹配更多；{size_note}。"
+                f"这个条数不是文档的全部内容，不能据此推断文档的页数或图片总数"
+                f"（总页数与图片数见 get_document_toc 开头；要看后面的内容请换更具体的关键词）。\n"
+            )
         citations = []
         has_images = False
         all_image_refs = []

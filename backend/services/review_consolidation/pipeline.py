@@ -120,6 +120,9 @@ class ConsolidationContext:
     # 该任务投标文档里预识别成功且有内容的图片名（document_image_annotations，状态 ok 且有标签或 OCR 文本）；
     # 拿不到时为空集合——门禁就只认子代理自己调过的识图工具
     annotated_images: set = field(default_factory=set)
+    # 该任务投标文件的扫描 / OCR 可读情况（2026-12-29：低可读扫描件上的「未见 / 缺失」类断言不定 critical）；
+    # 拿不到时为默认值（low_yield=False），门禁不生效
+    bid_scan_facts: Any = None
     # 统计（日志用）
     stats: dict = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
@@ -254,6 +257,34 @@ async def _e_seal_process_guard(ctx: ConsolidationContext) -> None:
         logger.exception("[Consolidation] e-seal process guard failed")
 
 
+def _scan_readability_guard(ctx: ConsolidationContext) -> None:
+    """扫描投标件可读性门禁（2026-12-29 生产反馈）：投标文件是扫描件且预识别 OCR 几乎读不出字时，
+    清单里说它「未见 / 缺失」什么的行无法核实——不再定 critical、不涉废标、标待确认并写明原因。
+    排在判定表与签章守卫之后、总体报告组装之前。任何失败只是不处理。"""
+    try:
+        from backend.services.review_consolidation.scan_gate import (
+            apply_scan_readability_gate,
+            scan_gate_note,
+        )
+
+        facts = ctx.bid_scan_facts
+        if facts is None or not getattr(facts, "low_yield", False):
+            return
+        handled = apply_scan_readability_gate(ctx.rows, facts)
+        if not handled:
+            return
+        ctx.stats["scan_gated"] = len(handled)
+        ctx.stats["scan_gated_critical"] = sum(1 for r in handled if r.get("severity_before_scan_gate") == "critical")
+        ctx.degraded.append(scan_gate_note(facts, handled))
+        logger.info(
+            "[Consolidation] scan readability gate handled %d rows for task=%s: facts=%s rows=%s",
+            len(handled), ctx.task_id, getattr(facts, "to_dict", lambda: None)(),
+            [f"{r.get('key')}:{str(r.get('title') or '')[:30]}" for r in handled[:12]],
+        )
+    except Exception:  # noqa: BLE001 — 门禁失败只是不处理
+        logger.exception("[Consolidation] scan readability gate failed")
+
+
 async def run_stage1(ctx: ConsolidationContext) -> None:
     """A 原子化与 C1 评分台账并行（共用阶段预算）；各自失败互不影响；末尾按判定表定级."""
     ctx.started_at = time.monotonic()
@@ -264,6 +295,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
         ctx.rows_initialized = True
         table_pass(ctx)
         await _e_seal_process_guard(ctx)
+        _scan_readability_guard(ctx)
         return
     try:
         ctx.llm, ctx.budget = _make_llm(ctx), CallBudget(ctx.options.budget_seconds)
@@ -274,6 +306,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
         ctx.degraded.append("汇总层 LLM 客户端创建失败，清单按检查项粒度给出")
         table_pass(ctx)
         await _e_seal_process_guard(ctx)
+        _scan_readability_guard(ctx)
         return
 
     parts: list[tuple[str, Any]] = []
@@ -290,6 +323,7 @@ async def run_stage1(ctx: ConsolidationContext) -> None:
     # （38 号复盘：严重段用的是定级前的等级，16 条 critical 落错了段）
     table_pass(ctx)
     await _e_seal_process_guard(ctx)
+    _scan_readability_guard(ctx)
 
 
 # ---------------------------------------------------------------------------

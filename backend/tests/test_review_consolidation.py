@@ -2470,12 +2470,13 @@ def _retro38_atomize_answer(user: str) -> str:
 
 def _retro38_results(steps=()):
     """查询顺序 = generate_overall_report：task, project, todos, findings, tender_docs, bid page_count,
-    图片预识别, user, agent_steps."""
+    图片预识别（document_id, image_name, status, label, ocr_text）, 投标文档 coverage_summary, user, agent_steps."""
     return [
         _Res(one=SimpleNamespace(id="t1", project_id="p1")),
         _Res(one=SimpleNamespace(id="p1", user_id="u1")),
         _Res(many=_retro38_todos()), _Res(many=_retro38_findings()), _Res(many=[]), _Res(many=[]),
-        _Res(many=[("image_10.png", "ok", "营业执照", "")]),
+        _Res(many=[("d1", "image_10.png", "ok", "营业执照", "")]),
+        _Res(many=[]),
         _Res(one=E2E_USER),
         _Res(many=list(steps)),
     ]
