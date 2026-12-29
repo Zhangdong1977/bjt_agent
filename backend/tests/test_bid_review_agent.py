@@ -768,7 +768,7 @@ class TestTaskPromptRequirements:
 
     def test_missing_material_conclusion_must_check_bid_own_declaration(self):
         lines = review_agent_module._TASK_EXEC_REQUIREMENTS.splitlines()
-        assert len(lines) == 13 and lines[0] == "执行要求：" and lines[1] == "对上述每一个检查项，你必须："
+        assert len(lines) == 14 and lines[0] == "执行要求：" and lines[1] == "对上述每一个检查项，你必须："
         # 25 号的硬门禁（第 6 条）原样保留；新增的第 7 条在它之后
         assert lines[7].startswith("6. 判定\"未提供某证明材料图片\"前，必须先用 get_section_images 核对")
         rule7 = lines[8]
@@ -781,7 +781,13 @@ class TestTaskPromptRequirements:
         assert lines[9].startswith("8. 数值类逐项核对单位与量纲")
         assert lines[10].startswith("9. 发现即报")
         assert lines[11].startswith("10. 定级口径") and "至少定 major" in lines[11]
-        assert lines[12] == "11. 记录结果后，继续下一个检查项"
+        # 2026-12-29 生产反馈（615 页扫描标书被当成 55 页、报了一串「全篇未见」）：扫描件上的缺失类断言先核文件大小
+        rule11 = lines[12]
+        assert rule11.startswith("11. 投标文件是扫描件")
+        assert "不得按搜索结果或图片清单的条数推断文件页数" in rule11
+        assert "先识别投标文件自己的目录页" in rule11
+        assert "只能写\"无法确认（已识别 X 页 / 共 Y 页" in rule11 and "不得写\"全篇未见\"、不得定 critical" in rule11
+        assert lines[13] == "12. 记录结果后，继续下一个检查项"
 
     def test_run_review_uses_these_constants(self):
         source = inspect.getsource(BidReviewAgent.run_review)

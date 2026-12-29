@@ -31,9 +31,23 @@ logger = logging.getLogger(__name__)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 # src 允许一层成对括号：文件名带 "(1)" 后缀时旧 [^)]+ 会截断取图路径
 _IMAGE_REF_RE = IMAGE_REF_RE
+# 解析器落盘的页图文件名：page_N_img_K.jpeg / page_N_annot_K.png → N 是所在页码（在 md 链接的 src 里，以 ) 收尾）
+_PAGE_IMAGE_RE = re.compile(r"(?:^|[/\\])page_(\d+)_(?:img|annot)_\d+\.[A-Za-z0-9]+(?=\))")
 OCR_MAX_RETRIES = 3
 OCR_RETRY_BASE_DELAY_SECONDS = 1.0
 RETRYABLE_HTTP_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _virtual_section_title(lines: list[str], start_line: int, end_line: int, index: int) -> str:
+    """无标题结构文档的虚拟章节标题：能从行内页图文件名取到页码就叫「第 X~Y 页」，否则叫「段落 N」。"""
+    pages: set[int] = set()
+    for line in lines[start_line - 1:end_line]:
+        for match in _PAGE_IMAGE_RE.finditer(line):
+            pages.add(int(match.group(1)))
+    if not pages:
+        return f"段落 {index}"
+    low, high = min(pages), max(pages)
+    return f"第 {low} 页" if low == high else f"第 {low}~{high} 页"
 
 
 @dataclass
@@ -109,6 +123,9 @@ class StructureDataLoader:
 
         # Fallback for documents without markdown headings: split by blank lines
         # into virtual sections so get_section_images can still find images.
+        # 标题带页码范围（2026-12-29 生产反馈）：扫描件被切成几百个「段落 N」时，模型看不出哪一节是
+        # 第几页、也看不出文件有多大——把 615 页的标书当成 55 页、报了一串「全篇未见」。
+        # 文件名形如 page_N_img_K.jpeg / page_N_annot_K.png 的页图按 N 取范围；取不到页码仍叫「段落 N」。
         if not sections:
             lines = self.markdown_lines
             current_start = 1
@@ -119,7 +136,7 @@ class StructureDataLoader:
                     section_idx += 1
                     sections.append(SectionInfo(
                         section_id=f"s{section_idx}",
-                        title=f"段落 {section_idx}",
+                        title=_virtual_section_title(lines, current_start, i + 1, section_idx),
                         level=1,
                         start_line=current_start,
                         end_line=i + 1,
@@ -129,7 +146,7 @@ class StructureDataLoader:
                 section_idx += 1
                 sections.append(SectionInfo(
                     section_id=f"s{section_idx}",
-                    title=f"段落 {section_idx}",
+                    title=_virtual_section_title(lines, current_start, len(lines), section_idx),
                     level=1,
                     start_line=current_start,
                     end_line=len(lines),
@@ -137,6 +154,24 @@ class StructureDataLoader:
 
         self._sections = sections
         return sections
+
+    def document_facts(self) -> dict:
+        """文档概况（给 get_document_toc 的开头用）：页数（按页图文件名取最大页码，取不到为 None）、
+        图片数、去掉图片引用后的文字量。零额外 I/O——都从已加载的 markdown 里数。"""
+        image_count = 0
+        pages: set[int] = set()
+        text_chars = 0
+        for line in self.markdown_lines:
+            image_count += len(_IMAGE_REF_RE.findall(line))
+            for match in _PAGE_IMAGE_RE.finditer(line):
+                pages.add(int(match.group(1)))
+            text_chars += len(_IMAGE_REF_RE.sub("", line).strip())
+        return {
+            "pages": max(pages) if pages else None,
+            "images": image_count,
+            "text_chars": text_chars,
+            "virtual_sections": not any(_HEADING_RE.match(line) for line in self.markdown_lines),
+        }
 
     def get_section_content(self, section_id: str, include_subsections: bool = True) -> Optional[str]:
         sections = self.get_toc()
@@ -203,6 +238,22 @@ def _create_shared_loaders(
             name: StructureDataLoader(path) for name, path in docs
         }
     return result
+
+
+def _document_facts_line(facts: dict) -> str:
+    """文档概况一句话：页数、图片数、有没有文字层。拿不到页码就不写页数；既没图也没页码返回空串。"""
+    pages, images = facts.get("pages"), facts.get("images") or 0
+    scanned = images > 0 and not facts.get("text_chars")
+    parts = []
+    if pages:
+        parts.append(f"共 {pages} 页")
+    if images:
+        parts.append(f"{images} 张图片")
+    if not parts:
+        return ""
+    if scanned:
+        return "📄 扫描件（没有文字层，内容全在页面图片里，须逐页识图）：" + "、".join(parts)
+    return "📄 " + "、".join(parts)
 
 
 class DocumentTocTool(BaseTool):
@@ -275,7 +326,17 @@ class DocumentTocTool(BaseTool):
                     toc_lines.append(f"（无章节标题结构）\n")
                     continue
 
-                toc_lines.append(f"目录结构（共 {len(sections)} 个章节）：\n")
+                facts = loader.document_facts()
+                facts_line = _document_facts_line(facts)
+                if facts_line:
+                    toc_lines.append(facts_line)
+                if facts.get("virtual_sections"):
+                    toc_lines.append(
+                        f"目录结构（共 {len(sections)} 个章节；文档没有标题结构，按图片顺序切分成虚拟章节，"
+                        f"标题是该节所在的页码范围）：\n"
+                    )
+                else:
+                    toc_lines.append(f"目录结构（共 {len(sections)} 个章节）：\n")
                 for sec in sections:
                     indent = "  " * (sec.level - 1)
                     children_note = f" ({sec.children_count} 个子章节)" if sec.children_count > 0 else ""

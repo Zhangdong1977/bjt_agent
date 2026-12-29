@@ -1016,34 +1016,60 @@ async def generate_overall_report(
                 )).scalars().all()
             except Exception as e:  # noqa: BLE001 — 只是少一道页码校验
                 logger.warning(f"[OverallReport] bid page_count lookup failed: {e}")
-            # 投标文档里预识别成功且拿到了内容的图片名（状态 ok 且有标签或 OCR 文本）：图片取证门禁把
-            # 这些图也算"看过"——预识别的标签和文本已注入 get_section_images 的输出，子代理不调识图
-            # 工具也看得到（38 号复盘：被门禁标出的行，涉及的图预识别表里全有记录）。
+            # 投标文档里预识别的图片行（document_image_annotations：状态、标签、OCR 文本）。
+            # ① 预识别成功且拿到了内容的图片名（状态 ok 且有标签或 OCR 文本）：图片取证门禁把这些图也算
+            #   "看过"——预识别的标签和文本已注入 get_section_images 的输出，子代理不调识图工具也看得到
+            #   （38 号复盘：被门禁标出的行，涉及的图预识别表里全有记录）。
+            # ② 全部行的 OCR 文本长度：扫描件可读性门禁据此判断这份扫描件读不读得出来（2026-12-29）。
             # 拿不到（老任务 / 查询出错 / 预识别没跑）就是空集合，门禁只认子代理调过的识图工具。
             annotated_images: set = set()
+            annotation_rows: list = []
             try:
                 from backend.models import DocumentImageAnnotation
                 from backend.services.image_annotation import STATUS_OK
 
                 annotation_rows = (await db.execute(
                     select(
-                        DocumentImageAnnotation.image_name, DocumentImageAnnotation.status,
-                        DocumentImageAnnotation.label, DocumentImageAnnotation.ocr_text,
+                        DocumentImageAnnotation.document_id, DocumentImageAnnotation.image_name,
+                        DocumentImageAnnotation.status, DocumentImageAnnotation.label,
+                        DocumentImageAnnotation.ocr_text,
                     ).where(
                         DocumentImageAnnotation.document_id.in_(
                             select(Document.id).where(
                                 Document.project_id == task.project_id, Document.doc_type == "bid",
                             )
-                        ),
-                        DocumentImageAnnotation.status == STATUS_OK,
+                        )
                     )
                 )).all()
                 annotated_images = {
-                    name for name, _status, label, ocr in annotation_rows if name and (label or ocr)
+                    name for _doc, name, status, label, ocr in annotation_rows
+                    if name and status == STATUS_OK and (label or ocr)
                 }
             except Exception as e:  # noqa: BLE001 — 只是少一道取证认定
                 logger.warning(f"[OverallReport] image annotation lookup failed: {e}")
                 annotated_images = set()
+                annotation_rows = []
+            # 投标文档的扫描判定（coverage_summary.is_scanned / pages_total）：与上面的 OCR 文本长度一起，
+            # 汇总层据此判断「扫描件读不出来」；拿不到就不判
+            bid_coverage: dict = {}
+            try:
+                coverage_rows = (await db.execute(
+                    select(Document.id, Document.coverage_summary).where(
+                        Document.project_id == task.project_id,
+                        Document.doc_type == "bid",
+                        Document.status == "parsed",
+                    )
+                )).all()
+                bid_coverage = {str(doc_id): coverage for doc_id, coverage in coverage_rows}
+            except Exception as e:  # noqa: BLE001 — 只是少一道可读性判断
+                logger.warning(f"[OverallReport] bid coverage lookup failed: {e}")
+            bid_scan_facts = None
+            try:
+                from backend.services.review_consolidation.scan_gate import scan_facts_from_annotations
+
+                bid_scan_facts = scan_facts_from_annotations(annotation_rows, bid_coverage)
+            except Exception as e:  # noqa: BLE001 — 只是少一道门禁
+                logger.warning(f"[OverallReport] scan facts failed: {e}")
             owner_id = str(project.user_id) if project else ""
             user = None
             if owner_id:
@@ -1082,6 +1108,7 @@ async def generate_overall_report(
                 page_limit=page_limit_from_counts(bid_page_counts),
                 tool_calls_by_rule=collect_tool_calls(agent_steps, todos),
                 annotated_images=annotated_images,
+                bid_scan_facts=bid_scan_facts,
                 llm_client=llm_client,
                 meter_usage=meter_usage,
                 reuse_lookup=_reuse_lookup,

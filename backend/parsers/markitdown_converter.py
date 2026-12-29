@@ -857,6 +857,8 @@ class MarkitdownConverter:
         flipped_pages: set[int] = set()
         flipped_instances = 0
         merged_pages = 0
+        # 整页渲染的页（MRC 合成扫描页 / 旋转扫描页），按原因计数
+        rendered_pages: dict[str, int] = {}
         annot_extractor = PdfAnnotExtractor()
 
         doc = fitz.open(str(file_path))
@@ -889,6 +891,10 @@ class MarkitdownConverter:
                     flipped_instances += image_stats.flipped
                 if image_stats.merged:
                     merged_pages += 1
+                if image_stats.composite:
+                    rendered_pages[image_stats.composite_reason or "composite"] = (
+                        rendered_pages.get(image_stats.composite_reason or "composite", 0) + 1
+                    )
             except Exception as e:
                 logger.warning(f"Failed to get images from page {page_num + 1}: {e}")
 
@@ -918,6 +924,14 @@ class MarkitdownConverter:
                 f"PDF image orientation corrected: {file_path.name}, "
                 f"{len(flipped_pages)} pages, {flipped_instances} flipped instances"
                 + (f", tiled slices merged on {merged_pages} pages" if merged_pages else "")
+            )
+        composite_summary: Optional[dict] = None
+        if rendered_pages:
+            composite_summary = {"rendered_pages": sum(rendered_pages.values()), **rendered_pages}
+            logger.info(
+                f"PDF composite pages rendered: {file_path.name}, "
+                + ", ".join(f"{count} {reason}" for reason, count in sorted(rendered_pages.items()))
+                + f" of {total_pages} pages"
             )
 
         markdown_content = "\n\n".join(page_parts)
@@ -959,7 +973,10 @@ class MarkitdownConverter:
             images=all_images,
             page_count=total_pages,
             scan_detection=scan_detection,
-            parse_quality={"pdf_annots": annot_summary},
+            parse_quality={
+                "pdf_annots": annot_summary,
+                **({"pdf_composite": composite_summary} if composite_summary else {}),
+            },
             pdf_annots={
                 "summary": annot_summary,
                 "items": annot_records(annot_extractor.items),
@@ -1038,6 +1055,21 @@ _PDF_MERGE_JPEG_QUALITY = 90
 # 普通实例的 c 常常是 -0.0，判定轴对齐必须用容差而不是看符号
 _PDF_AXIS_TOLERANCE = 1e-6
 
+# 合成扫描页整页渲染（2026-12-29 生产反馈：615 页扫描标书被判「缺目录 / 缺响应书」等 10 条 critical）。
+# HP 一体机扫描 + Acrobat「优化扫描页面」产出的 MRC 压缩 PDF：每页两层——背景层 JPEG（只剩红章、
+# 文字几乎不可见）+ 前景层 JPEG 挂 JBIG2 ImageMask 模板（黑底白字，靠 /Mask 只画文字像素），页面再
+# /Rotate 270。两层的绘制矩阵都是「轴对齐、正行列式」，上面的方向纠正不管；extract_image 原样落盘后，
+# 预识别 OCR 对背景层只出碎片、对前景层一个字都出不来——整本标书对审查全盲。
+# 口径：只有「原始位图不能代表页面显示」的页才整页按显示方向渲染成一张图，其余页一律走原路径：
+# - 合成页：≥2 个实例各覆盖页面 ≥ _PDF_COMPOSITE_MIN_COVER、彼此叠放 ≥ _PDF_COMPOSITE_MIN_OVERLAP、
+#   其中至少一个挂 Mask / SMask / ImageMask；
+# - 旋转扫描页：/Rotate 非 0、页面没有文字层、有覆盖页面 ≥ _PDF_ROTATED_SCAN_MIN_COVER 的图
+#   （原样抽出来是横躺 / 倒置的，OCR 同样认不出）。
+_PDF_COMPOSITE_MIN_COVER = 0.5
+_PDF_COMPOSITE_MIN_OVERLAP = 0.5
+_PDF_ROTATED_SCAN_MIN_COVER = 0.8
+_PDF_STENCIL_MASK_KEYS = ("Mask", "SMask", "ImageMask")
+
 
 def _pdf_merge_tiled_slices_enabled() -> bool:
     """应急开关：``PDF_MERGE_TILED_SLICES`` 取 0/false/no/off 时只纠正方向、不合并切片（默认开）。"""
@@ -1049,13 +1081,25 @@ def _pdf_merge_tiled_slices_enabled() -> bool:
     )
 
 
+def _pdf_render_composite_enabled() -> bool:
+    """应急开关：``PDF_RENDER_COMPOSITE_PAGES`` 取 0/false/no/off 时合成页 / 旋转扫描页仍原样抽图层（默认开）。"""
+    return os.environ.get("PDF_RENDER_COMPOSITE_PAGES", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 @dataclass
 class _PdfPageImageStats:
-    """一页图片抽取的统计：显示实例数（合并也不变）、被纠正方向的实例数、是否合并。"""
+    """一页图片抽取的统计：显示实例数（合并也不变）、被纠正方向的实例数、是否合并、是否整页渲染。"""
 
     instance_count: int = 0
     flipped: int = 0
     merged: bool = False
+    composite: bool = False
+    composite_reason: str = ""     # composite（MRC 合成扫描页）/ rotated_scan（旋转扫描页）
 
 
 def _pdf_instance_kind(transform) -> str:
@@ -1186,6 +1230,81 @@ def _pdf_legacy_page_images(page, doc, page_number: int) -> tuple[list[tuple[str
     return items, _PdfPageImageStats(instance_count=len(page_images))
 
 
+def _pdf_image_has_stencil_mask(doc, xref) -> bool:
+    """该内嵌位图是否带模板 / 遮罩（Mask、SMask、ImageMask）——挂着这些键的图是叠在别的图上画的图层。"""
+    try:
+        keys = doc.xref_get_keys(xref)
+    except Exception:  # noqa: BLE001 — 读不到键按没有处理
+        return False
+    return any(key in keys for key in _PDF_STENCIL_MASK_KEYS)
+
+
+def _pdf_covered_layers(infos: list, page_rect, min_cover: float) -> list:
+    """覆盖页面面积 ≥ ``min_cover`` 的实例，返回 ``[(info, 与页面的交叠矩形 fitz.Rect), …]``。"""
+    import fitz
+
+    area = abs(page_rect.width * page_rect.height)
+    layers = []
+    for info in infos:
+        box = fitz.Rect(info["bbox"]) & page_rect
+        if area > 0 and not box.is_empty and (box.width * box.height) / area >= min_cover:
+            layers.append((info, box))
+    return layers
+
+
+def _pdf_boxes_stacked(boxes: list) -> bool:
+    """任意两块矩形的交叠面积 ≥ 较小者的 ``_PDF_COMPOSITE_MIN_OVERLAP``：图层是叠着画的，不是并排的。"""
+    for i, first in enumerate(boxes):
+        for second in boxes[i + 1:]:
+            smaller = min(first.width * first.height, second.width * second.height)
+            overlap = (first & second).width * (first & second).height
+            if smaller > 0 and overlap >= _PDF_COMPOSITE_MIN_OVERLAP * smaller:
+                return True
+    return False
+
+
+def _pdf_composite_render_reason(infos: list, doc, page) -> Optional[str]:
+    """这一页的原始位图能不能代表页面的显示；不能时返回原因（``composite`` / ``rotated_scan``），否则 None。
+
+    只看版式与 XObject 的键，不解码位图。判定出任何异常都按「能代表」处理（走原路径）。
+    """
+    if not infos:
+        return None
+    page_rect = _pdf_page_unrotated_rect(page)
+    layers = _pdf_covered_layers(infos, page_rect, _PDF_COMPOSITE_MIN_COVER)
+    if len(layers) >= 2:
+        masked = any(_pdf_image_has_stencil_mask(doc, info.get("xref") or 0) for info, _box in layers)
+        if masked and _pdf_boxes_stacked([box for _info, box in layers]):
+            return "composite"
+    if page.rotation and not page.get_text().strip():
+        if _pdf_covered_layers(infos, page_rect, _PDF_ROTATED_SCAN_MIN_COVER):
+            return "rotated_scan"
+    return None
+
+
+def _pdf_render_composite_page(page, doc, infos: list, page_number: int):
+    """整页按显示方向渲染成一张图（含 /Rotate 与图层合成），分辨率不低于最高那层的原始分辨率。"""
+    stats = _PdfPageImageStats(instance_count=len(infos), composite=True)
+    widths = [info["bbox"][2] - info["bbox"][0] for info in infos]
+    zoom = _pdf_clamp_zoom(
+        max(info["width"] / width for info, width in zip(infos, widths) if width > 0),
+        1.0,
+        _PDF_MERGE_MAX_ZOOM,
+    )
+    rect = _pdf_page_unrotated_rect(page)
+    long_side = max(rect.width, rect.height) * zoom
+    if long_side > _PDF_MERGE_RENDER_MAX_LONG_SIDE:
+        zoom *= _PDF_MERGE_RENDER_MAX_LONG_SIDE / long_side
+    # 各层都是 JPEG 时也存 JPEG：扫描页存 PNG 体积翻好几倍、动辄超 10MB 上限
+    image_format = "jpg" if _pdf_sources_are_jpeg(doc, infos) else "png"
+    data = _pdf_render_page_region(page, rect, zoom, image_format)
+    if len(data) > _PDF_IMAGE_MAX_BYTES and image_format == "png":
+        image_format, data = "jpg", _pdf_render_page_region(page, rect, zoom, "jpg")
+    if len(data) > _PDF_IMAGE_MAX_BYTES:
+        raise ValueError(f"rendered page is too large ({len(data)} bytes)")
+    return [(f"page_{page_number}_img_1.{image_format}", data)], stats
+
+
 def _pdf_display_oriented_items(page, doc, infos: list, union, page_number: int):
     """新路径：按显示实例逐个落盘；``union`` 非 None 时整页切片合并渲染成一张。"""
     items: list[tuple[str, bytes]] = []
@@ -1278,6 +1397,7 @@ def _display_oriented_page_images(page, doc, page_number: int) -> tuple[list[tup
     """抽出一页的图片，按显示方向返回 ``[(filename, bytes), ...]`` 与统计。
 
     普通页（全部实例轴对齐、正行列式）走 ``_pdf_legacy_page_images``，输出与改动前逐字节一致；
+    原始位图不能代表页面显示的页（MRC 合成扫描页、旋转扫描页）整页渲染成一张；
     含翻转 / 旋转实例的页走 ``_pdf_display_oriented_items``，其中版式是「整页切横条」的把切片
     合并成一张。判定或新路径出任何异常都退回原行为并告警，解析本身不能失败。
     """
@@ -1288,6 +1408,24 @@ def _display_oriented_page_images(page, doc, page_number: int) -> tuple[list[tup
         logger.warning(f"Failed to inspect image placement on page {page_number}: {e}")
 
     if infos is not None:
+        # 原始位图不能代表页面显示的页（MRC 合成扫描页 / 旋转扫描页）：整页渲染，不抽图层
+        if _pdf_render_composite_enabled():
+            try:
+                reason = _pdf_composite_render_reason(infos, doc, page)
+            except Exception as e:
+                reason = None
+                logger.warning(f"Failed to check composite layers on page {page_number}: {e}")
+            if reason:
+                try:
+                    items, stats = _pdf_render_composite_page(page, doc, infos, page_number)
+                    stats.composite_reason = reason
+                    return items, stats
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to render composite page {page_number} ({reason}), "
+                        f"falling back to raw extraction: {e}"
+                    )
+
         needs_display_path = any(_pdf_instance_kind(info["transform"]) != "plain" for info in infos)
         union = None
         # 只在本就要纠正方向的页上合并：没有翻转 / 旋转实例的普通页即使版式像切片也走原路径，
