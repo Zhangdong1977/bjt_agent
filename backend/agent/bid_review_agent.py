@@ -6,6 +6,7 @@ and identifying non-compliant items.
 
 import asyncio
 import json
+import logging
 import re
 from pathlib import Path
 from datetime import datetime, timezone
@@ -24,6 +25,18 @@ from mini_agent.tools.file_tools import WriteTool, ReadTool
 
 from backend.config import get_settings
 from backend.utils.time_utils import ensure_utc_aware, utc_now
+from backend.utils.review_report_md import (
+    OBSERVATION_CHECK_ITEM,
+    OBSERVATION_MAX_ITEMS,
+    OBSERVATION_SECTION_TITLE,
+    extract_field as _extract_md_field,
+    extract_observation_section,
+    parse_observation_items,
+    parse_page_number,
+    parse_section_severity,
+    split_check_item_sections,
+    strip_observation_section,
+)
 from backend.agent.tools.doc_search import DocSearchTool
 from backend.agent.tools.rag_search import RAGSearchTool
 from backend.agent.tools.comparator import ComparatorTool
@@ -35,9 +48,48 @@ from backend.agent.tools.structure_tools import (
     StructureDataLoader,
 )
 from backend.agent.tools import MergeDeciderTool
-from backend.agent.prompt import SYSTEM_PROMPT_WITH_RULE
+from backend.agent.prompt import SYSTEM_PROMPT_WITH_RULE, build_system_prompt_with_rule
+from backend.parsers.pdf_annot_appearances import describe_for_inventory
+from backend.services.usage_context import seal_required_for_rule_doc
 
 settings = get_settings()
+
+# 模块级 logger：向 root 传播、**进节点主日志**（node*_review_*.log）。子代理实例的
+# self._logger 是 `sub_agent.<todo_id>`，logging_config 里对它 propagate=False、只写
+# per-todo 的 sub_agent_*.log——所以原有的超时 logger.error 在节点日志里一条都搜不到
+# （复盘 §7.3：usage 表 14 条 timeout、节点日志 0 条）。需要进节点日志的告警走这个 logger。
+_observability_logger = logging.getLogger(__name__)
+
+# 任务提示词里的「执行要求」（run_review 的 task；单独成常量是为了能对提示词做单测）
+_TASK_EXEC_REQUIREMENTS = """执行要求：
+对上述每一个检查项，你必须：
+1. 调用 search_tender_doc(文档类型="tender", query="关键词") 查找招标书中的要求
+2. 调用 search_tender_doc(文档类型="bid", query="关键词") 查找投标书中所有对应位置
+3. 如需精确判断，调用 compare_bid(requirement=..., bid_content=...) 进行深入比对
+4. 如搜索结果含 image_refs，优先使用 understand_image 分析图片；understand_image 失败时再用 get_image_ocr
+5. 如果 get_section_images 返回"无图片"，不要立即判定为无图片。改用 search_tender_doc(query="相关关键词") 搜索，结果可能包含 image_refs
+6. 判定"未提供某证明材料图片"前，必须先用 get_section_images 核对该材料所在章节的完整图片清单（关键词搜索只覆盖命中行附近，多张扫描件常连排在同一超长行，搜索结果可能只展示部分图片）；章节内仍有未识别图片时，该材料只能判定"无法确认（另有 N 张图片未识别）"，不得判定"未提供"，禁止以"未识别的均为报表正文"等推测替代核对
+7. 判定投标文件"未提供/缺失"某材料、印章或签字之前，先在投标文件中检索该材料自身有无声明或递交方式说明（如"XX 另册单独递交""开标时现场提供""原件备查"）。声明不能替代招标文件要求随投标文件提交的材料，但结论必须如实写成"材料未随投标文件附上（投标文件声明为 XX 方式递交）"，并按招标文件对递交方式的要求定级：招标文件允许另行递交/现场递交的，不高于 minor；招标文件要求随附而未附的，按缺失判定
+8. 数值类逐项核对单位与量纲：金额、比例、期限、数量必须带单位，且与招标文件要求同一口径——"8" 与 "8%"、"万元" 与 "元"、"日历天" 与 "工作日" 不是同一个值。缺单位或单位错误、与招标文件要求不一致、同一数值在投标文件多处不一致的，必须作为不符合项报出，不得以"数值相同""应为笔误""格式问题"略过
+9. 发现即报：审查过程中注意到的、属于本规则检查范围的可疑之处，必须作为不符合项写入报告并写明依据（哪怕问题看起来很小、或者你判断大概率是笔误）；拿不准的，在不符合项说明里如实写出疑问点并标注"待确认"，由人工判断——漏报的代价远大于多报
+10. 定级口径：关键数值缺单位或单位错误、投标文件内多处不一致的，至少定 major；报价、保证金、工期、质保期、担保等实质内容与招标文件要求不符、可能导致否决的，定 critical
+11. 记录结果后，继续下一个检查项"""
+
+# 其他观察明细的「招标书要求」栏文字（这类明细不对应任何规则项）
+_OBSERVATION_BASIS = "其他观察（非本规则范围）：审查中顺带注意到，未按本规则判定，仅供参考"
+
+# 任务提示词里「其他观察」小节的写法（单独成常量是为了能对提示词做单测）
+_OBSERVATION_SECTION_RULE = f"""所有检查项写完之后，如果审查过程中还注意到了**不属于本规则检查范围**、但值得投标人留意的问题，在报告末尾另起一个小节 `{OBSERVATION_SECTION_TITLE}`（没有就不写这一节）：
+- 只写不属于本规则范围的问题：别的规则管的数值不一致、错别字与语句不通、疑似重复或模板残留的内容等。属于本规则检查范围的必须写进对应检查项的不符合项说明，不能放到这里
+- 签字、盖章、公章类的问题不属于其他观察（由 E001 专项检查），不要写
+- 每条一行，写清位置、现象、建议，例如：`1. 位置：投标函附录第 6 行；现象：履约担保金额写作「8」，未注明单位，疑似缺百分号；建议：核对招标文件 7.3.1 的比例要求`
+- 这一小节只作提示，不计入本规则检查项的结论；每条 1～2 句，最多 {OBSERVATION_MAX_ITEMS} 条，没有值得提示的就整节省略"""
+
+# 报告格式说明里关于 `### 严重程度` 的写法（单独成常量是为了能对提示词做单测）
+_SEVERITY_FIELD_RULE = (
+    "`### 严重程度`（有不符合项时写 critical/major/minor 三者之一；没有不符合项时只写「无」，"
+    "不要写「不适用 critical/major/minor」之类的说明）"
+)
 
 # Module-level LLM concurrency semaphore: shared across all BidReviewAgent instances
 # within the same process (Celery worker). Limits concurrent LLM API calls to
@@ -80,9 +132,11 @@ class BidReviewAgent(BaseAgent):
         cancel_event: Optional[asyncio.Event] = None,
         heartbeat_timeout: int = 60,
         heartbeat_session_factory=None,
+        task_has_e001: bool = True,
         *,
         tender_doc_path: str | None = None,
         bid_doc_path: str | None = None,
+        prechecks: list[dict] | None = None,
     ):
         """Initialize the bid review agent (synchronous part).
 
@@ -124,6 +178,10 @@ class BidReviewAgent(BaseAgent):
         self.bid_docs = bid_docs
         self.user_id = user_id
         self.rule_doc_path = rule_doc_path
+        self.task_has_e001 = task_has_e001
+        # 代码预检线索（services/review_prechecks.build_prechecks 里与本规则相关的那一部分）：
+        # 程序在审查前扫描招标 / 投标文件得到的定位线索，写进任务提示词让子代理逐条核实
+        self.prechecks = list(prechecks or [])
         self.event_callback = event_callback
         self._logger = logger
         self.heartbeat_timeout = heartbeat_timeout
@@ -393,30 +451,104 @@ class BidReviewAgent(BaseAgent):
             # 生产实测：deepseek-v4-flash 偶发单次调用卡死 180s，原实现直接放弃，已积累的
             # 数十步核实成果全丢。此处对 TimeoutError 重试 N 次，每次全新调用（新 timeout 窗口）。
             # 只对 TimeoutError 重试；其他异常（429/网络错误等）由内层 async_retry 处理，不在此重试。
-            from backend.services.llm_rate_limiter import acquire_llm_rate_limit
+            from backend.services.llm_rate_limiter import (
+                LLMRateLimitError,
+                acquire_llm_rate_limit,
+                estimate_tokens_from_messages,
+            )
             timeout_max_retries = settings.llm_timeout_max_retries
             timeout_retry_delay = settings.llm_timeout_retry_delay
             llm_call_timeout = settings.llm_call_timeout
+            rate_limit_wait_timeout = settings.llm_rate_limit_wait_timeout
+            # 集群级 TPM 令牌桶按本次请求的估算 token 数扣减（doc 33 号 4.2.1）；
+            # messages 在本次重试循环内不变，估算一次即可。
+            estimated_tokens = estimate_tokens_from_messages(messages, tools)
 
             response = None
             for timeout_attempt in range(timeout_max_retries + 1):
                 try:
-                    # Distributed rate limit across all worker processes
-                    async with acquire_llm_rate_limit():
+                    # Distributed rate limit across all worker processes (FIFO fair queue;
+                    # respects cancel_event and refreshes DB heartbeat while waiting).
+                    async with acquire_llm_rate_limit(
+                        timeout=rate_limit_wait_timeout,
+                        estimated_tokens=estimated_tokens,
+                        cancel_event=agent_ref.cancel_event,
+                        on_wait_tick=agent_ref._update_heartbeat,
+                    ):
                         async with _get_llm_semaphore():
                             async with asyncio.timeout(llm_call_timeout):
                                 response = await original_generate(*args, **kwargs)
                     break  # 成功则跳出重试循环
+                except LLMRateLimitError as e:
+                    latency_ms = int((time.perf_counter() - call_start) * 1000)
+                    logger.error(
+                        f"[LLM Interaction #{call_index}] TPM RATE LIMIT WAIT EXHAUSTED "
+                        f"after {latency_ms}ms: {e}"
+                    )
+                    _observability_logger.warning(
+                        "[LLM-RATE-LIMIT] task_id=%s todo_id=%s rule=%s estimated_tokens=%d "
+                        "wait_timeout=%ss call_index=%s: %s",
+                        getattr(agent_ref, "_task_id", None),
+                        agent_ref._sub_agent_todo_id(),
+                        getattr(agent_ref, "_rule_doc_name", None),
+                        estimated_tokens,
+                        rate_limit_wait_timeout,
+                        call_index,
+                        e,
+                    )
+                    try:
+                        from backend.services.usage_recorder import record_llm_usage
+                        record_llm_usage(
+                            latency_ms=latency_ms,
+                            status="error",
+                            error_code="tpm_rate_limit",
+                            error_message=str(e),
+                        )
+                    except Exception:
+                        pass
+                    agent_ref._interactions_log.append({
+                        "call_index": call_index,
+                        "timestamp": call_timestamp,
+                        "latency_ms": latency_ms,
+                        "status": "error",
+                        "error": str(e),
+                        "request": agent_ref._build_request_summary(messages, tools),
+                    })
+                    raise
                 except TimeoutError:
                     logger.error(
                         f"[LLM Interaction #{call_index}] TIMEOUT after {llm_call_timeout}s "
                         f"(attempt {timeout_attempt + 1}/{timeout_max_retries + 1})"
                     )
-                    # 用量记录：timeout（失败可见但不计费）
+                    # 上面那行走的是子代理 logger（sub_agent.<todo>，propagate=False），只进
+                    # per-todo 文件、进不了节点主日志。再用模块级 logger 打一行，带 task_id /
+                    # todo_id / 规则，让它在节点日志里可搜（复盘 §7.3）。todo_id 从子代理
+                    # logger 的名字反推——executor 没有把它传给 agent。
+                    _observability_logger.warning(
+                        "[LLM-TIMEOUT] task_id=%s todo_id=%s rule=%s attempt=%d/%d timeout=%ss "
+                        "will_retry=%s call_index=%s",
+                        getattr(agent_ref, "_task_id", None),
+                        agent_ref._sub_agent_todo_id(),
+                        getattr(agent_ref, "_rule_doc_name", None),
+                        timeout_attempt + 1,
+                        timeout_max_retries + 1,
+                        llm_call_timeout,
+                        timeout_attempt < timeout_max_retries,
+                        call_index,
+                    )
+                    # 用量记录：timeout（失败可见但不计费）。重试序号进 raw_usage（零迁移），
+                    # 巡检据此算「靠重试救回来」的比例。
                     try:
                         from backend.services.usage_recorder import record_llm_usage
-                        record_llm_usage(latency_ms=llm_call_timeout * 1000, status="timeout",
-                                         error_message=f"asyncio.timeout exceeded {llm_call_timeout}s")
+                        record_llm_usage(
+                            latency_ms=llm_call_timeout * 1000, status="timeout",
+                            error_message=f"asyncio.timeout exceeded {llm_call_timeout}s",
+                            extra_raw_usage={
+                                "_retry_attempt": timeout_attempt + 1,
+                                "_retry_max": timeout_max_retries + 1,
+                                "_retry_kind": "timeout",
+                            },
+                        )
                     except Exception:
                         pass
                     agent_ref._interactions_log.append({
@@ -508,10 +640,14 @@ class BidReviewAgent(BaseAgent):
             # Write metrics to Redis for perf_monitor.py to read
             agent_ref._write_llm_metrics(call_index, latency_ms, response)
 
-            # 用量记录：success（含 token + 预估费用）
+            # 用量记录：success（含 token + 预估费用）。timeout_retries_before = 这次成功之前重试了几次
+            # （0 = 一次成功）；它让「重试救回了多少次调用」可以在 usage 表里直接统计。
             try:
                 from backend.services.usage_recorder import record_llm_usage
-                record_llm_usage(response=response, latency_ms=latency_ms, status="success")
+                record_llm_usage(
+                    response=response, latency_ms=latency_ms, status="success",
+                    extra_raw_usage={"_timeout_retries_before": timeout_attempt} if timeout_attempt else None,
+                )
             except Exception:
                 pass
 
@@ -777,6 +913,18 @@ class BidReviewAgent(BaseAgent):
                 logger.debug(f"[BidReviewAgent._send_event] Successfully sent event type={event_type}")
             except Exception as e:
                 logger.error(f"[BidReviewAgent._send_event] Failed to send event: {e}")
+
+    def _sub_agent_todo_id(self) -> str | None:
+        """子代理 logger 名为 ``sub_agent.<todo_id>``，据此反推 todo_id；取不到返回 None。
+
+        仅供节点主日志里的告警行使用。绝不抛出：调用点在 LLM 超时处理路径上。
+        """
+        try:
+            name = str(getattr(self._logger, "name", "") or "")
+            prefix = "sub_agent."
+            return name[len(prefix):] if name.startswith(prefix) and len(name) > len(prefix) else None
+        except Exception:
+            return None
 
     async def _update_heartbeat(self) -> None:
         """Update last_heartbeat in DB to signal agent is still alive.
@@ -1225,11 +1373,11 @@ class BidReviewAgent(BaseAgent):
         tender_names = [name for name, _ in self.tender_docs]
         bid_names = [name for name, _ in self.bid_docs]
         inventory_parts.append(f"招标文件（共 {len(tender_names)} 份）：")
-        for i, name in enumerate(tender_names, 1):
-            inventory_parts.append(f"  {i}. {name}")
+        for i, (name, path) in enumerate(self.tender_docs, 1):
+            inventory_parts.append(f"  {i}. {name}{describe_for_inventory(name, path)}")
         inventory_parts.append(f"投标文件（共 {len(bid_names)} 份）：")
-        for i, name in enumerate(bid_names, 1):
-            inventory_parts.append(f"  {i}. {name}")
+        for i, (name, path) in enumerate(self.bid_docs, 1):
+            inventory_parts.append(f"  {i}. {name}{describe_for_inventory(name, path)}")
         doc_inventory = "\n".join(inventory_parts)
 
         image_dir_parts = []
@@ -1245,11 +1393,13 @@ class BidReviewAgent(BaseAgent):
         if experience_skills:
             experience_guidance = self._render_experience_guidance(experience_skills)
 
-        return SYSTEM_PROMPT_WITH_RULE.format(
+        return build_system_prompt_with_rule(
             rule_doc_content=rule_doc_content,
             doc_inventory=doc_inventory,
             image_directory_map=image_directory_map,
             experience_guidance=experience_guidance,
+            seal_enabled=seal_required_for_rule_doc(self.rule_doc_path),
+            task_has_e001=self.task_has_e001,
         )
 
     def _render_experience_guidance(self, skills: list[dict]) -> str:
@@ -1368,6 +1518,20 @@ class BidReviewAgent(BaseAgent):
             tender_inventory = _fmt_doc_inventory(self.tender_docs)
             bid_inventory = _fmt_doc_inventory(self.bid_docs)
 
+            # 代码预检线索：程序扫描出来的定位线索（否决条款候选、缺单位的数值、勾稽不平的财务表……），
+            # 让子代理逐条核实，而不是靠自己想关键词去搜（2026-12-05 用户反馈：招标文件 4.3.6 的
+            # 分包书面说明要求，A009 用了 14 种关键词都没搜到）
+            precheck_section = ""
+            if self.prechecks:
+                try:
+                    from backend.services.review_prechecks import prechecks_for_rule, render_precheck_section
+                    # 只带投给本规则大类的线索（各子代理拿到的是全量）
+                    mine = prechecks_for_rule(self.prechecks, self.rule_doc_path)
+                    precheck_section = render_precheck_section(mine)
+                except Exception as e:  # noqa: BLE001 — 预检渲染失败只是少一段提示
+                    logger.warning(f"[BidReviewAgent.run_review] render precheck section failed: {e}")
+                    precheck_section = ""
+
             task = f"""请执行投标文件审查任务。
 
 文档信息：
@@ -1380,27 +1544,22 @@ class BidReviewAgent(BaseAgent):
 共有 {total_items} 个检查项：
 {check_list_str}
 
-执行要求：
-对上述每一个检查项，你必须：
-1. 调用 search_tender_doc(文档类型="tender", query="关键词") 查找招标书中的要求
-2. 调用 search_tender_doc(文档类型="bid", query="关键词") 查找投标书中所有对应位置
-3. 如需精确判断，调用 compare_bid(requirement=..., bid_content=...) 进行深入比对
-4. 如搜索结果含 image_refs，优先使用 understand_image 分析图片；understand_image 失败时再用 get_image_ocr
-5. 如果 get_section_images 返回"无图片"，不要立即判定为无图片。改用 search_tender_doc(query="相关关键词") 搜索，结果可能包含 image_refs
-6. 记录结果后，继续下一个检查项
+{precheck_section}{_TASK_EXEC_REQUIREMENTS}
 
 所有 {total_items} 个检查项完成后，调用 write_file 将完整结果写入 {output_md_path}。
 
-写入时每个检查项使用固定小节结构：`## 检查项N: 名称`，内含 `### 规则项`、`### 招标书要求`、`### 投标文件内容`、`### 不符合项说明`、`### 严重程度`（critical/major/minor）；对每个不符合项还必须追加两个小节：
+写入时每个检查项使用固定小节结构：`## 检查项N: 名称`，内含 `### 规则项`、`### 招标书要求`、`### 投标文件内容`、`### 不符合项说明`、{_SEVERITY_FIELD_RULE}；对每个不符合项还必须追加两个小节：
 - `### 页码`：该问题在投标文件中的页码（纯数字；正文引用格式如"第 X 页"时填 X；确实无法定位时填"未知"）
 - `### 整改建议`：一句话可执行的修改建议（如"在投标函落款处补盖投标人公章"）
+
+{_OBSERVATION_SECTION_RULE}
 
 ⚠️ 重要约束：
 - 禁止使用 read_file 读取招标书或投标书（必须使用 search_tender_doc）
 - 禁止在一次工具调用中尝试完成多个检查项
 - 必须逐项检查，每个检查项至少调用 search_tender_doc 两次
 - 必须使用 write_file 写入最终结果
-- 图片分析优先使用 understand_image（VLM 视觉理解），understand_image 失败时再用 get_image_ocr
+- 图片分析优先使用 understand_image，understand_image 失败时再用 get_image_ocr
 - understand_image 的 prompt 中禁止使用"身份证""身份证号码""姓名""护照号码"等敏感词，使用"证件""证件编号""人员名称"等替代
 - 如 understand_image 报错（如 1026 敏感内容），回退使用 get_image_ocr 继续审查"""
             self.add_user_message(task)
@@ -1496,23 +1655,41 @@ class BidReviewAgent(BaseAgent):
                 logger.info(f"[BidReviewAgent.run_review] Fallback extraction returned {len(findings)} findings")
                 return findings
 
-            # Normal or max-steps: try post_process first
+            # Normal or max-steps: try post_process first.
+            # The task prompt asks the LLM to write the report to output_md_path,
+            # but it occasionally mistypes the long CJK filename (2026-11-16 prod
+            # incident: ..._A002 ....md written as ..._A02 ....md — findings were
+            # still recovered from messages, yet todo.result.report_path kept
+            # pointing at the missing intended file and the results page 404'd
+            # with「无法加载报告内容」). Adopt the actually-written sibling file
+            # when its header identifies our rule doc.
+            if not Path(output_md_path).exists():
+                recovered = self._recover_misnamed_report(output_md_path)
+                if recovered:
+                    logger.warning(
+                        f"[BidReviewAgent.run_review] Expected report missing, "
+                        f"adopting misnamed sibling: {recovered}"
+                    )
+                    output_md_path = recovered
+                    self._output_md_path = recovered  # persisted to DB as report_path
             findings = await self._post_process(output_md_path)
             logger.info(f"[BidReviewAgent.run_review] Post-processing completed, found {len(findings)} findings")
 
-            # Fallback: if post_process returned empty, try extracting from message history.
+            # Fallback: if post_process returned no substantive finding, try extracting from message history.
+            # （「其他观察」明细不算：只有观察、没有检查项明细时照旧走兜底）
             # IMPORTANT: distinguish "LLM explicitly judged all-compliant" (the LLM
             # extraction step returned a well-formed empty list) from "extraction
             # genuinely failed". In the former case we must NOT fall back to keyword
             # scanning, which fabricates false non-compliant findings from neutral
             # words that compliant verdicts routinely contain (e.g. D002's required
             # "损失分值 0 分 / 无缺失资质" output). See _extract_keyword_findings.
-            if not findings:
+            substantive = [f for f in findings if f.get("check_item_name") != OBSERVATION_CHECK_ITEM]
+            if not substantive:
                 if self._llm_extract_all_compliant:
                     logger.info("[BidReviewAgent.run_review] _post_process empty but LLM already judged all-compliant, skipping keyword fallback")
-                    return self._enrich_findings([])
+                    return self._enrich_findings(findings)
                 logger.warning("[BidReviewAgent.run_review] _post_process returned empty, trying _extract_findings_from_messages")
-                findings = self._extract_findings_from_messages()
+                findings = self._extract_findings_from_messages() + findings
                 logger.info(f"[BidReviewAgent.run_review] Fallback extraction returned {len(findings)} findings")
 
             return self._enrich_findings(findings)
@@ -1822,7 +1999,7 @@ class BidReviewAgent(BaseAgent):
                     # Override to minor for optional requirements
                     severity = "minor"
 
-        return {
+        normalized = {
             "requirement_key": item.get("requirement_key") or f"req_{counter:03d}",
             "requirement_content": requirement_content,
             "bid_content": item.get("bid_content"),
@@ -1833,6 +2010,11 @@ class BidReviewAgent(BaseAgent):
             "suggestion": item.get("suggestion"),
             "explanation": item.get("explanation", ""),
         }
+        # 透传 LLM 标注的检查项名称；仅非空时写入——_enrich_findings 用
+        # 「键不存在」判定兜底，写 None 会挡住兜底值导致检查项归位丢失。
+        if item.get("check_item_name"):
+            normalized["check_item_name"] = item.get("check_item_name")
+        return normalized
 
     def _try_parse_json(self, content: str) -> Optional[list | dict]:
         """Try to parse JSON from content string.
@@ -2145,6 +2327,51 @@ class BidReviewAgent(BaseAgent):
         logger.error(f"[BidReviewAgent] All {max_retries} LLM attempts failed")
         raise last_exception
 
+    def _recover_misnamed_report(self, expected_path: str) -> Optional[str]:
+        """Find the actually-written report when the LLM mistyped the filename.
+
+        The LLM transcribes the long CJK output path itself when calling
+        write_file and sometimes drops/duplicates a character (filename only —
+        the report body header still names the correct rule doc). Match same
+        review_{task_id}_ prefix siblings in the same workspace dir whose head
+        contains our rule stem; multiple hits → newest mtime (later write wins).
+
+        Returns the adopted path, or None when nothing matches (caller keeps
+        the intended path and falls back to message extraction as before).
+        """
+        import logging
+        logger = self._logger or logging.getLogger(__name__)
+
+        expected = Path(expected_path)
+        rule_stem = Path(self.rule_doc_path).stem
+        suffix = f"_{rule_stem}.md"
+        if not expected.name.endswith(suffix):
+            return None
+        task_prefix = expected.name[: len(expected.name) - len(suffix)] + "_"
+
+        candidates: list[tuple[float, str]] = []
+        try:
+            siblings = list(expected.parent.iterdir())
+        except OSError:
+            return None
+        for cand in siblings:
+            if cand == expected or not cand.name.startswith(task_prefix) or not cand.is_file():
+                continue
+            try:
+                head = cand.read_text(encoding="utf-8")[:300]
+            except (OSError, UnicodeDecodeError):
+                continue
+            if rule_stem in head:
+                candidates.append((cand.stat().st_mtime, str(cand)))
+        if not candidates:
+            logger.warning(
+                f"[BidReviewAgent._recover_misnamed_report] No recoverable sibling "
+                f"for missing report: {expected_path}"
+            )
+            return None
+        candidates.sort()
+        return candidates[-1][1]
+
     async def _post_process(self, md_path: str) -> list[dict]:
         """Post-process md file to extract structured findings.
 
@@ -2167,16 +2394,34 @@ class BidReviewAgent(BaseAgent):
         md_content = md_file.read_text(encoding="utf-8")
         logger.info(f"[BidReviewAgent._post_process] MD file read, size={len(md_content)} chars")
 
-        # Try rule-based parsing first
-        findings = self._parse_md_findings(md_content)
-        if findings:
+        # Try rule-based parsing first. 「其他观察」明细不算数：只有观察、没有检查项明细（合规明细也算）
+        # 说明小节写得不规范，检查项部分还得走 LLM 抽取
+        findings = self._parse_md_findings(md_content) or []
+        substantive = [f for f in findings if f.get("check_item_name") != OBSERVATION_CHECK_ITEM]
+        if substantive:
             logger.info(f"[BidReviewAgent._post_process] Rule-based parsing succeeded, found {len(findings)} findings")
             return findings
 
-        # Fallback to LLM extraction
-        logger.info(f"[BidReviewAgent._post_process] Rule-based parsing failed, falling back to LLM extraction")
-        findings = await self._llm_extract_findings(md_content)
+        # Fallback to LLM extraction. 「其他观察」小节先摘掉：它不是不符合项，不能被 LLM 抽取
+        # 或后面的关键词兜底捞成问题（观察单独解析，等级固定 minor）
+        md_for_extraction = strip_observation_section(md_content)
+        observations = parse_observation_items(extract_observation_section(md_content))[:OBSERVATION_MAX_ITEMS]
+        logger.info("[BidReviewAgent._post_process] Rule-based parsing failed, falling back to LLM extraction")
+        findings = await self._llm_extract_findings(md_for_extraction)
         logger.info(f"[BidReviewAgent._post_process] LLM extraction completed, found {len(findings)} findings")
+        for i, obs in enumerate(observations, 1):
+            findings.append({
+                "requirement_key": f"obs_{i:03d}",
+                "requirement_content": _OBSERVATION_BASIS,
+                "bid_content": obs["location"] or None,
+                "is_compliant": False,
+                "severity": "minor",
+                "location_page": parse_page_number(obs["location"]),
+                "location_line": None,
+                "suggestion": obs["suggestion"] or "请结合招标文件要求人工核对",
+                "explanation": obs["title"] if obs["detail"] == obs["title"] else f"{obs['title']}\n{obs['detail']}",
+                "check_item_name": OBSERVATION_CHECK_ITEM,
+            })
         return findings
 
     def _parse_md_findings(self, md_content: str) -> Optional[list[dict]]:
@@ -2194,39 +2439,23 @@ class BidReviewAgent(BaseAgent):
         findings = []
         requirement_counter = 1
 
-        # Pattern to match finding sections
-        # Looking for "## 检查项{N}: {name}" headers
-        import re
-        section_pattern = r'##\s*检查项\d+:\s*(.+?)(?=\n##|\Z)'
-        sections = re.split(r'(?=##\s*检查项)', md_content)
-
-        for section in sections:
-            if not section.strip():
-                continue
-
-            # Extract section name
-            header_match = re.match(r'##\s*检查项\d+:\s*(.+)', section)
-            if not header_match:
-                continue
-            check_item_name = header_match.group(1).strip()
-
+        # 小节切分 / 字段提取 / 页码解析都在 utils/review_report_md.py（与汇总层共用）
+        for section in split_check_item_sections(md_content):
             # Extract fields from section
-            rule_desc = self._extract_field(section, '规则项')
-            tender_req = self._extract_field(section, '招标书要求')
-            bid_content = self._extract_field(section, '投标文件内容')
-            explanation = self._extract_field(section, '不符合项说明')
-            severity = self._extract_severity_from_section(section)
+            rule_desc = self._extract_field(section.text, '规则项')
+            tender_req = self._extract_field(section.text, '招标书要求')
+            bid_content = self._extract_field(section.text, '投标文件内容')
+            explanation = self._extract_field(section.text, '不符合项说明')
+            severity = self._extract_severity_from_section(section.text)
             # Optional sections introduced for finding anchoring; absent in
             # legacy reports → stay None (fields are nullable).
-            page_text = self._extract_field(section, '页码')
+            # 页码取"第一个有页码的行的首个页码"。旧实现取页码段第一个数字，而报告
+            # 常写 `- 不符合项1：12`，取到的是条目序号 1（未知页码也被存成数字）。
+            page_text = self._extract_field(section.text, '页码')
             suggestion = self._extract_field(
-                section, '整改建议'
-            ) or self._extract_field(section, '建议')
-            location_page = None
-            if page_text:
-                page_match = re.search(r'\d+', page_text)
-                if page_match:
-                    location_page = int(page_match.group())
+                section.text, '整改建议'
+            ) or self._extract_field(section.text, '建议')
+            location_page = parse_page_number(page_text)
 
             if tender_req:
                 finding = {
@@ -2239,9 +2468,38 @@ class BidReviewAgent(BaseAgent):
                     "location_line": None,
                     "suggestion": suggestion,
                     "explanation": explanation or "",
+                    # 按输出文档「## 检查项N: 名称」头部归位检查项；此前该值被丢弃，
+                    # 全部落到 _enrich_findings 的第一个检查项兜底，总体报告按
+                    # （规则×检查项）聚合时同规则多条问题会被并成一组、只留一条摘要。
+                    "check_item_name": section.name,
                 }
                 findings.append(finding)
                 requirement_counter += 1
+
+        # 其他观察（非本规则范围）：不属于任何检查项，检查项名用固定名称。等级一律 minor——
+        # 它是提示不是本规则的判定；汇总层据此不进风险条目、不按判定表定级（见 review_consolidation.common）。
+        observations = parse_observation_items(extract_observation_section(md_content))
+        if len(observations) > OBSERVATION_MAX_ITEMS:
+            logger.info(
+                "[BidReviewAgent._parse_md_findings] %d observations found, keeping first %d",
+                len(observations), OBSERVATION_MAX_ITEMS,
+            )
+        for obs in observations[:OBSERVATION_MAX_ITEMS]:
+            explanation = obs["title"] if obs["detail"] == obs["title"] else f"{obs['title']}\n{obs['detail']}"
+            location_page = parse_page_number(obs["location"])
+            findings.append({
+                "requirement_key": f"req_{requirement_counter:03d}",
+                "requirement_content": _OBSERVATION_BASIS,
+                "bid_content": obs["location"] or None,
+                "is_compliant": False,
+                "severity": "minor",
+                "location_page": location_page,
+                "location_line": None,
+                "suggestion": obs["suggestion"] or "请结合招标文件要求人工核对",
+                "explanation": explanation,
+                "check_item_name": OBSERVATION_CHECK_ITEM,
+            })
+            requirement_counter += 1
 
         if not findings:
             return None
@@ -2258,15 +2516,13 @@ class BidReviewAgent(BaseAgent):
         Returns:
             Field value or None if not found.
         """
-        import re
-        pattern = rf'###\s*{re.escape(field_name)}\s*\n(.+?)(?=\n###|\Z)'
-        match = re.search(pattern, section, re.DOTALL)
-        if match:
-            return match.group(1).strip()
-        return None
+        return _extract_md_field(section, field_name)
 
     def _extract_severity_from_section(self, section: str) -> Optional[str]:
         """Extract severity from section.
+
+        解析在 utils/review_report_md.parse_section_severity（「无（不适用
+        critical/major/minor）」这类写法不再被当成定级）。
 
         Args:
             section: Section content.
@@ -2274,18 +2530,7 @@ class BidReviewAgent(BaseAgent):
         Returns:
             Severity string or None if not found/compliant.
         """
-        import re
-        pattern = r'###\s*严重程度\s*\n(.+?)(?=\n###|\Z)'
-        match = re.search(pattern, section, re.DOTALL)
-        if match:
-            severity_text = match.group(1).strip().lower()
-            if 'critical' in severity_text:
-                return 'critical'
-            elif 'major' in severity_text:
-                return 'major'
-            elif 'minor' in severity_text:
-                return 'minor'
-        return None
+        return parse_section_severity(section)
 
     async def _llm_extract_findings(self, md_content: str) -> list[dict]:
         """Extract findings using LLM.

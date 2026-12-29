@@ -45,10 +45,10 @@ export const useBillingStore = defineStore("billing", () => {
     if (!wallet.value?.low_balance || (!force && remindedScenes.has(scene))) return false;
     remindedScenes.add(scene);
     Modal.warning({
-      title: privateCloud.value ? "剩余次数不足提醒" : "点数余额不足提醒",
+      title: privateCloud.value ? "剩余次数不足提醒" : "积分余额不足提醒",
       content: privateCloud.value
         ? `当前 AI 剩余次数 ${Math.round(wallet.value.total_balance_points)}，请联系企业管理员扩容。`
-        : `当前可用点数 ${Math.round(wallet.value.total_balance_points)}，低于提醒阈值 ${Math.round(wallet.value.low_balance_threshold)}，建议及时充值以免影响任务结算。`,
+        : `当前可用积分 ${Math.round(wallet.value.total_balance_points)}，低于提醒阈值 ${Math.round(wallet.value.low_balance_threshold)}，建议及时充值以免影响任务结算。`,
       okText: "我知道了",
     });
     return true;

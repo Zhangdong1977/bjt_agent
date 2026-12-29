@@ -37,9 +37,15 @@ class BlindCheckTask(Base):
     celery_task_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 取消原因（迁移 052）：user / session_closed / snapshot_stale / document_switched。
+    # NULL = 历史行（本次改动之前所有取消都被记成「用户取消」），按用户原因对待。
+    # 枚举与口径见 backend/services/blind_check_cancel.py；非用户原因结算时减免。
+    cancel_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
+    # OCR 用量独立销售倍率快照（迁移 051）：NULL=结算不拆分（OCR 成本跟随功能倍率）
+    ocr_billing_multiplier: Mapped[float | None] = mapped_column(Numeric(10, 4), nullable=True)
     billing_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False, index=True
     )

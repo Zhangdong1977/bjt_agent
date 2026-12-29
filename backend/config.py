@@ -89,6 +89,11 @@ class Settings(BaseSettings):
     # 自动追问轮数上限：是否追问、问几轮由 AI 判断（返回空=结束），程序只封顶
     # （2026-09-11 反馈⑱）。manual「再次检查」不占此配额。env: BID_WIZARD_FOLLOWUP_MAX_ROUNDS
     bid_wizard_followup_max_rounds: int = 5
+    # 未充值用户免费试用（2026-11-29 用户决策，services/bid_wizard_free_trial.py）：可用余额 ≤ 0 的
+    # 用户每个自然日（北京时间）可免费跑的「解读 / 问卷 / 追问」同步微任务次数；有余额的用户不受
+    # 此限、照常计费。生成大纲及之后仍须点数。设为 0 = 关闭免费试用（零余额用户回到一律 402）。
+    # env: BID_WIZARD_FREE_TRIAL_DAILY_LIMIT
+    bid_wizard_free_trial_daily_limit: int = 5
 
     # outbox 自愈清扫器（本地联调拓扑专用，默认关闭）：共享预发布 PG 时，预发布旧版
     # beat 每 10s 扫共享 outbox 表，遇到它不认识的 kind（如 bid_wizard_*）会 KeyError
@@ -124,6 +129,34 @@ class Settings(BaseSettings):
     baidu_ocr_api_key: str = ""  # env: BAIDU_OCR_API_KEY
     baidu_ocr_secret_key: str = ""  # env: BAIDU_OCR_SECRET_KEY
     baidu_ocr_endpoint: str = "https://aip.baidubce.com/rest/2.0/ocr/v1/accurate_basic"
+
+    # 百度云印章识别（rest/2.0/ocr/v1/seal）：provider=baidu 时 understand_image
+    # 附带印章检测并合并进返回文本。开关用于计费/故障时无需发版即可关闭。
+    baidu_seal_detect_enabled: bool = True  # env: BAIDU_SEAL_DETECT_ENABLED
+    baidu_seal_endpoint: str = "https://aip.baidubce.com/rest/2.0/ocr/v1/seal"
+
+    # 印章识别节流（同一任务内同一枚印章只识别一次）：
+    #   converge（默认）  —— 任务级指纹收敛：连续 N 张图无新印章指纹后跳过
+    #                        后续印章调用（指纹 = 规范化章面文字 + 编号）；
+    #   signature_gate    —— 落款门控：仅 OCR 文本含签署/落款关键词的图片才调
+    #                        （印章调用改到 OCR 返回后串行，保逐位置语义）。
+    # 另有 UsageContext.seal_required 任务门控（仅勾选 E001 等印章相关规则的
+    # 执行流发起），与本节流模式叠加生效。
+    baidu_seal_mode: str = "converge"  # env: BAIDU_SEAL_MODE
+    baidu_seal_converge_after: int = 8  # env: BAIDU_SEAL_CONVERGE_AFTER（0=不按窗口收敛）
+    baidu_seal_max_calls_per_task: int = 30  # env: BAIDU_SEAL_MAX_CALLS_PER_TASK（0=不限）
+
+    # 图片预识别（doc 25 号方案一）：审查任务启动前对项目全部已解析图片批量
+    # OCR 打类型标签、跨任务缓存，标签注入 get_section_images/doc_search 输出。
+    # 关闭后工具输出回到无标签形态（不回滚 d1c8c07/b4e75ba 的修复与门禁）。
+    image_preannotate_enabled: bool = True  # env: IMAGE_PREANNOTATE_ENABLED
+    image_preannotate_concurrency: int = 5  # env: IMAGE_PREANNOTATE_CONCURRENCY
+    image_preannotate_max_images_per_task: int = 3000  # env: IMAGE_PREANNOTATE_MAX_IMAGES_PER_TASK
+    # understand_image 前置命中图片预识别标注缓存（document_image_annotations
+    # 的 OCR 全文）：命中直接返回不调百度，消除"预识别已付费、子 agent 再付费
+    # 看同一张图"的重复计费，跨任务重审同样命中。印章场景（seal_required）
+    # 不命中——缓存全文无【印章检测】小节。
+    ocr_annotation_cache_enabled: bool = True  # env: OCR_ANNOTATION_CACHE_ENABLED
 
     # Duplicate S2 selective image/OCR channel.  Hashing is always local;
     # OCR/VLM calls are separately switchable and bounded so an upload never
@@ -179,6 +212,9 @@ class Settings(BaseSettings):
     volcengine_api_key: str = ""
     volcengine_api_base: str = "https://ark.cn-beijing.volces.com/api/v3"
     volcengine_model: str = "doubao-seed-2-0-pro-260215"
+    # thinking=False 的调用（审查汇总层）是否显式关闭思考。火山方舟、千帆都认
+    # {"thinking": {"type": "disabled"}}；网关不认这个参数时设为 false
+    volcengine_disable_thinking: bool = True  # env: VOLCENGINE_DISABLE_THINKING
     volcengine_embedding_model: str = "doubao-embedding"
 
     # DeepSeek
@@ -311,6 +347,11 @@ class Settings(BaseSettings):
     llm_call_timeout: int = 180  # 单次 LLM 调用的 asyncio 超时秒数 (env: LLM_CALL_TIMEOUT)
     llm_timeout_max_retries: int = 2  # 超时后最多重试次数（总尝试 = 1 + 此值）(env: LLM_TIMEOUT_MAX_RETRIES)
     llm_timeout_retry_delay: float = 5.0  # 重试前固定等待秒数（给模型端恢复时间）(env: LLM_TIMEOUT_RETRY_DELAY)
+    # 子代理等待集群 TPM 令牌桶放行的最大排队秒数（2026-12-03 事故修复：原默认 90s 排队
+    # 失败会直接丢弃已跑数十步的子代理并触发全量重跑放大风暴；排队期间定期刷新心跳并响应
+    # cancel_event，单次排队保住 FIFO 队位，默认 360s 足以容纳多企业任务并发波峰）。
+    # env: LLM_RATE_LIMIT_WAIT_TIMEOUT
+    llm_rate_limit_wait_timeout: float = 360.0
 
     # Agent Progress Watchdog
     # 500 步任务下单步偶发慢（读大文档 + 长思考）需要更长容忍，避免误判卡死
@@ -320,6 +361,45 @@ class Settings(BaseSettings):
     # 500 步任务的绝对上界（平均 ~30s/步 ≈ 4.2h，6h 留充足余量）。这是最终兜底，
     # 无论事件流如何都会终止卡死任务。与 Celery soft_time_limit/time_limit 配合。
     agent_total_timeout: int = 21600  # Absolute max seconds for a review task, 6h (env: AGENT_TOTAL_TIMEOUT)
+
+    # 标书审查汇总层（doc 29）：任务完成时在总体报告里产出"整体修改清单 + 预估评分表"。
+    # 默认全部开启（2026-11-29 用户决策，doc 33 §七 4/5 两项"开启"）。此前按 doc 33 §3.1 先发 P0、
+    # P1/P2 与判定表默认关闭等预发布真实模型数据。P1/P2 每个任务多 5～18 次 LLM 调用。
+    # 节点的 backend/.env 不在 git 里、各节点独立维护（2026-11-29 实测 node1 有该文件且进程从中读取
+    # LLM key；deploy/node-configs/nodeN.env 是 08-28 的旧文件），所以用代码默认值生效、不改节点文件。
+    # 需要临时回退时在节点 backend/.env 置 false 后重启 review worker 与 backend。
+    # REVIEW_CONSOLIDATION_ENABLED=false：关闭原子化（清单退回一个检查项一行，不依赖 LLM）
+    review_consolidation_enabled: bool = True
+    # REVIEW_GROUPING_ENABLED=false：关闭跨大类归组（归组只标记不删除，依赖 LLM）
+    review_grouping_enabled: bool = True
+    # REVIEW_SCORE_TABLE_ENABLED=false：预估评分表退回 3 行大类级（招标评分办法台账 + 逐项对账，依赖 LLM）
+    review_score_table_enabled: bool = True
+    # 原子化 + 评分台账阶段的预算（秒）；耗尽后未完成的检查项按条目切分，报告照常生成
+    review_consolidation_budget_seconds: float = 90.0
+    # 单次汇总调用的超时（秒）
+    review_consolidation_call_timeout: float = 60.0
+    # 单进程内汇总调用的并行上限
+    review_consolidation_concurrency: int = 6
+    # 汇总层调用等集群限流器放行的最长时间（秒）。原先写死 10 秒：与在跑的检查任务并发时汇总层的小请求
+    # 排在大请求后面，2026-12-03 有 25 次调用等不到而退化成逐条罗列（38 号复盘；子代理观测到的最长
+    # 排队 43 秒）。限流等待不占调用超时与阶段预算；单任务累计等待超过下一个配置的额度后，余下调用
+    # 回到 10 秒短等待并照常降级。 env: REVIEW_CONSOLIDATION_RATE_LIMIT_WAIT
+    review_consolidation_rate_limit_wait: float = 90.0
+    # 单任务汇总层累计等限流的额度（秒） env: REVIEW_CONSOLIDATION_RATE_WAIT_TOTAL
+    review_consolidation_rate_wait_total: float = 150.0
+    # 严重度判定表（doc 33 §3.3，只覆盖 A009/B001/C001/E001）：按表改写清单行等级；表外行等级不动、
+    # 标待确认（2026-12-04 起，此前降成 major）。默认开启（2026-11-29 用户决策：看过口径说明后决定
+    # 开启）——表的 critical/major 划分是按规则与复盘反例编制的，E001 的「未加盖公章」等会从 major
+    # 变为 critical。 REVIEW_SEVERITY_TABLE_ENABLED=false 关闭（清单行等级回到模型判定）。
+    review_severity_table_enabled: bool = True
+    # 图片取证完整性门禁（doc 33 §3.2）：指控「与所附证照不一致」而子代理列出的同类图片没有全部识别时，
+    # 该清单行只能判待确认（等级不动）。零 LLM、确定性，默认开启。 REVIEW_IMAGE_EVIDENCE_GATE_ENABLED=false 关闭。
+    review_image_evidence_gate_enabled: bool = True
+    # 代码预检（2026-12-05 用户反馈 P0-3 / P2-8）：审查前程序扫描招标 / 投标文件的解析结果，把定位线索
+    # （否决条款穷举等）写进目标规则子代理的任务提示词；子代理报告没覆盖到的否决条款兜底成
+    # 「预检提示（未经 AI 确认）」明细。零 LLM、确定性，默认开启。
+    # REVIEW_PRECHECKS_ENABLED=false 关闭（不再注入提示词，也不出兜底行）。
+    review_prechecks_enabled: bool = True
 
     # Heartbeat Fail-Closed
     heartbeat_fail_threshold: int = 3  # Consecutive heartbeat check failures before fail-closed (x5s poll ≈ 15s tolerance) (env: HEARTBEAT_FAIL_THRESHOLD)

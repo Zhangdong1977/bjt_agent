@@ -9,10 +9,17 @@ from typing import Any
 
 from sqlalchemy import select
 
-from backend.agent.blind_check_agent import BlindCheckAgent
+from backend.agent.blind_check_agent import BlindCheckAgent, BlindCheckDocumentStateChanged
 from backend.celery_app import celery_app
 from backend.config import get_settings
 from backend.models import BlindCheckFinding, BlindCheckTask, User, VstoToolSession
+from backend.services.blind_check_cancel import (
+    SESSION_CLOSED,
+    USER,
+    USER_CANCELLED_MESSAGE,
+    apply_cancel_reason,
+    cancelled_task_payload,
+)
 from backend.utils.time_utils import utc_now, utc_seconds_between
 
 logger = logging.getLogger(__name__)
@@ -22,6 +29,20 @@ _cancel_local: set[str] = set()
 BLIND_CHECK_MAX_RUNTIME_SECONDS = 25 * 60
 # agent 在预算内自行收尾；外层再给的宽限只为让最终汇总调用（≤90 s）落地。
 BLIND_CHECK_GRACE_SECONDS = 120
+
+# 中止信号（2026-11-28，批次一 1.1）。同一个 Redis 键用值区分两种语义：
+#   cancel —— 用户点「取消检查」：任务停手，并落库「用户取消了暗标检查」；
+#   stop   —— 页面关闭等非用户原因：只让任务停手，落库的状态/文案/原因由接口
+#             先写好，Celery 侧原样保留。
+# 值为 "1" 是本次改动之前写入的旧值（其它任务模块至今仍用 "1"）：按用户取消
+# 处理，保证发布瞬间在途的任务行为不变。
+SIGNAL_CANCEL = "cancel"
+SIGNAL_STOP = "stop"
+_LEGACY_SIGNAL = "1"
+# 进程内集合只存「已中止」这一事实（同进程快速路径）；具体是哪种信号以 Redis
+# 值为准——API 与 worker 不共享内存，跨进程只能靠 Redis。
+_stop_local: set[str] = set()
+_TTL_SECONDS = 7200
 
 
 def _redis():
@@ -36,36 +57,67 @@ def _redis():
         return None
 
 
+def _set_signal(task_id: str, signal: str) -> None:
+    client = _redis()
+    if client is None:
+        # 没有 Redis 可用（或未配置）：只剩进程内集合，同进程才看得到。
+        _stop_local.add(task_id)
+        return
+    try:
+        client.set(f"{_CANCEL_PREFIX}{task_id}", signal, ex=_TTL_SECONDS)
+    except Exception:
+        # Redis 写失败：仍记进进程内集合。API 与 worker 不共享内存，跨进程这次
+        # 中止会丢——任务不会立刻停下，要等它下一次发工具调用时被 broker 的
+        # 「task is no longer active」拒掉；同进程的调用方则能立即停手。
+        # 该路径下任务仍可能多调几次 LLM（已知限制，Redis 正常时不发生）。
+        _stop_local.add(task_id)
+        logger.warning("blind-check %s signal for task %s could not reach Redis", signal, task_id)
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 def set_blind_check_cancelled(task_id: str) -> None:
-    _cancel_local.add(task_id)
+    """用户点「取消检查」：中止执行，并由 Celery 侧落库「用户取消了暗标检查」。"""
+    _set_signal(task_id, SIGNAL_CANCEL)
+
+
+def stop_blind_check(task_id: str) -> None:
+    """非用户原因中止执行（如 Word 页面已关闭）：只停手，不动接口已写的任务状态。"""
+    _set_signal(task_id, SIGNAL_STOP)
+
+
+def _read_signal(task_id: str):
+    """返回中止信号（SIGNAL_CANCEL / SIGNAL_STOP / 旧值 "1"），未中止返回 None。
+
+    以 Redis 值为准——它才区分得出是哪种信号；进程内集合只是 Redis 不可用时的
+    兜底，此时按 SIGNAL_STOP 处理：任务照常停下，落库保持接口已写的值（用户取消
+    的状态与文案接口已经写过，不需要 Celery 再覆盖一遍）。
+    """
     client = _redis()
     if client is not None:
         try:
-            client.set(f"{_CANCEL_PREFIX}{task_id}", "1", ex=7200)
+            value = client.get(f"{_CANCEL_PREFIX}{task_id}")
+            if value:
+                # decode_responses=False 的客户端会返回 bytes；统一成 str。
+                return value.decode() if isinstance(value, bytes) else str(value)
         finally:
             try:
                 client.close()
             except Exception:
                 pass
+    return SIGNAL_STOP if task_id in _stop_local else None
 
 
 def is_blind_check_cancelled(task_id: str) -> bool:
-    if task_id in _cancel_local:
-        return True
-    client = _redis()
-    if client is not None:
-        try:
-            return client.exists(f"{_CANCEL_PREFIX}{task_id}") == 1
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-    return False
+    """任务是否被要求中止（用户取消或页面关闭都算）。"""
+    return _read_signal(task_id) is not None
 
 
 def clear_blind_check_cancelled(task_id: str) -> None:
-    _cancel_local.discard(task_id)
+    _stop_local.discard(task_id)
     client = _redis()
     if client is not None:
         try:
@@ -167,6 +219,42 @@ async def _cancel_watcher(task_id: str, event: asyncio.Event) -> None:
             event.set()
             return
         await asyncio.sleep(1.0)
+
+
+def _settle_cancelled_task(task, *, user_cancelled: bool) -> bool:
+    """中止后落库：返回是否需要提交。
+
+    只有用户真的点了取消（或旧值 "1" 的在途任务）才写「用户取消了暗标检查」；
+    页面关闭 / 文档状态变化由接口先写好 status、文案和 cancel_reason，这里原样
+    保留——此前这里无条件覆盖，是「会话已关闭」被记成「用户取消」的直接原因。
+    接口已写了更具体的原因（快照失效等）而用户随后又点了取消时，同样不覆盖。
+    """
+    if task.status in {"completed", "failed"}:
+        return False
+    if task.status == "cancelled" and (task.error_message or task.cancel_reason):
+        return False
+    if not user_cancelled:
+        # 接口没来得及落库（如 Redis 信号早到）：按页面关闭处理，不记到用户头上。
+        apply_cancel_reason(task, SESSION_CLOSED)
+    else:
+        task.status = "cancelled"
+        task.cancel_reason = USER
+        task.error_message = USER_CANCELLED_MESSAGE
+    task.completed_at = task.completed_at or utc_now()
+    return True
+
+
+async def _finish_cancelled(task_id: str, session_factory, *, user_cancelled: bool) -> dict[str, Any]:
+    """中止落库并通知页面；返回 Celery 任务的结果。"""
+    payload: dict[str, Any] = {"status": "cancelled"}
+    async with session_factory() as db:
+        task = (await db.execute(select(BlindCheckTask).where(BlindCheckTask.id == task_id))).scalar_one_or_none()
+        if task is not None:
+            if _settle_cancelled_task(task, user_cancelled=user_cancelled):
+                await db.commit()
+            payload = cancelled_task_payload(task)
+    _publish(task_id, "status", payload)
+    return {"status": "cancelled"}
 
 
 def _finding_kwargs(task_id: str, value: dict[str, Any]) -> dict[str, Any]:
@@ -307,16 +395,11 @@ async def _run_blind_check(task_id: str) -> dict[str, Any]:
         finally:
             reset_usage_context(usage_token)
 
-        if cancel_event.is_set() or is_blind_check_cancelled(task_id):
-            async with session_factory() as db:
-                task = (await db.execute(select(BlindCheckTask).where(BlindCheckTask.id == task_id))).scalar_one_or_none()
-                if task:
-                    task.status = "cancelled"
-                    task.error_message = "用户取消了暗标检查"
-                    task.completed_at = utc_now()
-                    await db.commit()
-            _publish(task_id, "status", {"status": "cancelled"})
-            return {"status": "cancelled"}
+        signal = _read_signal(task_id)
+        if cancel_event.is_set() or signal is not None:
+            # 值区分语义：cancel / 旧值 "1" = 用户点取消；stop = 页面关闭等，落库不动。
+            user_cancelled = signal in {SIGNAL_CANCEL, _LEGACY_SIGNAL}
+            return await _finish_cancelled(task_id, session_factory, user_cancelled=user_cancelled)
 
         findings = result.get("findings") if isinstance(result, dict) else []
         findings = findings if isinstance(findings, list) else []
@@ -345,16 +428,45 @@ async def _run_blind_check(task_id: str) -> dict[str, Any]:
         _publish(task_id, "result", {"status": "completed", "summary": summary, "finding_count": len(findings)})
         _publish(task_id, "status", {"status": "completed"})
         return {"status": "completed", "summary": summary, "finding_count": len(findings)}
+    except BlindCheckDocumentStateChanged as exc:
+        # 插件判定文档快照已失效 / 活动文档已切换：不是用户取消，也不是检查失败，
+        # 落 cancelled + 明确的 cancel_reason（结算据此减免）。前端收到同一个失败结果后
+        # 会自动关闭旧会话（close_session 随后到达），两侧都走 apply_cancel_reason，
+        # 保证无论谁先写，最终都是更具体的原因而不是 session_closed。
+        logger.warning(
+            "Blind check task %s aborted: document state changed (tool=%s reason=%s)",
+            task_id,
+            exc.tool_name,
+            exc.cancel_reason,
+        )
+        payload: dict[str, Any] = {"status": "cancelled"}
+        async with session_factory() as db:
+            task = (await db.execute(select(BlindCheckTask).where(BlindCheckTask.id == task_id))).scalar_one_or_none()
+            if task is not None:
+                apply_cancel_reason(task, exc.cancel_reason)
+                task.completed_at = task.completed_at or utc_now()
+                await db.commit()
+                payload = cancelled_task_payload(task)
+        _publish(task_id, "status", payload)
+        return {"status": "cancelled", "cancel_reason": exc.cancel_reason}
     except Exception as exc:
         logger.exception("Blind check task %s failed", task_id)
         message = str(exc)[:2_000]
+        already_cancelled: dict[str, Any] | None = None
         async with session_factory() as db:
             task = (await db.execute(select(BlindCheckTask).where(BlindCheckTask.id == task_id))).scalar_one_or_none()
-            if task and task.status != "cancelled":
+            if task is not None and task.status == "cancelled":
+                # 接口已先行取消（用户点取消 / 页面已关闭）：库里保持 cancelled，
+                # 页面事件也必须是 cancelled——此前这里照发 failed，与库不一致。
+                already_cancelled = cancelled_task_payload(task)
+            elif task is not None:
                 task.status = "failed"
                 task.error_message = message
                 task.completed_at = utc_now()
                 await db.commit()
+        if already_cancelled is not None:
+            _publish(task_id, "status", already_cancelled)
+            return {"status": "cancelled"}
         _publish(task_id, "error", {"message": message})
         _publish(task_id, "status", {"status": "failed"})
         return {"status": "error", "message": message}

@@ -11,6 +11,7 @@ import AnnouncementPopup from './announcement/AnnouncementPopup.vue'
 import AnnouncementInbox from './announcement/AnnouncementInbox.vue'
 import AnnouncementMarquee from './announcement/AnnouncementMarquee.vue'
 import logoUrl from '@/assets/images/ui/common-logo-black.png'
+import { getOfficialSiteUrl } from '@/utils/externalLinks'
 import iconWallet from '@/assets/images/ui/metric-icon-wallet.png'
 import iconPoints from '@/assets/images/ui/metric-icon-points.png'
 import iconCart from '@/assets/images/ui/common-icon-cart-full.png'
@@ -25,7 +26,6 @@ const rechargeOpen = ref(false)
 const contactOpen = ref(false)
 const inboxOpen = ref(false)
 const marqueeVisible = ref(false)
-const officialSiteUrl = 'https://aibjt.com/'
 
 onMounted(() => {
   void billingStore.fetchFeatures()
@@ -46,10 +46,12 @@ function goProfile() {
 }
 
 function goOfficialSite() {
-  window.open(officialSiteUrl, '_blank', 'noopener')
+  // 经 externalLinks 取值：预发布按当前 host 推导（10.0.3.23 → 运营平台入口），
+  // 不硬编码生产官网地址，避免预发布产物泄漏生产链接（07 §7.6 门禁）
+  window.open(getOfficialSiteUrl(), '_blank', 'noopener')
 }
 
-// 千分位格式化（点数/积分统一取整，不显示小数），与 BlindCheckView 的 formatMetric 保持一致
+// 千分位格式化（积分/豆统一取整，不显示小数），与 BlindCheckView 的 formatMetric 保持一致
 function formatMetric(value: number) {
   return new Intl.NumberFormat('zh-CN').format(Math.round(value || 0))
 }
@@ -109,25 +111,25 @@ function formatMetric(value: number) {
             v-if="!billingStore.privateCloud"
             class="metric metric--pill metric--points"
             :style="{ '--pill-icon': `url(${iconWallet})` }"
-            title="账户可用点数余额（有效订单剩余之和）"
+            title="账户可用积分余额（有效订单剩余之和）"
           >
             <span class="metric-value">{{
               billingStore.loading && !billingStore.wallet
                 ? '--'
                 : formatMetric(billingStore.balanceWen)
-            }}点</span>
+            }}积分</span>
           </span>
           <span
             v-if="!billingStore.privateCloud"
             class="metric metric--pill metric--points"
             :style="{ '--pill-icon': `url(${iconPoints})` }"
-            title="账户积分"
+            title="账户豆"
           >
             <span class="metric-value">{{
               billingStore.loading && !billingStore.wallet
                 ? '--'
                 : formatMetric(billingStore.points)
-            }}积分</span>
+            }}豆</span>
           </span>
           <span v-if="!billingStore.privateCloud" class="metric metric--cart" title="购物车">
             <img :src="iconCart" alt="" />

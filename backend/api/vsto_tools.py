@@ -15,6 +15,7 @@ from backend.schemas.blind_check import (
     VstoToolSessionCreate,
     VstoToolSessionResponse,
 )
+from backend.services.blind_check_cancel import SESSION_CLOSED, apply_cancel_reason
 from backend.services.vsto_tool_broker import (
     VSTO_TOOL_NAMES,
     discard_tool_result,
@@ -115,8 +116,9 @@ async def close_session(session_id: str, db: DBSession, current_user: CurrentUse
         )
     ).scalars().all()
     for task in tasks:
-        task.status = "cancelled"
-        task.error_message = "Word 页面已关闭，检查已取消"
+        # 页面关闭 → session_closed。快照失效时 Celery 侧可能已先一步写了更具体的
+        # snapshot_stale，apply_cancel_reason 只向更具体的方向改，不会把它降级。
+        apply_cancel_reason(task, SESSION_CLOSED)
         task.completed_at = now
         cancelled_task_ids.add(task.id)
     await db.commit()
@@ -125,10 +127,12 @@ async def close_session(session_id: str, db: DBSession, current_user: CurrentUse
         publish_tool_result(call.call_id, call.result)
     if cancelled_task_ids:
         try:
-            from backend.tasks.blind_check_tasks import set_blind_check_cancelled
+            from backend.tasks.blind_check_tasks import stop_blind_check
 
             for task_id in cancelled_task_ids:
-                set_blind_check_cancelled(task_id)
+                # 只发「中止执行」信号让 worker 停手，不发「用户取消」：任务状态、文案、
+                # 原因上面已经写好，worker 侧不再覆盖成「用户取消了暗标检查」。
+                stop_blind_check(task_id)
         except Exception:
             pass
     return {"session_id": session.id, "status": session.status}

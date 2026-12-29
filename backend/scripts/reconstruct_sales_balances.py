@@ -383,7 +383,7 @@ async def reconstruct(*, apply: bool) -> dict[str, Any]:
                         lot_id=None,
                         reference_type="historical_reconstruction",
                         reference_id=user.id,
-                        description="历史余额按当前套餐比例重建；差额归入充值点数",
+                        description="历史余额按当前套餐比例重建；差额归入充值积分",
                     )
                 )
 

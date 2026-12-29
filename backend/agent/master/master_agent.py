@@ -33,6 +33,7 @@ class MasterAgent:
         on_sub_agent_result: Optional[Callable] = None,
         max_concurrency: Optional[int] = None,
         rule_doc_filter: Optional[list[str]] = None,
+        prechecks: Optional[list[dict]] = None,
     ):
         self.project_id = project_id
         self.rule_library_path = rule_library_path
@@ -46,6 +47,8 @@ class MasterAgent:
         self._max_concurrency = max_concurrency or get_settings().max_sub_agent_concurrency
         # 用户勾选的检查项大类（规则文档文件名列表）；None = 不过滤（检查全部）
         self.rule_doc_filter = set(rule_doc_filter) if rule_doc_filter is not None else None
+        # 代码预检线索（services/review_prechecks.build_prechecks）：各子代理按自己的规则大类取用
+        self.prechecks = list(prechecks or [])
 
         self.scanner = RuleLibraryScannerTool()
         self._todo_items = []
@@ -278,6 +281,13 @@ class MasterAgent:
                 await task_todo_service.update_todo_status(todo.id, "running")
 
                 # 执行子代理 — 直接传递父级 cancel_event 使所有子代理共享取消信号
+                from backend.services.usage_context import seal_required_for_rule_doc
+                task_has_e001 = any(
+                    seal_required_for_rule_doc(
+                        getattr(t, "rule_doc_path", None) or getattr(t, "rule_doc_name", None)
+                    )
+                    for t in (self._todo_items or [])
+                )
                 executor = SubAgentExecutor(
                     todo_item=todo,
                     tender_docs=self.tender_docs,
@@ -287,6 +297,8 @@ class MasterAgent:
                     event_callback=self._create_sub_agent_callback(todo.id),
                     session_id=self._session_id,
                     cancel_event=cancel_event,
+                    task_has_e001=task_has_e001,
+                    prechecks=self.prechecks,
                 )
                 logger.info(f"[_run_single_sub_agent] Calling executor.execute() for todo {todo.id}")
                 # 步数上限统一从 settings 读取，确保运行上限 / 脑容量分母 / DB 回写三者一致
@@ -348,18 +360,24 @@ class MasterAgent:
                         continue
                     else:
                         brain_cap = result.get('brain_capacity', 0.0)
+                        last_err = (result.get("error") or "").strip() if isinstance(result, dict) else ""
+                        final_err = (
+                            f"Max retries exceeded: {last_err[:300]}"
+                            if last_err
+                            else "Max retries exceeded"
+                        )
                         await task_todo_service.update_todo_status(
-                            todo.id, "failed", error_message="Max retries exceeded",
+                            todo.id, "failed", error_message=final_err,
                             brain_capacity=brain_cap, max_steps=sub_agent_max_steps,
                         )
                         self._send_event("sub_agent_failed", {
                             "todo_id": todo.id,
-                            "error": "Max retries exceeded",
+                            "error": final_err,
                             "brain_capacity": brain_cap,
                         })
                         return {
                             "success": False,
-                            "error": "Max retries exceeded",
+                            "error": final_err,
                             "brain_capacity": brain_cap,
                             "original_result": result,
                         }

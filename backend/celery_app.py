@@ -29,6 +29,15 @@ celery_app = Celery(
 # regardless of import order in the API process.
 celery_app.set_default()
 
+# 审查任务的 worker 级时限（秒），review_tasks.review_agent_total_timeout 据此对齐应用层超时。
+# 原 5700/6000（95/100 分钟）让 900+ 页的大标书贴线（生产近 30 天最长 5164s，设计院 962 页 5630s），
+# 放到 120 分钟。
+REVIEW_SOFT_TIME_LIMIT = 7200
+REVIEW_TIME_LIMIT = 7500
+# 应用层 asyncio 总超时 = REVIEW_SOFT_TIME_LIMIT - 这段留白：master.run 之后的总体报告、汇总层、
+# 落库都在这个窗口里完成，应用层超时才会先于 worker 软限触发（走正常的失败回写）。
+REVIEW_SOFT_LIMIT_GRACE = 300
+
 # Celery configuration
 celery_app.conf.update(
     task_serializer="json",
@@ -116,13 +125,16 @@ celery_app.conf.update(
     },
     task_annotations={
         "backend.tasks.review_tasks.run_review": {
-            # Coordinate with agent_total_timeout (5400s, asyncio.wait_for in
-            # _run_agent_review): asyncio terminates first; soft_time_limit gives
-            # Celery a worker-level graceful window; time_limit is the hard backstop.
-            "time_limit": 6000,
-            "soft_time_limit": 5700,
+            # 应用层 asyncio 总超时（review_tasks.review_agent_total_timeout）先触发：取消子代理、
+            # 回写 failed、发 SSE 错误、终态后结算。软限只兜"应用层超时没拦住"——信号从事件循环的
+            # select() 抛出，asyncio.run 取消主任务注入的是 CancelledError，_run() 的 except Exception
+            # 接不到，由 run_review 外层捕获后回写终态。硬限是防僵死的最后一道。
+            "time_limit": REVIEW_TIME_LIMIT,
+            "soft_time_limit": REVIEW_SOFT_TIME_LIMIT,
         },
         "backend.tasks.duplicate_tasks.run_duplicate_check": {
+            # 查重近 30 天最长 421s，不随审查放宽。软超时下 _run() 的 except CancelledError
+            # 会把任务记成 cancelled（终态有回写，计费口径与 failed 相同）。
             "time_limit": 6000,
             "soft_time_limit": 5700,
         },
@@ -158,10 +170,13 @@ celery_app.conf.update(
             "time_limit": 1500,
             "soft_time_limit": 1440,
         },
-        # AI编标：逐章撰写（长任务，与 bid_draft 同量级）。
+        # AI编标：逐章撰写 / 审读（长任务）。worker 侧 asyncio 时限随章数伸缩（bid_wizard_tasks.
+        # bid_wizard_write_runtime_seconds）：60 章以内 6600s，最多按 500 章取 85800s（2026-12-09
+        # 章节上限扩到 500、字数上限放到 500 万）。这里的 soft/hard 只是兜底，按最大时限留梯度，
+        # 须大于上面那个最大值。
         "backend.tasks.bid_wizard_tasks.run_bid_wizard_write": {
-            "time_limit": 7200,
-            "soft_time_limit": 6900,
+            "time_limit": 86400,
+            "soft_time_limit": 86100,
         },
         # 招标文件解析：docling 大 PDF + 一次 LLM 提取（worker 侧 asyncio 上限 40min）。
         "backend.tasks.tender_parse_tasks.run_tender_parse": {

@@ -52,6 +52,8 @@ class SubAgentExecutor:
         event_callback: Optional[Callable] = None,
         session_id: Optional[str] = None,
         cancel_event: Optional[asyncio.Event] = None,
+        task_has_e001: bool = True,
+        prechecks: Optional[list[dict]] = None,
     ):
         self.todo_item = todo_item
         self.tender_docs = tender_docs
@@ -61,6 +63,9 @@ class SubAgentExecutor:
         self.event_callback = event_callback
         self.session_id = session_id
         self.cancel_event = cancel_event
+        self.task_has_e001 = task_has_e001
+        # 代码预检线索（全量；BidReviewAgent 按自己的规则大类取用）
+        self.prechecks = list(prechecks or [])
         self._agent: Optional[BidReviewAgent] = None
 
     def _send_event(self, event_type: str, data: dict):
@@ -135,6 +140,8 @@ class SubAgentExecutor:
             cancel_event=self.cancel_event,
             heartbeat_timeout=get_settings().sub_agent_heartbeat_timeout,
             heartbeat_session_factory=self.session_factory,
+            task_has_e001=self.task_has_e001,
+            prechecks=self.prechecks,
         )
         # Set task_id for heartbeat tracking (ReviewTask.id, not TodoItem.id)
         agent._task_id = self.session_id
@@ -150,7 +157,12 @@ class SubAgentExecutor:
         """执行子代理检查任务."""
         import logging
         from backend.config import get_settings
-        from backend.services.usage_context import UsageContext, set_usage_context, reset_usage_context
+        from backend.services.usage_context import (
+            UsageContext,
+            reset_usage_context,
+            seal_required_for_rule_doc,
+            set_usage_context,
+        )
         from sqlalchemy import select
         from backend.models import User
         settings = get_settings()
@@ -178,6 +190,9 @@ class SubAgentExecutor:
                 project_id=self.todo_item.project_id,
                 task_id=self.session_id,
                 todo_id=self.todo_item.id,
+                # 印章门控：仅印章相关规则（E001 签字盖章检查）的子 agent 发起
+                # 印章识别，其余规则不白烧 /ocr/v1/seal 配额
+                seal_required=seal_required_for_rule_doc(self.todo_item.rule_doc_path),
             )
             usage_token = set_usage_context(ctx)
         except Exception as e:

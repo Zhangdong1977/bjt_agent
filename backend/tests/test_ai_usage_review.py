@@ -153,7 +153,7 @@ for label, dt, want in BOUNDARIES:
 check("error 不计费", estimate_cost(provider="deepseek", status="error") is None)
 check("timeout 不计费", estimate_cost(provider="deepseek", status="timeout") is None)
 c_ocr = estimate_cost(provider="baidu_ocr", status="success")
-check("baidu_ocr success = 0.028", c_ocr is not None and abs(c_ocr - 0.028) < 1e-9, f"got {c_ocr}")
+check("baidu_ocr success = 0.018", c_ocr is not None and abs(c_ocr - 0.018) < 1e-9, f"got {c_ocr}")
 check("未知 provider 返回 None", estimate_cost(provider="xxx", status="success") is None)
 c_default = estimate_cost(provider="deepseek", model="unknown-model",
                           prompt_tokens=1, completion_tokens=0, status="success", at=AT_OFFPEAK)
@@ -277,6 +277,26 @@ check("admin 路由 /usage/records 存在", "/usage/records" in adm_paths, f"pat
 src_adm = open(os.path.join(_ROOT, "backend", "api", "admin.py"), encoding="utf-8").read()
 check("admin 用 X-Internal-Key 鉴权", "X-Internal-Key" in src_adm and "verify_internal_key" in src_adm)
 check("admin 游标用 created_at+id 复合", "created_at" in src_adm and "next_cursor" in src_adm)
+
+# B4b. 任务类型维度贯通运营台：汇总模型的 task_type 列由迁移 043 以裸 SQL 加入，
+#      模型不声明则 ORM 读不到；/usage/tasks 序列化须把它带给运营台镜像表做筛选/展示。
+def _dict_attr_values(tree, funcname):
+    """提取某函数内 dict 字面量的 (键, 属性名) 对，只收值为 x.attr 形式的条目。"""
+    pairs = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and fn.name == funcname:
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Dict):
+                    for k, v in zip(node.keys, node.values):
+                        if isinstance(k, ast.Constant) and isinstance(v, ast.Attribute):
+                            pairs.add((k.value, v.attr))
+    return pairs
+
+
+tree_sum = _parse(os.path.join(_ROOT, "backend", "models", "ai_usage_task_summary.py"))
+check("AiUsageTaskSummary 声明 task_type", "task_type" in _class_fields(tree_sum, "AiUsageTaskSummary"))
+check("admin._serialize_task 带出 task_type",
+      ("task_type", "task_type") in _dict_attr_values(tree_adm, "_serialize_task"))
 
 # B5. auth.py 登录落库扩展字段
 src_auth = open(os.path.join(_ROOT, "backend", "api", "auth.py"), encoding="utf-8").read()

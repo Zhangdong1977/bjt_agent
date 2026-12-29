@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
+from backend.agent.bidfig import render_bidfig_fences
 from backend.api.deps import CurrentUser, DBSession
 from backend.config import get_settings
 from backend.models import BidDraftSection, BidDraftTask, Document, Project
@@ -108,7 +109,7 @@ async def create_task(
     options_value = body.options.model_dump(exclude_none=True) if body.options is not None else None
 
     from backend.services.task_lifecycle import authorize_billable_task_start
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
 
     sales_config = await authorize_billable_task_start(
         db, user_id=current_user.id, operation_name="AI 标书生成"
@@ -122,6 +123,7 @@ async def create_task(
         generation_options=options_value,
         status="pending",
         billing_multiplier=multiplier_for_task(sales_config, "bid_draft"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
     )
     return await _dispatch_new_task(db, task)
@@ -149,7 +151,7 @@ async def regenerate_section(
         raise HTTPException(status_code=404, detail="章节不存在于该任务的大纲中")
 
     from backend.services.task_lifecycle import authorize_billable_task_start
-    from backend.services.sales import multiplier_for_task
+    from backend.services.sales import multiplier_for_task, ocr_multiplier_for_task
 
     sales_config = await authorize_billable_task_start(
         db, user_id=current_user.id, operation_name="AI 标书生成"
@@ -167,6 +169,7 @@ async def regenerate_section(
         continue_of=task.id,
         status="pending",
         billing_multiplier=multiplier_for_task(sales_config, "bid_draft"),
+        ocr_billing_multiplier=ocr_multiplier_for_task(sales_config),
         billing_status="pending",
     )
     return await _dispatch_new_task(db, new_task)
@@ -229,9 +232,11 @@ async def get_section_content(
     content = None
     if row.content_path:
         try:
-            content = _resolve_workspace_path(row.content_path).read_text(
+            raw = _resolve_workspace_path(row.content_path).read_text(
                 encoding="utf-8", errors="replace"
-            )[:200_000]
+            )
+            # ```bidfig JSON 围栏在此确定性渲染为 ```bidfig-svg（磁盘上始终是 JSON 源）
+            content = render_bidfig_fences(raw)[:200_000]
         except Exception:
             content = None
     return BidDraftSectionContentResponse(
@@ -270,8 +275,10 @@ async def get_assembled_content(
             continue
         try:
             parts.append(
-                _resolve_workspace_path(row.content_path).read_text(
-                    encoding="utf-8", errors="replace"
+                render_bidfig_fences(
+                    _resolve_workspace_path(row.content_path).read_text(
+                        encoding="utf-8", errors="replace"
+                    )
                 )
             )
             generated += 1

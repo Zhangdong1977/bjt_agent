@@ -11,7 +11,7 @@ import { useProjectStore } from '@/stores/project'
 import { useAuthStore } from '@/stores/auth'
 import { useBillingStore } from '@/stores/billing'
 import type { Document, DocumentContent } from '@/types'
-import { isLegacyDocFile, legacyDocWarning, uploadDocumentWarning } from '@/utils/uploadValidation'
+import { isLegacyDocFile, legacyDocWarning, uploadDocumentWarning, parseErrorText } from '@/utils/uploadValidation'
 import illustration from '@/assets/images/ui/home-illustration.png'
 import iconFileTheme from '@/assets/images/ui/common-icon-file-theme.png'
 
@@ -366,7 +366,7 @@ function formatBytes(value: number): string {
               :eta-seconds="draftFor(side.role)!.parse_progress?.etaSeconds || 0"
             />
             <p v-else-if="draftFor(side.role)!.status === 'failed'" class="error">
-              解析失败：{{ draftFor(side.role)!.parse_error || '请删除后重新上传' }}
+              解析失败：{{ parseErrorText(draftFor(side.role)!.parse_error) || '请删除后重新上传' }}
             </p>
             <p v-else class="success">解析完成</p>
             <div class="actions">
@@ -404,7 +404,7 @@ function formatBytes(value: number): string {
             :total="document.parse_progress?.total || 1"
             :eta-seconds="document.parse_progress?.etaSeconds || 0"
           />
-          <p v-else-if="document.status === 'failed'" class="error">解析失败：{{ document.parse_error || '该文档将按覆盖不足处理' }}</p>
+          <p v-else-if="document.status === 'failed'" class="error">解析失败：{{ parseErrorText(document.parse_error) || '该文档将按覆盖不足处理' }}</p>
           <p v-else class="success">解析完成</p>
           <div class="actions">
             <button v-if="document.status === 'parsed'" @click="preview(document)">查看内容</button>
@@ -443,7 +443,7 @@ function formatBytes(value: number): string {
               :eta-seconds="document.parse_progress?.etaSeconds || 0"
             />
             <p v-else-if="document.status === 'failed'" class="error">
-              解析失败：{{ document.parse_error || '请删除后重新上传' }}
+              解析失败：{{ parseErrorText(document.parse_error) || '请删除后重新上传' }}
             </p>
             <p v-else class="success">
               已固化 · {{ document.source_snapshot_hash ? document.source_snapshot_hash.slice(0, 12) : '等待生成 hash' }}

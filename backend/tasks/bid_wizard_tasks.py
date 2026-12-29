@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +16,14 @@ from sqlalchemy import select
 
 from backend.agent.bid_wizard_agent import (
     BidWizardCancelled,
+    BidWizardReviewAgent,
     BidWizardWriteAgent,
     WizardLLM,
     analyze_tender,
-    split_material_chunks,
+    extract_toc_tree,
+    is_history_template_category,
+    material_truncated_error,
+    split_material_chunks_with_stats,
     write_material_index,
 )
 from backend.celery_app import celery_app
@@ -34,8 +39,20 @@ from backend.utils.time_utils import utc_now
 
 logger = logging.getLogger(__name__)
 
+# 撰写/审读任务的应用层运行时限（asyncio.wait_for），随任务的章数伸缩：60 章以内仍是 110 分钟，
+# 之后每多一章加 3 分钟，最多按 500 章取（约 23.8 小时）。固定 110 分钟时，章节多或单章篇幅大的
+# 任务写到一半就会以「超过系统允许的最长执行时间」收场（2026-12-09 章节上限扩到 500 时改为伸缩）。
+# 每章 3 分钟的依据：单章预算到上限（1.6 万字）时初稿加一次续写实测约 4 分钟，但一份大纲里只有
+# 正文小节会这样、父章节只写导语；字数要求放到 500 万后，500 章的任务要写十几个小时以上。
+# Celery 的 soft/hard 时限（celery_app.task_annotations）与计费对账看门狗都取这里的上限值，改时一并改。
 # Keep below celery_app.task_annotations soft_time_limits.
-BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS = 110 * 60
+BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS = 110 * 60
+BID_WIZARD_WRITE_BASE_SECTIONS = 60
+BID_WIZARD_WRITE_SECONDS_PER_SECTION = 180
+BID_WIZARD_WRITE_MAX_SECTIONS = 500
+BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS = BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS + (
+    BID_WIZARD_WRITE_SECONDS_PER_SECTION * (BID_WIZARD_WRITE_MAX_SECTIONS - BID_WIZARD_WRITE_BASE_SECTIONS)
+)
 BID_WIZARD_INDEX_MAX_RUNTIME_SECONDS = 20 * 60
 _INDEX_RETRY_COUNTDOWN = 30
 _INDEX_RETRY_MAX = 20  # 30s × 20 ≈ 10 分钟等待解析完成
@@ -48,6 +65,87 @@ _INDEX_META_MIN_CHARS = 400
 
 def index_meta_llm_needed(markdown: str) -> bool:
     return len(markdown.strip()) >= _INDEX_META_MIN_CHARS
+
+
+def bid_wizard_write_runtime_seconds(section_count: Any) -> int:
+    """撰写/审读任务的运行时限（秒）：60 章以内为基准时限，之后每章加一段，最多按 500 章取。
+    section_count 为空或不是正数时按章数上限取（查询里选了哪些章就写哪些章，正常任务不会为空；
+    存量行为空的行宁可多等，也不能把还在跑的任务提前判成失败）。
+    """
+    try:
+        count = int(section_count or 0)
+    except (TypeError, ValueError):
+        count = 0
+    extra = BID_WIZARD_WRITE_MAX_SECTIONS if count <= 0 else min(count, BID_WIZARD_WRITE_MAX_SECTIONS)
+    return BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS + BID_WIZARD_WRITE_SECONDS_PER_SECTION * max(
+        0, extra - BID_WIZARD_WRITE_BASE_SECTIONS
+    )
+
+
+def bid_wizard_write_overdue(
+    since: Any, section_count: Any, *, now: Any, grace_seconds: float
+) -> bool:
+    """撰写/审读任务从 since 起是否已超过它自己的运行时限加宽限（计费对账看门狗用）。
+
+    看门狗据此判断一行是不是卡死：时限随章数伸缩，几百章的任务跑十几个小时也算正常。
+    """
+    if since is None:
+        return False
+    limit = bid_wizard_write_runtime_seconds(section_count) + max(0.0, float(grace_seconds or 0))
+    return since <= now - timedelta(seconds=limit)
+
+# meta 调用每批的分块数。等于块数上限提到 3000 之前的单次调用量，单批 prompt 体积不超过改动前
+# （每块带前 600 字：200 块 ≈ 1.7 万 token）。
+INDEX_META_BATCH_CHUNKS = 200
+
+
+async def collect_index_metas(
+    chunks: list[dict[str, Any]],
+    llm: Any,
+    *,
+    batch_size: int = INDEX_META_BATCH_CHUNKS,
+    batch_timeout: int = 240,
+    logger_: Any = None,
+    tag: str = "",
+) -> tuple[dict[int, dict[str, Any]], str | None]:
+    """按批生成分块摘要/关键词（2026-11-28：块数上限 200→3000 后一次调用会把 prompt 撑到约 11 万 token、
+    240s 超时几乎必挂）。
+
+    返回 (metas, error)。一批失败不影响其它批，也不丢整份索引：失败的批没有摘要
+    （index.md 回退渲染原文），错误拼成一句话写进 index_error。CancelledError 原样抛出。
+    """
+    from backend.agent.bid_wizard_agent import INDEX_META_SYSTEM_PROMPT, INDEX_META_USER_TEMPLATE
+
+    metas: dict[int, dict[str, Any]] = {}
+    errors: list[str] = []
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start:start + batch_size]
+        chunk_list = "\n\n".join(
+            f"#<no> {chunk['no']} {chunk.get('heading') or ''}\n{chunk['text'][:600]}"
+            for chunk in batch
+        )
+        try:
+            raw = await asyncio.wait_for(
+                llm.generate_json(
+                    INDEX_META_SYSTEM_PROMPT,
+                    INDEX_META_USER_TEMPLATE.replace("__CHUNK_LIST__", chunk_list),
+                ),
+                timeout=batch_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 一批摘要失败只记一笔，继续下一批
+            errors.append(f"第 {start + 1}～{start + len(batch)} 块的摘要生成失败：{str(exc)[:200]}")
+            if logger_ is not None:
+                logger_.warning(
+                    "bid-wizard material index meta batch failed%s: batch=%d-%d error=%s",
+                    f" ({tag})" if tag else "", start + 1, start + len(batch), exc,
+                )
+            continue
+        for item in (raw if isinstance(raw, list) else []):
+            if isinstance(item, dict):
+                metas[int(item.get("no") or 0)] = item
+    return metas, ("；".join(errors) if errors else None)
 
 _CANCEL_PREFIX = "bid-wizard:cancel:"
 _cancel_local: set[str] = set()
@@ -208,40 +306,47 @@ async def _run_index(index_task_id: str) -> dict[str, Any]:
 
         try:
             await _mark_material(index_status="indexing")
-            chunks = split_material_chunks(markdown)
+            # 块数上限 2026-11-28 从 200 提到 3000（字数预算 30 万）。meta 调用必须随之分批：
+            # 全部块塞进一次调用时 prompt 随块数线性涨（150k 字短段落文档约 11 万 token），
+            # 240s 超时几乎必挂——大文档会从「静默截断」变成「索引失败」。每批 200 块，
+            # 与提上限之前的单次调用等量，单批 prompt 体积不超过改动前。
+            split = split_material_chunks_with_stats(markdown)
+            chunks = split.chunks
             if not chunks:
                 raise RuntimeError("素材分段结果为空")
+            if split.truncated:
+                logger.warning(
+                    "bid-wizard material index truncated: wizard=%s material=%s covered=%d/%d reason=%s",
+                    task.wizard_id, material.id, split.covered_chars, split.total_chars, split.limit_reason,
+                )
             metas: dict[int, dict[str, Any]] = {}
+            meta_error: str | None = None
             if index_meta_llm_needed(markdown):
-                llm = WizardLLM()
-                chunk_list = "\n\n".join(
-                    f"#<no> {chunk['no']} {chunk.get('heading') or ''}\n{chunk['text'][:600]}"
-                    for chunk in chunks
+                metas, meta_error = await collect_index_metas(
+                    chunks, WizardLLM(), tag=f"wizard={task.wizard_id} material={material.id}"
                 )
-                from backend.agent.bid_wizard_agent import (
-                    INDEX_META_SYSTEM_PROMPT,
-                    INDEX_META_USER_TEMPLATE,
-                )
-
-                metas_raw = await asyncio.wait_for(
-                    llm.generate_json(
-                        INDEX_META_SYSTEM_PROMPT,
-                        INDEX_META_USER_TEMPLATE.replace("__CHUNK_LIST__", chunk_list),
-                    ),
-                    timeout=240,
-                )
-                metas = {
-                    int(item.get("no") or 0): item
-                    for item in (metas_raw if isinstance(metas_raw, list) else [])
-                    if isinstance(item, dict)
-                }
             write_material_index(
-                get_settings().workspace_path, task.wizard_id, material.document_id, chunks, metas
+                get_settings().workspace_path,
+                task.wizard_id,
+                material.document_id,
+                chunks,
+                metas,
+                # 历史模板素材（23 号 O7）：解析产物标题树进 index.md 顶部，供大纲生成目录参照
+                toc_text=extract_toc_tree(markdown)
+                if is_history_template_category(material.category)
+                else "",
+                coverage=(split.total_chars, split.covered_chars),
             )
+            # 截断说明优先：它告诉用户「素材没索引全」；meta 摘要失败只影响检索质量，追加其后
+            index_error = None
+            if split.truncated:
+                index_error = material_truncated_error(split.covered_chars, split.total_chars, split.limit_reason)
+            if meta_error:
+                index_error = f"{index_error + '；' if index_error else ''}{meta_error}"
             await _mark_material(
                 index_status="indexed",
                 indexed_at=utc_now(),
-                index_error=None,
+                index_error=index_error,
                 chunk_count=len(chunks),
             )
             async with session_factory() as db:
@@ -413,6 +518,12 @@ async def _run_write(task_id: str) -> dict[str, Any]:
                 return {"status": "ignored", "message": "任务不存在、已结束或已由其他 worker 认领"}
             wizard_id = task.wizard_id
             user_id = task.user_id
+            # O5 审读轮（含 2026-11-19 继续修订 review_continue）：同一 write 队列/计费 kind，
+            # 任务行 summary.action 区分编排
+            is_review = isinstance(task.summary, dict) and task.summary.get("action") in (
+                "review",
+                "review_continue",
+            )
             user = (
                 await db.execute(select(User).where(User.id == task.user_id))
             ).scalar_one_or_none()
@@ -426,7 +537,8 @@ async def _run_write(task_id: str) -> dict[str, Any]:
             }
             _publish(task_id, event_type, bounded)
 
-        agent = BidWizardWriteAgent(
+        agent_cls = BidWizardReviewAgent if is_review else BidWizardWriteAgent
+        agent = agent_cls(
             task_id=task_id,
             workspace_dir=Path(get_settings().workspace_path) / "bid-wizard" / wizard_id / "writing" / task_id,
             session_factory=session_factory,
@@ -454,7 +566,8 @@ async def _run_write(task_id: str) -> dict[str, Any]:
         try:
             try:
                 summary = await asyncio.wait_for(
-                    agent.run(), timeout=BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS
+                    agent.run(),
+                    timeout=bid_wizard_write_runtime_seconds(len(task.selected_nodes or [])),
                 )
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("标书撰写超过系统允许的最长执行时间") from exc

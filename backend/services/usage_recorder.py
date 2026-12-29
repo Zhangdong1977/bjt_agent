@@ -50,8 +50,14 @@ def record_llm_usage(
     error_code: Optional[str] = None,
     error_message: Optional[str] = None,
     model: Optional[str] = None,
+    extra_raw_usage: Optional[dict] = None,
 ) -> None:
-    """记录一次 LLM 调用。在 wrapped_generate 的 success/error/timeout 出口同步调用（非 async）。"""
+    """记录一次 LLM 调用。在 wrapped_generate 的 success/error/timeout 出口同步调用（非 async）。
+
+    ``extra_raw_usage``：附加进 ``raw_usage`` JSONB 的观测字段（零迁移）。用于记内层重试
+    （复盘 §7.3：usage 表有 14 条 timeout、内层重试 429×10 / 502×24 都不记）。键名约定
+    ``_retry`` 前缀，不与 provider 返回的 usage 键冲突；同名键以 provider 原始值为准。
+    """
     ctx = get_usage_context()
     if ctx is None:
         return  # 无上下文（如脚本/测试），不记
@@ -73,6 +79,9 @@ def record_llm_usage(
             raw = usage.model_dump() if hasattr(usage, "model_dump") else dict(usage)
         except Exception:
             raw = None
+    if extra_raw_usage:
+        # provider 原始键优先：观测字段不得覆盖真实 token 数
+        raw = {**extra_raw_usage, **(raw or {})}
 
     cost = estimate_cost(
         provider=provider, model=model,

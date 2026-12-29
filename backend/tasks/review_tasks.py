@@ -5,6 +5,8 @@ import json
 import logging
 from pathlib import Path
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from backend.celery_app import celery_app
 from backend.config import get_settings
 from backend.models import ReviewTask, ReviewResult, AgentStep
@@ -21,6 +23,25 @@ _review_redis_pool = None
 
 # Redis key prefix for task cancellation flags
 _CANCEL_KEY_PREFIX = "task:cancel:"
+
+
+def review_agent_total_timeout() -> int:
+    """审查主流程（master.run）的 asyncio 总超时（秒）.
+
+    取 agent_total_timeout 与「Celery 软限 - 留白」的较小者：应用层超时先于 worker 级软限触发，
+    才会走 _run() 里正常的失败回写（取消传播、PG 终态、SSE 错误、终态后结算）。此前这里是
+    agent_total_timeout（6 小时）而软限只有 95 分钟，应用层超时永远轮不到，撞软限的任务
+    滞留 running（37 号 P1-2）。
+    """
+    from backend import celery_app as _celery_app
+
+    return max(
+        60,
+        min(
+            int(get_settings().agent_total_timeout),
+            int(_celery_app.REVIEW_SOFT_TIME_LIMIT) - int(_celery_app.REVIEW_SOFT_LIMIT_GRACE),
+        ),
+    )
 
 
 def _get_review_redis():
@@ -130,6 +151,7 @@ ERROR_TASK_NOT_FOUND = "任务不存在或已被删除"
 ERROR_PROJECT_NOT_FOUND = "项目不存在或无权访问"
 ERROR_TENDER_NOT_FOUND = "请先上传并解析招标文件"
 ERROR_BID_NOT_FOUND = "请先上传并解析投标文件"
+ERROR_SOFT_TIME_LIMIT = "审查任务执行超时，请拆分规则或稍后重试"
 
 
 def _get_stream_key(task_id: str) -> str:
@@ -346,6 +368,40 @@ async def _progress_watchdog(
             break
 
 
+async def _mark_review_soft_time_limit(task_id: str, *, cancelled: bool) -> bool:
+    """软超时后在新的 event loop 里回写审查任务终态并结算；任务已是终态时不覆盖.
+
+    被取消的那个 event loop 已关闭，这里的 session factory 要在当前 loop 上新建。
+    回写顺序与 _run() 的失败分支一致：业务终态 → 刷新用量汇总 → finalize（它只对终态任务
+    标记可结算并入队）。返回是否由本次写入终态。
+    """
+    from backend.services.task_lifecycle import TERMINAL_STATUSES, finalize_task_usage
+    from backend.services.usage_summary import refresh_task_summary
+    from sqlalchemy import select
+
+    session_factory, engine = create_session_factory()
+    try:
+        async with session_factory() as db:
+            task = (
+                await db.execute(select(ReviewTask).where(ReviewTask.id == task_id))
+            ).scalar_one_or_none()
+            if task is None or task.status in TERMINAL_STATUSES:
+                return False
+            task.status = "cancelled" if cancelled else "failed"
+            task.error_message = ERROR_SOFT_TIME_LIMIT
+            task.completed_at = utc_now()
+            if task.started_at and task.completed_at:
+                task.duration_seconds = utc_seconds_between(
+                    task.started_at, task.completed_at,
+                )
+            await db.commit()
+        await refresh_task_summary(task_id)
+        await finalize_task_usage("review", task_id)
+        return True
+    finally:
+        await engine.dispose()
+
+
 @celery_app.task(bind=True, name="backend.tasks.review_tasks.run_review")
 def run_review(self, task_id: str) -> dict:
     """Run the bid review process asynchronously.
@@ -358,12 +414,18 @@ def run_review(self, task_id: str) -> dict:
     5. Publishes SSE events via Redis
 
     Handles SIGTERM gracefully for graceful cancellation.
+
+    Celery 软超时（SoftTimeLimitExceeded）从事件循环的 select() 抛出：asyncio.run 取消主任务时
+    注入的是 CancelledError（BaseException），_run() 的 except Exception 接不到，任务会滞留
+    running 而 finally 已经结算过——所以在外层捕获并回写终态（37 号 P1-2）。
     """
     import threading
     import signal
 
     # Threading event to signal graceful shutdown from SIGTERM handler
     termination_event = threading.Event()
+    # 软超时收尾要用：_run() 的 finally 清除取消标志之前，记下这是不是用户点了取消
+    run_state = {"cancelled": False}
 
     def sigterm_handler(signum, frame):
         logger.warning(f"[run_review] Received SIGTERM for task_id={task_id}, initiating graceful shutdown")
@@ -538,6 +600,10 @@ def run_review(self, task_id: str) -> dict:
                 logger.exception("Could not finalize review usage: task=%s", task_id)
             await engine.dispose()
             # Clean up Redis cancel flag
+            try:
+                run_state["cancelled"] = is_task_cancelled(task_id)
+            except Exception:
+                logger.exception("[run_review] Could not read cancellation flag: task=%s", task_id)
             clear_task_cancelled(task_id)
             # Restore original SIGTERM handler
             signal.signal(signal.SIGTERM, old_sigterm_handler)
@@ -546,7 +612,29 @@ def run_review(self, task_id: str) -> dict:
                 logger.warning(f"[run_review] Task {task_id} was terminated gracefully via SIGTERM")
                 return {"status": "cancelled", "message": "任务已取消"}
 
-    return run_async(_run())
+    try:
+        return run_async(_run())
+    except SoftTimeLimitExceeded:
+        # 应用层超时没拦住、worker 软限先到。任务多半还在 running（_run() 的 finally 在 running
+        # 态下结算过，finalize 对非终态任务是空操作）：开新的 event loop 回写终态并结算。
+        logger.error(
+            "[run_review] SoftTimeLimitExceeded: task_id=%s, marking terminal state "
+            "(cancelled=%s)", task_id, run_state["cancelled"], exc_info=True,
+        )
+        try:
+            run_async(_mark_review_soft_time_limit(task_id, cancelled=run_state["cancelled"]))
+        except Exception:
+            logger.exception(
+                "[run_review] Could not mark review task %s terminal after soft time limit", task_id,
+            )
+        _publish_event(task_id, "error", {"message": ERROR_SOFT_TIME_LIMIT})
+        # _run() 的通常收尾已恢复 SIGTERM handler、清过取消标志；它被软超时打断时在这里兜底
+        signal.signal(signal.SIGTERM, old_sigterm_handler)
+        try:
+            clear_task_cancelled(task_id)
+        except Exception:
+            logger.exception("[run_review] Could not clear cancellation flag: task=%s", task_id)
+        return {"status": "error", "message": ERROR_SOFT_TIME_LIMIT}
 
 
 @celery_app.task(bind=True, name="backend.tasks.review_tasks.merge_review_results")
@@ -559,8 +647,6 @@ def merge_review_results(self, project_id: str, latest_task_id: str) -> dict:
     3. Stores merged results in project_review_results table
     4. Publishes SSE events for frontend progress
     """
-    from celery.exceptions import SoftTimeLimitExceeded
-
     def event_cb(event_type: str, data: dict):
         _publish_event(latest_task_id, event_type, data, session_factory=None)
 
@@ -756,6 +842,57 @@ def _parse_findings_result(result) -> list[dict]:
         }]
 
 
+async def _emit_precheck_fallbacks(task_id: str, prechecks: list[dict] | None, session_factory) -> int:
+    """代码预检的覆盖兜底：子代理报告没提到的否决条款，各补一条「预检提示（未经 AI 确认）」明细.
+
+    只看跑完的子代理（有报告文件的）：某个大类整体失败时不出兜底行——那时缺的是整份报告，
+    任务结果里另有失败提示，不是"某几条没核对"。这些行在清单里照常列出、待确认、不计涉废标
+    （汇总层按提示性行承接）。任何失败只记日志，不影响任务收尾。返回写入的行数。
+    """
+    if not prechecks:
+        return 0
+    from sqlalchemy import select as _sel
+
+    from backend.models import TodoItem
+    from backend.services.review_prechecks import fallback_findings, prechecks_for_rule
+
+    written = 0
+    try:
+        async with session_factory() as db:
+            todos = (await db.execute(
+                _sel(TodoItem).where(TodoItem.session_id == task_id, TodoItem.status == "completed")
+            )).scalars().all()
+            rows: list[ReviewResult] = []
+            for todo in todos:
+                rule_doc_name = str(getattr(todo, "rule_doc_name", "") or "")
+                mine = prechecks_for_rule(prechecks, rule_doc_name)
+                if not any(p.get("fallback") for p in mine):
+                    continue
+                result = getattr(todo, "result", None)
+                report_path = result.get("report_path") if isinstance(result, dict) else None
+                if not report_path or not Path(report_path).exists():
+                    continue
+                try:
+                    report_text = await asyncio.to_thread(
+                        Path(report_path).read_text, encoding="utf-8", errors="replace",
+                    )
+                except Exception as e:  # noqa: BLE001 — 报告读不了就不对这个大类兜底
+                    logger.warning(f"[Precheck] cannot read sub-agent report {report_path}: {e}")
+                    continue
+                rows.extend(ReviewResult(task_id=task_id, **f) for f in fallback_findings(
+                    mine, report_text, rule_doc_name=rule_doc_name,
+                ))
+            if rows:
+                db.add_all(rows)
+                await db.commit()
+                written = len(rows)
+    except Exception as e:  # noqa: BLE001 — 兜底行只是补充，不能影响任务收尾
+        logger.warning(f"[Precheck] fallback emission failed for task {task_id}: {e}", exc_info=True)
+    # 写了 0 行也记一笔：有候选线索却一行兜底都没有时，靠这行才能分清「报告都覆盖到了」和「兜底没跑」
+    logger.info(f"[Precheck] {written} uncovered precheck hint rows written for task {task_id}")
+    return written
+
+
 async def _run_agent_review(
     task_id: str,
     tender_docs: list[tuple[str, str]],
@@ -832,6 +969,97 @@ async def _run_agent_review(
                 logger.error(f"Incremental save failed: {e}")
                 await cb_db.rollback()
 
+    # doc 25 号方案一：图片预识别——任务启动前对项目全部已解析图片批量 OCR
+    # 打类型标签（跨任务缓存，仅识别增量），标签由 get_section_images /
+    # doc_search 输出时附在图片名后，子 agent 按内容选图而非按文件名盲选。
+    # 2026-11-28（doc 32 号复盘 / 33 号方案 1.5、4.1.1、4.3）：
+    #   - 按用户勾选的规则决定是否预识别（全部纯文本规则 → 整轮跳过）；
+    #   - 预识别途中响应取消、按张上报进度（"正在识别第 N/总 张图片"）；
+    #   - 失败从 WARNING 提到 ERROR 并发事件——这是 25 号「未附证明材料」
+    #     误报的同一风险面（标签没入库，子 agent 又回到按文件名盲选），必须可见。
+    # 失败不阻塞审查：工具输出回退无标签形态，由「无法确认」门禁兜底。
+    from backend.services.image_annotation import (
+        clear_annotation_store,
+        preannotate_project_documents,
+    )
+
+    def _preannotate_cancelled() -> bool:
+        """预识别阶段的取消判定：与审查主流程同口径（Redis 标志或 cancel_event）。"""
+        try:
+            if is_task_cancelled(task_id):
+                return True
+        except Exception as cancel_err:  # Redis 故障不阻塞取消判定
+            logger.warning(f"[run_review] cancel flag check failed for {task_id}: {cancel_err}")
+        return cancel_event.is_set()
+
+    async def _on_preannotate_progress(done: int, total: int) -> None:
+        # 同时发两种事件：progress（现有 SSE 通道的通用进度，带文案）与结构化的
+        # image_preannotation_progress（done/total，供前端做进度条）。两者都刷新
+        # 进度看门狗的时间戳——预识别确实在进展。
+        message = f"正在识别第 {done}/{total} 张图片"
+        event_cb("progress", {"message": message, "done": done, "total": total})
+        event_cb("image_preannotation_progress", {
+            "message": message, "done": done, "total": total,
+        })
+
+    try:
+        async with session_factory() as ann_db:
+            stats = await preannotate_project_documents(
+                ann_db, project_id, user_id, task_id,
+                rule_docs=selected_rule_docs,
+                should_cancel=_preannotate_cancelled,
+                on_progress=_on_preannotate_progress,
+            )
+        if stats.get("cancelled"):
+            logger.warning(
+                f"[run_review] image preannotation cancelled for {task_id}: {stats}"
+            )
+            event_cb("image_preannotation_cancelled", {"stats": stats})
+        else:
+            if stats.get("new"):
+                event_cb("image_preannotation_done", {"stats": stats})
+            if stats.get("docs_failed"):
+                # 部分文档中途失败：这些文档的图片本次没有标签（其余文档照常），
+                # 同属 25 号风险面——记 ERROR 并发事件，让"图片类核对可能不完整"可见。
+                logger.error(
+                    f"[run_review] image preannotation partially failed for {task_id}: "
+                    f"{stats.get('docs_failed')} doc(s) failed, stats={stats}"
+                )
+                event_cb("image_preannotation_failed", {
+                    "message": "部分文档的图片预识别失败，本次检查的图片类证明材料核对可能不完整",
+                    "stats": stats,
+                })
+    except Exception as ann_err:
+        logger.error(
+            f"[run_review] image preannotation FAILED for {task_id}: {ann_err}",
+            exc_info=True,
+        )
+        # 失败可见：子 agent 本次拿不到预识别标签，回到按文件名盲选（25 号风险面）
+        try:
+            event_cb("image_preannotation_failed", {
+                "message": "图片预识别失败，本次检查的图片类证明材料核对可能不完整",
+                "error": str(ann_err)[:300],
+            })
+        except Exception as evt_err:
+            logger.error(f"[run_review] publish preannotation failure event failed: {evt_err}")
+
+    # 代码预检（2026-12-05 用户反馈 P0-3）：审查前程序先扫一遍招标 / 投标文件的解析结果，把"位置"
+    # 交给子代理逐条核实（否决条款穷举 → A009 等）。零 LLM；失败只是少一段提示。
+    prechecks: list[dict] = []
+    if get_settings().review_prechecks_enabled:
+        try:
+            from backend.services.review_prechecks import build_prechecks
+
+            prechecks = await asyncio.to_thread(build_prechecks, tender_docs, bid_docs, selected_rule_docs)
+            if prechecks:
+                logger.info(
+                    f"[run_review] prechecks for task {task_id}: total={len(prechecks)} "
+                    f"fallback_candidates={sum(1 for p in prechecks if p.get('fallback'))}"
+                )
+        except Exception as e:  # noqa: BLE001 — 预检失败不阻塞审查
+            logger.warning(f"[run_review] build prechecks failed for task {task_id}: {e}", exc_info=True)
+            prechecks = []
+
     master = MasterAgent(
         project_id=project_id,
         rule_library_path=rule_library_path,
@@ -843,15 +1071,17 @@ async def _run_agent_review(
         on_sub_agent_result=on_sub_agent_completed,
         max_concurrency=max_concurrency,
         rule_doc_filter=selected_rule_docs,
+        prechecks=prechecks,
     )
 
     try:
         # Pass session_factory so sub-agents can create their own sessions.
         # Wrap with an absolute total timeout — the final backstop that terminates
         # a stuck task no matter why progress stalled (stale DB pool, hung LLM/tool,
-        # etc.). Normal tasks finish in 22-35 min; this is independent of the
-        # progress watchdog (which keys off SSE event flow).
-        total_timeout = get_settings().agent_total_timeout
+        # etc.). Independent of the progress watchdog (which keys off SSE event flow).
+        # 值与 Celery 软限对齐（见 review_agent_total_timeout）：应用层超时先触发，
+        # 走正常的失败回写；软限只兜底。
+        total_timeout = review_agent_total_timeout()
         try:
             result = await asyncio.wait_for(
                 master.run(todo_service, session_id=task_id, session_factory=session_factory),
@@ -868,8 +1098,16 @@ async def _run_agent_review(
             raise TimeoutError(
                 f"任务执行超时（超过 {total_timeout // 60} 分钟），已强制终止"
             )
+        finally:
+            # master.run 结束（含超时/取消）后清理任务内标注 store——
+            # 后续报告/落库逻辑不再访问工具，残留映射会污染 worker 的下一个任务。
+            clear_annotation_store()
 
         if result.get("success"):
+            # 代码预检的覆盖兜底：子代理报告没提到的否决条款补成「预检提示」明细（在总体报告之前，
+            # 这样清单与 report["hints"] 里都有）
+            await _emit_precheck_fallbacks(task_id, prechecks, session_factory)
+
             # 总体报告生成（尽力而为）：在任务标记 completed 前汇总各子 agent 输出。
             # 失败不阻塞主流程——overall_report 保持 NULL，用户可在结果页补生成。
             overall_report = None

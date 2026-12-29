@@ -3,15 +3,28 @@ import pytest
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
-# Mock the models module before importing merge_service
+# 本模块的用例把 MagicMock 当 agent/db 传给 MergeService，只需要「能导入、能实例化」。
+# 2026-11-28 之前这里是 `sys.modules['backend.models'] = MagicMock()` 且从不还原——进程级永久替换，
+# 本模块被收集后，其他测试再 `from backend.models import X` 拿到的都是 MagicMock
+# （test_review_consolidation 的 18 个用例因此只在全量运行时失败）。
+# 现在：mock 只在导入 merge_service 的那一刻生效，导入完立刻还原，并把「绑定到 mock 模型」的
+# merge_service 从缓存里弹掉——下一个导入者拿到的是基于真实模型重新加载的干净版本。
+# 本模块自己手里的 MergeService 仍是 mock 版，正是这里的用例需要的。
 mock_models = MagicMock()
-sys.modules['backend.models'] = mock_models
+_real_models = sys.modules.get("backend.models")
+sys.modules["backend.models"] = mock_models
+try:
+    from backend.services.merge_service import MergeService
+finally:
+    if _real_models is not None:
+        sys.modules["backend.models"] = _real_models
+    else:
+        sys.modules.pop("backend.models", None)
+    sys.modules.pop("backend.services.merge_service", None)
 
 # Also need to mock sqlalchemy delete and insert functions
 mock_delete = MagicMock(return_value=MagicMock(where=MagicMock(return_value=MagicMock())))
 mock_insert = MagicMock(return_value=MagicMock())
-
-from backend.services.merge_service import MergeService
 
 
 @pytest.fixture

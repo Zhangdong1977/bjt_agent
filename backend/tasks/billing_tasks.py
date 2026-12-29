@@ -309,6 +309,13 @@ def settle_task_billing(self, task_kind: str, task_id: str) -> dict:
 @celery_app.task(bind=True, name="backend.tasks.billing_tasks.dispatch_pending_task_outbox")
 def dispatch_pending_task_outbox(self) -> dict:
     from backend.services.task_lifecycle import dispatch_pending_task_outbox as dispatch
+    from backend.services.task_observability import write_beat_heartbeat
+
+    # beat 心跳（2026-11-28 复盘 §7.3：beat 单点，停摆 121s 未登记）。本任务由 beat 每 10s
+    # 调度一次，是现成的周期信号——不新增 Celery 任务。写在 DB 那步**之前**：心跳只证明
+    # "beat 派发了且 worker 执行到了这里"，DB 故障不该伪装成 beat 停摆。
+    # 写失败绝不影响派发本身（write_beat_heartbeat 内部吞异常）。
+    write_beat_heartbeat()
 
     return asyncio.run(_run_with_global_engine(dispatch(limit=100)))
 
@@ -331,7 +338,8 @@ async def _reconcile_task_billing_async() -> dict:
     from backend.tasks.polish_tasks import POLISH_MAX_RUNTIME_SECONDS
     from backend.tasks.bid_wizard_tasks import (
         BID_WIZARD_INDEX_MAX_RUNTIME_SECONDS,
-        BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS,
+        BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS,
+        bid_wizard_write_overdue,
     )
     from backend.services.billing import settle_task_consumption
     from backend.services.usage_summary import refresh_task_summary
@@ -390,7 +398,9 @@ async def _reconcile_task_billing_async() -> dict:
             # 同步问答微任务：请求内 asyncio 上限 120s（对账兜底取宽限值）
             "bid_wizard_qa": 300,
             "bid_wizard_index": BID_WIZARD_INDEX_MAX_RUNTIME_SECONDS,
-            "bid_wizard_write": BID_WIZARD_WRITE_MAX_RUNTIME_SECONDS,
+            # 撰写/审读任务的时限随章数伸缩：查询先按最短的时限（章数少的任务）取候选，
+            # 下面再按每一行自己的章数时限过滤
+            "bid_wizard_write": BID_WIZARD_WRITE_BASE_RUNTIME_SECONDS,
         }
         stuck_tasks = []
         seen_models = set()
@@ -406,7 +416,7 @@ async def _reconcile_task_billing_async() -> dict:
             #   （含 pytest 直写残留）。两类都按 coalesce(started_at, created_at)
             #   计龄；pending 等待窗（索引 _AwaitParse 30s×20≈10min）远小于各
             #   kind 的 base+grace，不会被误杀。
-            stuck_tasks.extend(
+            stale_rows = list(
                 (
                     await db.execute(
                         select(model).where(
@@ -418,6 +428,21 @@ async def _reconcile_task_billing_async() -> dict:
                     )
                 ).scalars()
             )
+            if kind == "bid_wizard_write":
+                # 时限随章数伸缩（2026-12-09 章节上限扩到 500）：几百章的任务可以跑十几个小时，
+                # 按各自章数的时限再筛一遍，不能在它跑到第 110 分钟时就被当成卡死
+                now = utc_now()
+                stale_rows = [
+                    row
+                    for row in stale_rows
+                    if bid_wizard_write_overdue(
+                        row.started_at or row.created_at,
+                        len(row.selected_nodes or []),
+                        now=now,
+                        grace_seconds=grace_seconds,
+                    )
+                ]
+            stuck_tasks.extend(stale_rows)
         for task in stuck_tasks:
             task.status = "failed"
             task.error_message = "任务执行进程异常退出或超过最长运行时间，系统已自动结束"

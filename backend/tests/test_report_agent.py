@@ -8,6 +8,7 @@ import io
 
 from backend.agent.report_agent import (
     REJECTION_RULE_DOC_CODES,
+    _final_severity_by_group,
     _parse_json,
     assemble_report,
     build_report_input,
@@ -227,6 +228,268 @@ def test_assemble_rule_based_rejection_codes():
 
 
 # ---------------------------------------------------------------------------
+# 严重段与清单最终等级对齐（38 号复盘 P1-2）
+# ---------------------------------------------------------------------------
+
+def _row(rule_code, check_item, key, severity, *, primary=True, title="清单行标题"):
+    return {
+        "key": key, "rule_code": rule_code, "check_item": check_item, "severity": severity,
+        "title": title, "problem": "问题描述", "group_primary": primary,
+    }
+
+
+def test_build_input_takes_group_severity_from_checklist_rows():
+    """给了清单行：风险组的等级取该组清单主行里最高的，不再被明细里的等级上调。"""
+    todos = [_todo("A009 明确否决条款检查.md"), _todo("A010 标点规范检查.md")]
+    findings = [
+        # 明细写的是 critical，判定表已把它定成 major
+        _finding("A009 明确否决条款检查.md", "否决条款响应", "critical", "承诺函仅响应3/5项"),
+        # 这条没有清单行（清单里被滤掉了）→ 仍按明细
+        _finding("A010 标点规范检查.md", "标点", "critical", "逗号使用不规范"),
+    ]
+    rows = [
+        _row("A009", "否决条款响应", "A009-01-01", "major"),
+        _row("A009", "否决条款响应", "A009-01-02", "minor", title="同项另一条"),
+    ]
+    report_input = build_report_input(todos, findings, action_items=rows)
+    by_code = {c["code"]: c for c in report_input["categories"]}
+    a009_groups = by_code["A009"]["risk_groups"]
+    assert a009_groups[0]["severity"] == "major"
+    # 同一检查项的两行等级不一：主组只带最高等级的那一行，较低等级的行另立一组
+    assert a009_groups[0]["issue"] == "清单行标题" and a009_groups[0]["count"] == 1
+    assert a009_groups[1]["severity"] == "minor" and a009_groups[1]["issue"] == "同项另一条"
+    assert a009_groups[1]["check_item"] == a009_groups[0]["check_item"]
+    assert all("split_lower" not in g and "_item_keys" not in g for g in a009_groups)
+    assert report_input["item_keys"] == {"A009#1": ["A009-01-01"], "A009#2": ["A009-01-02"]}
+    assert by_code["A010"]["risk_groups"][0]["severity"] == "critical"
+    assert report_input["item_keys"].get("A010#1", []) == []
+    # 分布按"检查项×等级"计（这个检查项在 major、minor 各计 1）；风险项数仍按检查项计
+    assert report_input["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 1}
+    assert report_input["summary"]["risk_item_count"] == 2
+
+
+def test_build_input_splits_mixed_check_item_rows_by_level():
+    """一个检查项被拆成等级不同的多行（一对多拆分后各按判定表定级）：每个等级一组，
+    只收主行；标题照常限条数；风险项数只算检查项."""
+    todos = [_todo("B001 资格项检查.md")]
+    findings = [_finding("B001 资格项检查.md", "仅文字型信息检查", "critical", "明细说明")]
+    rows = (
+        [_row("B001", "仅文字型信息检查", "B001-04-01", "minor", title="姓名误填")]
+        + [_row("B001", "仅文字型信息检查", f"B001-04-0{i}", "critical", title=f"第{i}条严重问题") for i in (2, 3, 4, 5, 6, 7)]
+        + [_row("B001", "仅文字型信息检查", "B001-04-08", "major", title="另一条重要问题")]
+        # 同组次要行不参与分组
+        + [_row("B001", "仅文字型信息检查", "B001-04-09", "minor", primary=False, title="归并的重复行")]
+    )
+    report_input = build_report_input(todos, findings, action_items=rows)
+    groups = report_input["categories"][0]["risk_groups"]
+    assert [(g["id"], g["severity"], g["count"]) for g in groups] == [
+        ("B001#1", "critical", 1), ("B001#2", "major", 1), ("B001#3", "minor", 1),
+    ]
+    assert all(g["check_item"] == "仅文字型信息检查" and g["requirement"] == "招标要求原文" for g in groups)
+    assert "等共 6 条" in groups[0]["issue"] and "姓名误填" not in groups[0]["issue"]
+    assert groups[2]["issue"] == "姓名误填" and groups[1]["issue"] == "另一条重要问题"
+    assert report_input["item_keys"] == {
+        "B001#1": [f"B001-04-0{i}" for i in (2, 3, 4, 5, 6, 7)],
+        "B001#2": ["B001-04-08"],
+        "B001#3": ["B001-04-01"],
+    }
+    assert report_input["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 1}
+    assert report_input["summary"]["risk_item_count"] == 1
+
+
+def test_assemble_report_lists_each_row_only_in_its_own_section():
+    """严重段条目只列与本段等级相同的行：等级混杂的检查项，低等级行出现在同大类对应段的条目里；
+    每一行在全部条目里恰好出现一次。"""
+    todos = [_todo("B001 资格项检查.md")]
+    findings = [_finding("B001 资格项检查.md", "仅文字型信息检查", "critical", "明细说明")]
+    rows = [
+        _row("B001", "仅文字型信息检查", "B001-04-01", "minor", title="姓名误填"),
+        _row("B001", "仅文字型信息检查", "B001-04-02", "critical", title="电话不一致"),
+        _row("B001", "仅文字型信息检查", "B001-04-03", "minor", title="页码误填"),
+    ]
+    report_input = build_report_input(todos, findings, action_items=rows)
+    llm_output = {
+        "category_summaries": {
+            "B001": {"critical": "应答函与基本情况表电话不一致", "minor": "基本情况表技术负责人误填，索引表页码误填"},
+        },
+        "rejection_judgments": {},
+    }
+    report = assemble_report(report_input, llm_output, action_items=rows)
+    sections = report["risk_sections"]
+    assert [e["item_keys"] for e in sections["critical"]] == [["B001-04-02"]]
+    assert sections["critical"][0]["action_count"] == 1 and sections["critical"][0]["count"] == 1
+    assert sections["critical"][0]["summary"] == "应答函与基本情况表电话不一致"
+    assert [e["item_keys"] for e in sections["minor"]] == [["B001-04-01", "B001-04-03"]]
+    assert sections["minor"][0]["action_count"] == 2 and sections["minor"][0]["count"] == 1
+    assert sections["minor"][0]["summary"] == "基本情况表技术负责人误填，索引表页码误填"
+    assert sections["major"] == []
+    assert report["summary"]["severity_dist"] == {"critical": 1, "major": 0, "minor": 1}
+    assert report["summary"]["risk_item_count"] == 1
+
+
+def test_assemble_report_moves_rows_lowered_after_input_build():
+    """组装输入之后被矛盾调和降了级的行：从原条目里拿出来，在同大类对应段另列一条（原文摘录），
+    这一大类各段都不用模型写给原段落的文字；涉废标回填用的行键里不再有它."""
+    todos = [_todo("C001 重点项（加星项）检查.md")]
+    findings = [
+        _finding("C001 重点项（加星项）检查.md", "承诺函", "critical", "明细说明"),
+        _finding("C001 重点项（加星项）检查.md", "技术响应", "critical", "明细说明"),
+    ]
+    rows = [
+        _row("C001", "承诺函", "C001-01-01", "critical", title="承诺函落款空白"),
+        _row("C001", "承诺函", "C001-01-02", "critical", title="承诺函日期空白"),
+        _row("C001", "技术响应", "C001-02-01", "critical", title="星号项未响应"),
+    ]
+    report_input = build_report_input(todos, findings, action_items=rows)
+    llm_output = {"category_summaries": {"C001": {"critical": "模型写的严重段落"}}, "rejection_judgments": {}}
+    # 组装输入之后，「承诺函日期空白」被 E001 的印章事实调和成了 minor，另一行没变 → 这个条目等级混杂
+    final_rows = [rows[0], dict(rows[1], severity="minor"), rows[2]]
+    report = assemble_report(report_input, llm_output, action_items=final_rows)
+    sections = report["risk_sections"]
+    assert [e["item_keys"] for e in sections["critical"]] == [["C001-01-01", "C001-02-01"]]
+    assert sections["critical"][0]["action_count"] == 2 and sections["critical"][0]["count"] == 2
+    assert sections["critical"][0]["summary"] == "承诺函落款空白；星号项未响应"
+    assert [e["item_keys"] for e in sections["minor"]] == [["C001-01-02"]]
+    assert sections["minor"][0]["summary"] == "承诺函日期空白"
+    assert report["summary"]["severity_dist"] == {"critical": 2, "major": 0, "minor": 1}
+
+
+def _random_rows(rng):
+    """随机清单行：每个检查项至少一行主行（检查项因为有主行才存在），其余行的主次、等级都随机."""
+    rows = []
+    for rule in ("A009", "B001", "D001"):
+        for item_no in range(1, rng.randint(1, 4)):
+            item = f"检查项{rule}{item_no}"
+            item_rows = []
+            for row_no in range(1, rng.randint(1, 5)):
+                item_rows.append(_row(
+                    rule, item, f"{rule}-{item_no:02d}-{row_no:02d}",
+                    rng.choice(["critical", "major", "minor"]),
+                    primary=rng.random() > 0.2,
+                    title=f"标题{rule}{item_no}{row_no}",
+                ))
+            if item_rows and not any(r["group_primary"] for r in item_rows):
+                item_rows[0] = dict(item_rows[0], group_primary=True)
+            rows.extend(item_rows)
+    return rows
+
+
+def _sections_invariants(report, final_rows, build_rows=None):
+    """组装输入时是主行的每一行（final_rows 里按 key 找它的最终等级）恰好出现在一个条目里，
+    所在段 = 它的最终等级；条目的 action_count = 它列出的最终主行数."""
+    final_by_key = {r["key"]: r for r in final_rows}
+    listed = [final_by_key[r["key"]] for r in (build_rows or final_rows) if r["group_primary"]]
+    where = {}
+    for sev, entries in report["risk_sections"].items():
+        for e in entries:
+            keys = e.get("item_keys") or []
+            assert keys, "条目不能没有行键"
+            n_primary = 0
+            for k in keys:
+                assert k not in where, f"{k} 出现在多个条目里"
+                where[k] = sev
+                n_primary += bool(final_by_key[k]["group_primary"])
+            assert e.get("action_count", 0) == n_primary
+    assert set(where) == {r["key"] for r in listed}
+    for r in listed:
+        assert where[r["key"]] == r["severity"], f"{r['key']} 等级 {r['severity']} 却在 {where[r['key']]} 段"
+    dist = report["summary"]["severity_dist"]
+    assert dist == {sev: sum(e["count"] for e in report["risk_sections"][sev]) for sev in ("critical", "major", "minor")}
+
+
+def test_report_sections_stay_aligned_with_rows_on_random_shapes():
+    """随机形状：各检查项的行数、等级、主次行都随机。先直接组装；再随机把一部分行降级后组装
+    （模拟组装输入之后的矛盾调和）；再随机把一部分行归并成次要行并改等级后组装。
+    每一行只出现在与自己最终等级相同的一段，是三种形状下都不变的不变量。"""
+    import random
+
+    levels = ("critical", "major", "minor")
+    for seed in range(80):
+        rng = random.Random(seed)
+        todos = [_todo(f"{code} 规则{code}.md") for code in ("A009", "B001", "D001")]
+        rows = _random_rows(rng)
+        items = sorted({(r["rule_code"], r["check_item"]) for r in rows})
+        findings = [
+            _finding(f"{code} 规则{code}.md", item, "critical", "明细说明")
+            for code, item in items
+        ]
+        report_input = build_report_input(todos, findings, action_items=rows)
+        assert report_input["summary"]["risk_item_count"] == len(items)
+        llm_output = {"category_summaries": {}, "rejection_judgments": {}}
+
+        report = assemble_report(report_input, llm_output, action_items=rows)
+        _sections_invariants(report, rows)
+
+        rank = {"critical": 3, "major": 2, "minor": 1}
+        lowered = [
+            dict(r, severity=rng.choice([s for s in levels if rank[s] <= rank[r["severity"]]]))
+            if rng.random() < 0.4 else r
+            for r in rows
+        ]
+        report = assemble_report(report_input, llm_output, action_items=lowered)
+        _sections_invariants(report, lowered)
+
+        # 真实时序：组装输入时都是主行；之后一部分行归并进了别的组（group_primary=False），等级也可能变了
+        all_primary = [dict(r, group_primary=True) for r in rows]
+        report_input3 = build_report_input(todos, findings, action_items=all_primary)
+        regrouped = [
+            dict(r, group_primary=(rng.random() > 0.3), severity=rng.choice(levels))
+            for r in all_primary
+        ]
+        report = assemble_report(report_input3, llm_output, action_items=regrouped)
+        _sections_invariants(report, regrouped, build_rows=all_primary)
+
+
+def test_final_severity_by_group_uses_primary_rows_only():
+    assert _final_severity_by_group(
+        [{"risk_groups": [{"id": "A010#1"}, {"id": "A010#2"}]}],
+        {"A010#1": ["a", "b", "gone"], "A010#2": ["c"]},
+        [
+            _row("A010", "标点", "a", "minor"),
+            _row("A010", "标点", "b", "major", primary=False),   # 同组其余行不参与
+            _row("A010", "金额", "c", "weird-level"),              # 未知等级按 major
+        ],
+    ) == {"A010#1": "minor", "A010#2": "major"}
+    assert _final_severity_by_group([{"risk_groups": [{"id": "A010#1"}]}], {"A010#1": ["a"]}, None) == {}
+
+
+def test_assemble_report_follows_the_final_checklist_severity():
+    """条目归哪个严重段以清单行的最终等级为准；组装输入之后又被调和降级的条目跟着挪，
+    严重段分布同步重算，摘要不用模型写给原段落的文字。"""
+    todos = [_todo("A010 标点规范检查.md")]
+    findings = [
+        _finding("A010 标点规范检查.md", "标点", "critical", "逗号使用不规范"),
+        _finding("A010 标点规范检查.md", "金额", "major", "大小写不一致"),
+    ]
+    rows = [
+        _row("A010", "标点", "A010-01-01", "critical", title="全文逗号误用"),
+        _row("A010", "金额", "A010-02-01", "major", title="报价大小写不一致"),
+    ]
+    report_input = build_report_input(todos, findings, action_items=rows)
+    llm_output = {
+        "category_summaries": {
+            "A010": {"critical": "标点使用不规范", "major": "金额大小写不一致"},
+        },
+        "rejection_judgments": {},
+    }
+    before = assemble_report(report_input, llm_output, action_items=rows)
+    assert [e["item_keys"] for e in before["risk_sections"]["critical"]] == [["A010-01-01"]]
+    assert [e["item_keys"] for e in before["risk_sections"]["major"]] == [["A010-02-01"]]
+    assert before["risk_sections"]["major"][0]["summary"] == "金额大小写不一致"
+    assert before["summary"]["severity_dist"] == {"critical": 1, "major": 1, "minor": 0}
+
+    # 组装输入之后，矛盾调和把「标点」那行降成了 major
+    final_rows = [dict(rows[0], severity="major"), rows[1]]
+    report = assemble_report(report_input, llm_output, action_items=final_rows)
+    keys = lambda sev: [k for e in report["risk_sections"][sev] for k in e["item_keys"]]  # noqa: E731
+    assert keys("critical") == [] and keys("major") == ["A010-01-01", "A010-02-01"]
+    assert report["summary"]["severity_dist"] == {"critical": 0, "major": 2, "minor": 0}
+    assert report["risk_sections"]["major"][0]["count"] == 2
+    assert report["risk_sections"]["major"][0]["summary"] == "全文逗号误用；报价大小写不一致"
+    assert report["rejection_risk"]["level"] == "中"
+
+
+# ---------------------------------------------------------------------------
 # _parse_json 容错
 # ---------------------------------------------------------------------------
 
@@ -440,6 +703,71 @@ def test_md_inline_converts_tokens():
     assert _md_inline("宽度 2*3 与 4*6 相等") == "宽度 2*3 与 4*6 相等"
     # 用户内容先转义，不能注入段落标签
     assert "<script>" not in _md_inline("<script>alert(1)</script>")
+
+
+def test_md_inline_preserves_blank_fill_lines():
+    from backend.services.pdf_export import _md_inline
+
+    # 招标表单原文的空格填写线（4 连以上下划线）不是加粗标记，应原样保留
+    assert _md_inline("工期：____，质量要求：____（¥____）") == "工期：____，质量要求：____（¥____）"
+
+
+def test_md_inline_balances_crossed_markup():
+    """md 标记互相跨越时不能产生交叉/未闭合标签（2026-11-16 五虎山导出 500）.
+
+    反引号引用的响应函原文带 ____ 空格线时，__ 加粗会跨越反引号收尾，
+    与后插入的 <font> 交叉嵌套，paraparser 抛 ValueError 使整个导出 500。
+    """
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+
+    from backend.services.pdf_export import CJK_FONT, _ensure_font, _md_inline
+
+    _ensure_font()
+    style = ParagraphStyle("probe", fontName=CJK_FONT, fontSize=9, leading=13)
+    samples = [
+        # 生产真实翻车模式：空格线在反引号引用内，且加粗跨越引用收尾
+        "`响应函：____（¥____）的首轮报价，工期：____`；落款：____（签字）",
+        "`A **B` C** D",
+        "**A ~~B** C~~ D",
+        "*A **B* C** D",
+        "**未闭合加粗",
+    ]
+    for s in samples:
+        Paragraph(_md_inline(s), style)  # 不应抛 ValueError
+
+
+def test_pdf_export_survives_straddled_markdown():
+    """端到端：含交叉标记/空格填写线的 findings 导出必须成功."""
+    from backend.services.pdf_export import build_review_pdf
+
+    groups = [{
+        "label": "投标函检查",
+        "is_compliant": False,
+        "non_compliant_count": 1,
+        "findings": [{
+            "check_item_name": "投标函检查",
+            "requirement_key": "req_1",
+            "requirement_content": (
+                "1. 第六章“响应文件格式”响应函格式：`（采购人名称）: 愿意以人民币"
+                "（大写）____（¥____）的首轮报价，工期：____，质量要求：____`；"
+                "落款“供应商：____（盖单位章）／日期”。"
+            ),
+            "bid_content": None,
+            "is_compliant": False,
+            "severity": "critical",
+            "location_page": None,
+            "location_line": None,
+            "suggestion": None,
+            "explanation": None,
+        }],
+    }]
+    pdf_bytes = build_review_pdf(
+        "五虎山", None,
+        {"category_count": 1, "check_item_count": 1, "risk_item_count": 1},
+        groups,
+    )
+    assert pdf_bytes[:5] == b"%PDF-"
 
 
 def test_md_blocks_types():
