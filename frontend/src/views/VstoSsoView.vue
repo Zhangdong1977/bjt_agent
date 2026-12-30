@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, type Component } from "vue";
 import { useRoute } from "vue-router";
 import { useAuthStore } from "@/stores/auth";
-import BlindCheckView from "@/views/BlindCheckView.vue";
+import BlindCheckPluginEntryView from "@/views/BlindCheckPluginEntryView.vue";
 import BidDraftView from "@/views/BidDraftView.vue";
 import BidWizardView from "@/views/BidWizardView.vue";
 import PolishView from "@/views/PolishView.vue";
@@ -19,8 +19,10 @@ const SSO_RESULT = "bjt.vsto.sso.result";
 // refresh 有效期内仍能通过 /auth/me，若据此跳过票据兑换，页面就会以上一账号
 // 身份查余额/建任务（2026-09-18 生产实例：插件登录 A，页面却显示 B 的 0 余额）。
 // 所以只要在插件内打开，一律先向插件要票据；本地登录态只在插件迟迟不回票据时兜底。
+// /vsto/blind-check 走 BlindCheckPluginEntryView：按插件能力声明分流——新插件进方案化流程，
+// 旧插件仍挂原来的 BlindCheckView（任务 23）；分流逻辑在那边，这里只登记。
 const TARGETS: Record<string, { component: Component; title: string; entering: string }> = {
-  "/vsto/blind-check": { component: BlindCheckView, title: "暗标合规检查", entering: "正在进入暗标合规检查…" },
+  "/vsto/blind-check": { component: BlindCheckPluginEntryView, title: "暗标合规检查", entering: "正在进入暗标合规检查…" },
   "/vsto/bid-draft": { component: BidDraftView, title: "AI 标书生成", entering: "正在进入 AI 标书生成…" },
   "/vsto/bid-wizard": { component: BidWizardView, title: "标书生成", entering: "正在进入标书生成…" },
   "/vsto/polish": { component: PolishView, title: "AI 扩写润色", entering: "正在进入 AI 扩写润色…" },

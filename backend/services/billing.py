@@ -26,6 +26,7 @@ from backend.models import (
     SalesPackage,
     async_session_factory,
 )
+from backend.models.blind_check_task import is_free_scheme_task
 from backend.schemas.billing import OrderPreviewResponse, PackageResponse
 from backend.services.bid_wizard_free_trial import FREE_TRIAL_NOTE, is_free_trial_task
 from backend.services.blind_check_cancel import waived_cancel_reason
@@ -516,6 +517,9 @@ async def _mark_settlement_retry(task_kind: str, task_id: str, exc: Exception) -
 
 # 减免流水在 consumption_records.note 上的标记：对账、巡检按它筛出「零扣点但有成本」的行。
 WAIVED_NOTE = "系统原因中止，不计费"
+# 方案化暗标检查的全免费方案（快照 billing.mode == free，任务 35）居然产生了用量：成本照实记账、
+# 不向用户扣点——页面已经告诉用户「本次检查免费」，任何情况下都不能事后扣费。这是异常信号，结算时打 ERROR 日志。
+FREE_SCHEME_NOTE = "全免费方案任务产生了用量，不向用户扣费"
 
 # 允许减免的任务类型：暗标检查（非用户原因取消，迁移 052）、AI 编标问答（未充值用户免费试用，
 # 迁移 053）。对别的类型显式传 waived=True 是调用错误——settle_task_consumption 直接报错。
@@ -579,6 +583,12 @@ async def settle_task_consumption(
     ``sales_points`` is 0, the wallet is untouched and no
     ``ConsumptionAllocation`` is created.  The row's ``note`` tells the two
     apart (``WAIVED_NOTE`` / ``FREE_TRIAL_NOTE``).
+
+    A third, row-driven case (2026-12-17 任务 35, 决定 8 / 9): a scheme-based
+    ``blind_check`` whose snapshot says ``billing.mode == "free"`` is never
+    charged.  Zero usage is the normal outcome and writes no ledger row at
+    all; unexpected usage is recorded at real cost with ``sales_points`` 0
+    and ``FREE_SCHEME_NOTE``, and logged at ERROR as a defect signal.
 
     Three states, all subject to the same row check under the task row lock
     (``_waiver_note``)::
@@ -646,6 +656,9 @@ async def settle_task_consumption(
             # 看门狗把悬挂的暗标任务扫成 failed 的行因为不是 cancelled，永远进不了减免。
             waiver_note = _waiver_note(task_kind, task)
             waived = waived is not False and waiver_note is not None
+            # 全免费方案的暗标检查任务（发起时落在任务行上的标记，不看钱包现值；旧流程没有这个标记）：
+            # 任何情况下都不向用户扣费，见下面成本算出来之后的分支。
+            free_scheme = task_kind == "blind_check" and is_free_scheme_task(task)
 
             task.billing_status = "processing"
             task.billing_attempts += 1
@@ -703,6 +716,32 @@ async def settle_task_consumption(
                 ).scalar_one()
             )
             cost_points = cost_to_points(cost_yuan)
+            # 方案化暗标检查里发起时就判定为全免费的方案（快照 billing.mode == free，任务 35；49 号文档
+            # 决定 8 / 9）：零用量是正常结果——不落消费流水、不建消耗分配、不写钱包流水，任务直接结算完成。
+            # 万一这种任务产生了用量（不应该：免费用量的判定错了，或引擎以后调了模型），成本照实记一条
+            # 消费流水、但销售点数为 0、不动钱包（与减免同一条路），并打 ERROR 日志——页面已经告诉用户
+            # 「本次检查免费」，不能事后扣费。其它任务类型与旧流程没有这个标记，走原来的路。
+            if free_scheme:
+                if cost_yuan == 0:
+                    task.billing_status = "settled"
+                    task.billing_error = None
+                    task.billing_settled_at = utc_now()
+                    await db.commit()
+                    logger.info(
+                        "[billing] settled blind_check task %s: status=%s [free-scheme] zero usage, no ledger rows",
+                        task_id,
+                        task.status,
+                    )
+                    return None
+                waived = True
+                waiver_note = FREE_SCHEME_NOTE
+                logger.error(
+                    "[billing] blind_check task %s was started as a free scheme but produced usage: "
+                    "cost_cny=%s status=%s — not charged to the user, please investigate",
+                    task_id,
+                    cost_yuan,
+                    task.status,
+                )
             # OCR 拆分计价（迁移 051）：usage_type='ocr' 的成本小计按独立 OCR 倍率
             # 计价。任务行快照优先（与 billing_multiplier 同原则），NULL 回退当下
             # config.ocr_multiplier；仍为 NULL = 不拆分，全额按功能倍率——与历史

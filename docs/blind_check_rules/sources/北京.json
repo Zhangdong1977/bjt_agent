@@ -1,0 +1,42 @@
+{
+  "province": "北京",
+  "seq": 2,
+  "collected_at": "2026-12-23",
+  "spreadsheet": {
+    "title": "政府采购响应文件技术暗标部分编制要求",
+    "doc_no": "",
+    "issuer": "",
+    "published_on": "",
+    "level": "省级文件（正文未署发文机关）",
+    "main_url": "",
+    "note": "用户提供的 Word 文件，正文没有发文机关、文号与日期；按原文语句在互联网上检索，没有找到对应的官方发布页。"
+  },
+  "overall_status": "已提取",
+  "schemes": [
+    {
+      "id": "02-1",
+      "title": "北京市 政府采购响应文件技术暗标部分编制要求",
+      "doc_no": "",
+      "issuer": "",
+      "published_on": "",
+      "effective_on": "",
+      "valid_until": "",
+      "scope": "政府采购响应文件的技术暗标部分（文件用语为「采购文件响应文件格式-技术暗标部分」）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "text",
+      "source_url": "",
+      "evidence": [
+        "sources/text/北京/北京暗标要求.txt"
+      ],
+      "item_count": 45,
+      "level_basis": [],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "Word 文字层，无 OCR。正文没有发文机关、文号与日期；按原文语句在互联网上检索，没有找到对应的官方发布页。"
+    }
+  ],
+  "unresolved": [],
+  "fetched": []
+}

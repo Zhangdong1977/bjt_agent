@@ -1,0 +1,42 @@
+{
+  "province": "辽宁",
+  "seq": 15,
+  "collected_at": "2026-12-23",
+  "spreadsheet": {
+    "title": "关于修订《辽宁省政府采购项目有关文件参考范本》暗标分册相关内容的通知",
+    "doc_no": "",
+    "issuer": "辽宁省财政厅",
+    "published_on": "2026-11-24",
+    "level": "省级专门文件（政府采购文件范本）",
+    "main_url": "http://www.ccgp-liaoning.gov.cn/portalindex?currentKey=file&documentId=2400-006-6655&year=2026",
+    "note": "省级没有单独的暗标编制规范文件，格式要求写在政府采购文件范本第一章投标人须知第 11.3 条（★条款）里；范本通知所附货物类 / 服务类公开招标与货物类 / 服务类 / 工程类竞争性磋商范本里这一条相同。辽宁政府采购网是脚本渲染页，通知正文与文号没有取到，条文取自用户提供的摘录。"
+  },
+  "overall_status": "已提取",
+  "schemes": [
+    {
+      "id": "15-1",
+      "title": "辽宁省财政厅 关于修订《辽宁省政府采购项目有关文件参考范本》暗标分册相关内容的通知 所附范本（2026年11月修订）· 第一章投标人须知 第11.3条 暗标分册投标文件编制要求（采用“暗标盲评”评审的）",
+      "doc_no": "",
+      "issuer": "辽宁省财政厅",
+      "published_on": "2026-11-24",
+      "effective_on": "",
+      "valid_until": "",
+      "scope": "辽宁省政府采购项目采用“暗标盲评”评审的暗标分册（通知所附货物类 / 服务类公开招标、货物类 / 服务类 / 工程类竞争性磋商等范本都有这一条）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "text",
+      "source_url": "http://www.ccgp-liaoning.gov.cn/portalindex?currentKey=file&documentId=2400-006-6655&year=2026",
+      "evidence": [
+        "sources/text/辽宁/辽宁省政府采购文件范本暗标分册_投标人须知第11.3条.txt"
+      ],
+      "item_count": 30,
+      "level_basis": [],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "用户提供的 Word 摘录，文字层，文件本身没有落款。条文与 2026-06-10 版范本（北票市财政局转载页可见）的第 11.3 条相比只有第（4）（7）项不同，与省财政厅 2026-11-24 专门修订暗标分册的通知对得上，按该通知登记发布机关与日期；通知正文与文号没有取到。这一条只写「应满足下列要求」，没有写不满足的后果；条款号前的「★」是范本给实质性条款的标记，本件没有附它的说明。"
+    }
+  ],
+  "unresolved": [],
+  "fetched": []
+}

@@ -307,6 +307,26 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 60  # Default rate limit per minute
     rate_limit_auth_per_minute: int = 10  # Stricter limit for auth endpoints
 
+    # 暗标检查方案解析接口的按用户限频（任务 36，services/blind_check_parse_limiter.py）：粘贴解析每次
+    # 1 次模型调用、上传要求文档解析单次最多 8 次，都不扣积分，不限频会被刷量烧模型额度。
+    # 两个接口各自的开关与数值分开配；按登录用户记分钟窗 + 天窗（天窗按北京时间自然日），
+    # 先到哪个上限按哪个拒（429 + Retry-After）。上限 0 或负数 = 关闭该窗；Redis 不可用时放行。
+    # 粘贴解析 POST /api/blind-check/scheme/parse
+    blind_check_scheme_parse_limit_enabled: bool = True  # env: BLIND_CHECK_SCHEME_PARSE_LIMIT_ENABLED
+    blind_check_scheme_parse_per_minute: int = 10  # env: BLIND_CHECK_SCHEME_PARSE_PER_MINUTE
+    blind_check_scheme_parse_per_day: int = 200  # env: BLIND_CHECK_SCHEME_PARSE_PER_DAY
+    # 上传要求文档解析 POST /api/blind-check/scheme/parse-document
+    blind_check_scheme_doc_parse_limit_enabled: bool = True  # env: BLIND_CHECK_SCHEME_DOC_PARSE_LIMIT_ENABLED
+    blind_check_scheme_doc_parse_per_minute: int = 5  # env: BLIND_CHECK_SCHEME_DOC_PARSE_PER_MINUTE
+    blind_check_scheme_doc_parse_per_day: int = 50  # env: BLIND_CHECK_SCHEME_DOC_PARSE_PER_DAY
+    # 暗标检查批注文档（任务 20，services/blind_check_annotate.py + blind_check_anchors.py）：每个问题逐处加批注。
+    # 整份文档最多加多少条批注、每个检测项最多给多少处加批注（0 = 不限）——防 Word 打开几千条批注时卡死；
+    # 超出的只放预览书签、不加批注。并发点击时后到的请求最多等多少秒，让先到的请求把文件生成完
+    # （等不到就自己重新生成）。
+    blind_check_annotate_max_per_item: int = 0  # env: BLIND_CHECK_ANNOTATE_MAX_PER_ITEM
+    blind_check_annotate_max_comments: int = 3000  # env: BLIND_CHECK_ANNOTATE_MAX_COMMENTS
+    blind_check_annotate_wait_seconds: int = 60  # env: BLIND_CHECK_ANNOTATE_WAIT_SECONDS
+
     # Sub-Agent Concurrency
     max_sub_agent_concurrency: int = 2  # Max parallel sub-agents (env: MAX_SUB_AGENT_CONCURRENCY)
     max_llm_concurrency: int = 0  # Max concurrent LLM API calls, 0 = same as max_sub_agent_concurrency (env: MAX_LLM_CONCURRENCY)

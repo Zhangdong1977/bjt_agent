@@ -13,6 +13,7 @@ from backend.agent.blind_check_agent import BlindCheckAgent, BlindCheckDocumentS
 from backend.celery_app import celery_app
 from backend.config import get_settings
 from backend.models import BlindCheckFinding, BlindCheckTask, User, VstoToolSession
+from backend.models.blind_check_task import CHANNEL_PLUGIN_LEGACY
 from backend.services.blind_check_cancel import (
     SESSION_CLOSED,
     USER,
@@ -43,6 +44,12 @@ _LEGACY_SIGNAL = "1"
 # 值为准——API 与 worker 不共享内存，跨进程只能靠 Redis。
 _stop_local: set[str] = set()
 _TTL_SECONDS = 7200
+
+# 方案化流程（channel = web / 插件新流程，49 号文档 §4.6）：任务由服务端检查引擎按方案快照判定
+# （services/blind_check_engine，任务 07），不进下面的旧插件流程（channel = plugin_legacy，那条路一字不改）。
+# 首批检查项不调模型、不调 OCR：任务名下零用量，结算沿现有路径（结算为 0）。
+# 方案里有要调模型的检查项（语义类，任务 19）时，执行前设置用量上下文（见 _scheme_usage_context），
+# 模型调用记在任务名下；用量收尾沿用 _run_blind_check 的 finally 里的 finalize_task_usage。
 
 
 def _redis():
@@ -293,6 +300,111 @@ def _finding_kwargs(task_id: str, value: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _task_channel(task: Any) -> str:
+    """任务的来源；读不到（迁移 054 之前的行、测试替身）按旧流程对待——与列的默认值一致。"""
+    return getattr(task, "channel", None) or CHANNEL_PLUGIN_LEGACY
+
+
+async def _fail_scheme_task(db: Any, task: Any, message: str, publish: Any) -> dict[str, Any]:
+    """方案化流程的引擎没能执行（文档打不开 / 待检文档不在了）：以可读错误落库。
+
+    落库前在行锁上重读任务状态：执行期间接口可能已经把它取消，那时不动库、只通知页面。
+    ``failed`` 不是用户取消；**扣不扣积分只看任务名下有没有用量**：全确定性方案的引擎不调模型、不调 OCR，
+    任务名下没有用量流水，结算按用量算成本（``services/billing.py`` ``settle_task_consumption``），成本为 0 则销售点数为 0；
+    含模型检查项的方案（任务 19）失败或取消时，已产生的用量照常结算。
+    """
+    from backend.services.blind_check_engine import lock_running_task
+
+    message = str(message)[:2_000]
+    current = await lock_running_task(db, task.id)
+    if current is not None and current.status == "running":
+        task.status = "failed"
+        task.error_message = message
+        task.completed_at = utc_now()
+        await db.commit()
+    else:
+        await db.rollback()
+        if current is not None and current.status == "cancelled":
+            publish("status", cancelled_task_payload(task))
+            return {"status": "cancelled"}
+    publish("error", {"message": message})
+    publish("status", {"status": "failed"})
+    return {"status": "error", "message": message}
+
+
+async def _run_scheme_task(db: Any, task: Any, *, session_factory: Any, cancel_event: asyncio.Event) -> dict[str, Any]:
+    """方案化流程（web / 插件新流程）的执行分支：调服务端检查引擎，按方案快照逐项判定并落库。
+
+    调用方在同一个会话里持有已认领（``running``）的任务行；引擎用同一个会话读写、一个事务提交。
+    执行中被中止走与旧流程同一个 ``_finish_cancelled``（落库与通知口径不变，非用户原因结算减免）。
+    """
+    from backend.services.blind_check_engine import SchemeCheckCancelled, SchemeCheckError, run_scheme_check
+
+    task_id = task.id
+
+    def publish(event_type: str, data: dict[str, Any]) -> None:
+        _publish(task_id, event_type, data)
+
+    try:
+        result = await run_scheme_check(task, db, cancel_event=cancel_event, publish=publish)
+    except SchemeCheckCancelled:
+        result = {"status": "cancelled"}
+    except SchemeCheckError as exc:
+        logger.warning("Blind check task %s could not run the engine: %s", task_id, exc.message)
+        return await _fail_scheme_task(db, task, exc.message, publish)
+    if result.get("status") == "cancelled":
+        # 值区分语义：cancel / 旧值 "1" = 用户点取消；stop = 页面关闭等，落库不动。
+        signal = _read_signal(task_id)
+        user_cancelled = signal in {SIGNAL_CANCEL, _LEGACY_SIGNAL}
+        return await _finish_cancelled(task_id, session_factory, user_cancelled=user_cancelled)
+    publish("result", {"status": "completed", "summary": result["summary"], "violation_count": result["violation_count"]})
+    publish("status", {"status": "completed"})
+    return {"status": "completed", "summary": result["summary"], "violation_count": result["violation_count"]}
+
+
+def _scheme_has_model_items(task: Any) -> bool:
+    """方案快照里有没有启用的、要调模型的检查项：登记了 ``model_func``、没有停用、要求不为空。"""
+    from backend.services.blind_check_engine.registry import CHECKS
+
+    snapshot = getattr(task, "scheme_snapshot", None)
+    items = snapshot.get("items") if isinstance(snapshot, dict) else None
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("enabled", True) is False or not str(item.get("raw") or "").strip():
+            continue
+        spec = CHECKS.get((str(item.get("group_key")), str(item.get("item_key"))))
+        if spec is not None and spec.model_func is not None:
+            return True
+    return False
+
+
+async def _scheme_usage_context(db: Any, task: Any) -> Any:
+    """方案里含模型检查项时设置用量上下文（任务 19）：模型调用的用量记在暗标任务名下，归属与旧流程相同
+    （``UsageContext`` 的 ``task_id`` 是暗标任务 id；结算、收尾按 ``blind_check`` 任务类型走现有路径）。
+
+    全是确定性检查项的方案返回 None——不设置上下文，任务名下零用量（任务 35）。用户信息读完即提交，检查期间不占事务。
+    """
+    if not _scheme_has_model_items(task):
+        return None
+    from backend.services.usage_context import UsageContext, set_usage_context
+
+    user = (await db.execute(select(User).where(User.id == task.user_id))).scalar_one_or_none()
+    await db.commit()
+    return set_usage_context(
+        UsageContext(
+            external_user_id=user.external_user_id if user else None,
+            local_user_id=task.user_id,
+            user_name=(user.username if user else task.user_id) or task.user_id,
+            enterprise_name=user.enterprise_name if user else None,
+            interior_user=bool(user.interior_user) if user else False,
+            project_id=None,
+            task_id=task.id,
+            todo_id=None,
+        )
+    )
+
+
 async def _run_blind_check(task_id: str) -> dict[str, Any]:
     session_factory, engine = _new_session_factory()
     cancel_event = asyncio.Event()
@@ -306,6 +418,19 @@ async def _run_blind_check(task_id: str) -> dict[str, Any]:
             )
             if task is None:
                 return {"status": "ignored", "message": "任务不存在、已结束或已由其他 worker 认领"}
+            # 按来源分流：方案化流程走服务端引擎，不进下面的旧插件流程；
+            # 旧流程（plugin_legacy）从下一行起一字不改。
+            if _task_channel(task) != CHANNEL_PLUGIN_LEGACY:
+                # 方案里有要调模型的检查项（语义类）：先设置用量上下文，模型调用记在暗标任务名下；
+                # 全是确定性检查项的方案不设置，任务名下零用量。收尾沿用 finally 里的 finalize_task_usage。
+                usage_token = await _scheme_usage_context(db, task)
+                try:
+                    return await _run_scheme_task(db, task, session_factory=session_factory, cancel_event=cancel_event)
+                finally:
+                    if usage_token is not None:
+                        from backend.services.usage_context import reset_usage_context
+
+                        reset_usage_context(usage_token)
             session = (
                 await db.execute(
                     select(VstoToolSession).where(VstoToolSession.id == task.tool_session_id)

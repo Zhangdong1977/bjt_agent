@@ -166,6 +166,26 @@ async def authorize_billable_task_start(
     return await get_sales_config(db)
 
 
+async def authorize_free_task_start(db: AsyncSession, *, user_id: str):
+    """Lock the wallet and validate account-level concurrency — with no balance gate.
+
+    方案化暗标检查里「启用的检查项都不产生模型 / OCR 用量」的免费任务从这里发起（决定 8 / 9，任务 35）：
+    零余额用户也能用。与 :func:`authorize_billable_task_start` 只差一步——不比余额；其余照旧：
+
+    * 钱包行照锁。它是同账号并发提交的串行化点：后到的请求要等先到的提交完才看得到它建的任务，
+      所以「同一文档只允许一个进行中的检查」与并发闸门都不会被竞速绕过。
+    * 账号级并发闸门照过：免费任务同样计入「未结算任务数」，超限照常 409。
+      免费检查跑完即结算，很快把名额让出来。
+
+    余额不读，所以也不触发额度过期（那是给「读余额」保鲜的，这条路上没有余额可读）。
+    调用方必须先把「免费」落定到任务行（方案快照的 ``billing.mode``）：结算只认那一行，不读钱包现值。
+    """
+
+    await ensure_wallet(db, user_id, for_update=True)
+    await _reject_active_task_limit(db, user_id=user_id, max_active_tasks=None)
+    return await get_sales_config(db)
+
+
 async def _reject_active_task_limit(
     db: AsyncSession, *, user_id: str, max_active_tasks: int | None
 ) -> None:

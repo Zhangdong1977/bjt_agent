@@ -96,7 +96,20 @@ const RESULT_TYPES = new Set([
   "bjt.vsto.style.describe.result",
   "bjt.vsto.style.preset.apply.result",
   "bjt.vsto.style.window.open.result",
+  // 暗标检查方案化：报告的问题树点一条 → Word 跳过去（旧流程的同名结果没有 request_id，进不了这张表）
+  "bjt.vsto.locate.result",
 ]);
+
+/** 暗标检查方案化：一处问题在文档里的位置（来自批注文档的锚点表，缺锚点时用违规记录自己的字段）。 */
+export interface SchemeLocateTarget {
+  /** text=选中违规文字 / paragraph=选中整段 / section=所在节开头 / header、footer=页眉页脚里的文字 / document=文首 */
+  kind: "text" | "paragraph" | "section" | "header" | "footer" | "document";
+  story: string;
+  paragraph_index: number | null;
+  section_index: number | null;
+  /** 在目标范围里找的文字（Word Find 的写法，`^` 要写成 `^^`）；空 = 不找文字，直接按段 / 节跳 */
+  query: string;
+}
 
 function newRequestId(prefix: string) {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -418,6 +431,13 @@ export function useVstoBridge() {
     return request({ type: "bjt.vsto.style.window.open" }, options.timeoutMs ?? 10_000) as Promise<VstoOpenStyleSettingsResult>;
   }
 
+  /** 暗标检查方案化（2026-12-24）：让 Word 跳到一处问题并选中它——段落格式类选中整段，页面设置类跳到所在节开头；
+   *  只选中、不在文档上加任何标注。documentKey 是被检查文档的身份（路径哈希）：Word 里换了一份文档时插件会拒绝。
+   *  成功回 success=true；失败回 success=false + error（一句给人看的原因）。 */
+  function locateScheme(target: SchemeLocateTarget, documentKey: string | null) {
+    return request({ type: "bjt.vsto.locate", flow: "scheme", document_key: documentKey, ...target }, 15_000);
+  }
+
   onMounted(() => {
     const bridge = webview();
     if (!bridge) return;
@@ -455,6 +475,7 @@ export function useVstoBridge() {
     listClientMaterials,
     uploadClientMaterials,
     sectionsRemove,
+    locateScheme,
     postBridge: post,
   };
 }

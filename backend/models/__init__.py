@@ -33,6 +33,8 @@ from .blind_check_task import BlindCheckTask
 from .vsto_tool_session import VstoToolSession
 from .vsto_tool_call import VstoToolCall
 from .blind_check_finding import BlindCheckFinding
+from .blind_check_item_catalog import BlindCheckItemCatalog
+from .blind_check_scheme_result import BlindCheckItemResult, BlindCheckViolation
 from .bid_draft_task import BidDraftTask
 from .bid_draft_section import BidDraftSection
 from .polish_task import PolishTask
@@ -106,6 +108,9 @@ __all__ = [
     "VstoToolSession",
     "VstoToolCall",
     "BlindCheckFinding",
+    "BlindCheckItemCatalog",
+    "BlindCheckItemResult",
+    "BlindCheckViolation",
     "BidDraftTask",
     "BidDraftSection",
     "PolishTask",
