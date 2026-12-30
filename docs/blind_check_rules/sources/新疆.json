@@ -1,0 +1,44 @@
+{
+  "province": "新疆",
+  "seq": 25,
+  "collected_at": "2026-12-23",
+  "spreadsheet": {
+    "title": "新疆 某工程总承包项目招标文件 投标人须知 技术标（暗标）编制与排版要求",
+    "doc_no": "",
+    "issuer": "",
+    "published_on": "",
+    "level": "项目招标文件",
+    "main_url": "",
+    "note": "用户提供的是某工程总承包项目招标文件的摘录（投标人须知 3.8～3.13 与技术标评审标准），没有项目名称、招标人与日期；不是自治区或行业的统一规定。"
+  },
+  "overall_status": "已提取",
+  "schemes": [
+    {
+      "id": "25-1",
+      "title": "新疆 某工程总承包项目招标文件 投标人须知 3.8～3.13 技术标（暗标）编制与排版要求（项目招标文件）",
+      "doc_no": "",
+      "issuer": "",
+      "published_on": "",
+      "effective_on": "",
+      "valid_until": "",
+      "scope": "某工程总承包项目招标（适用于初步设计完成后启动的招标）的技术标（除设计方案）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "text",
+      "source_url": "",
+      "evidence": [
+        "sources/text/新疆/新疆某工程总承包项目招标文件_投标人须知3.8至3.13技术标暗标编制要求_用户文件.txt"
+      ],
+      "item_count": 28,
+      "level_basis": [],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "用户提供的 Word 文件（文字层，首行的账号信息没有入库），是某工程总承包项目招标文件的摘录，没有项目名称、招标人与日期，也没有写格式不满足的后果（3.10.1 只对装订方式写了「予以拒绝评审」）。",
+      "admin_level": "项目层面",
+      "region": "新疆维吾尔自治区"
+    }
+  ],
+  "unresolved": [],
+  "fetched": []
+}

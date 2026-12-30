@@ -1,0 +1,159 @@
+{
+  "province": "甘肃",
+  "seq": 3,
+  "collected_at": "2026-12-23",
+  "spreadsheet": {
+    "title": "关于在全省工程建设领域试行暗标评审工作的通知",
+    "doc_no": "甘发改法规规〔2026〕7号",
+    "issuer": "甘肃省发展和改革委员会、甘肃省住房和城乡建设厅、甘肃省交通运输厅、甘肃省水利厅、甘肃省公共资源交易中心",
+    "published_on": "2026-11-11",
+    "level": "省级专门文件",
+    "main_url": "https://ggzyjy.gansu.gov.cn/ggzyjy/c112436/202611/174424024.shtml",
+    "note": "自 2027-01-01 起在全省工程建设领域试行暗标评审；附件 1 是《投标文件技术标暗标文件排版要求样板（参考）》。"
+  },
+  "overall_status": "已提取",
+  "schemes": [
+    {
+      "id": "03-1",
+      "title": "甘肃省发展和改革委员会等 关于在全省工程建设领域试行暗标评审工作的通知（甘发改法规规〔2026〕7号）· 附件1 投标文件技术标暗标文件排版要求样板（参考）",
+      "doc_no": "甘发改法规规〔2026〕7号（附件1）",
+      "issuer": "甘肃省发展和改革委员会、甘肃省住房和城乡建设厅、甘肃省交通运输厅、甘肃省水利厅、甘肃省公共资源交易中心",
+      "published_on": "2026-11-11",
+      "effective_on": "2027-01-01",
+      "valid_until": "",
+      "scope": "全省依法必须招标的房屋建筑、市政基础设施、交通、水利等工程建设领域试行暗标评审（本方案对应房屋建筑和市政基础设施项目）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "text",
+      "source_url": "https://ggzyjy.gansu.gov.cn/ggzyjy/c112436/202611/174424024.shtml",
+      "evidence": [
+        "sources/text/甘肃/甘肃省技术标暗标文件排版要求样板.txt"
+      ],
+      "item_count": 25,
+      "level_basis": [],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "用户提供的 Word 文件，文字层，无 OCR；与 2026-11-11 金昌市公共资源交易网转发页上的附件 1 样板逐句相同，只有两处措辞不同（「相关证明材料在明标（商务标）中提供」「勘察、设计项目技术标中确需使用彩色图表表达的」）。省发改委、省公共资源交易网原页面访问返回 412，原件未取到。"
+    },
+    {
+      "id": "03-2",
+      "title": "甘肃省 公路项目技术标暗标文件排版要求",
+      "doc_no": "",
+      "issuer": "",
+      "published_on": "",
+      "effective_on": "",
+      "valid_until": "",
+      "scope": "公路项目技术标（暗标）的编制与排版（条款结构与甘发改法规规〔2026〕7号附件1样板相同）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "text",
+      "source_url": "",
+      "evidence": [
+        "sources/text/甘肃/甘肃省公路项目技术标暗标文件排版要求.txt"
+      ],
+      "item_count": 25,
+      "level_basis": [],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "用户提供的 Word 文件，文字层，无 OCR；正文没有发文机关、文号与日期。页数一条由招标人在投标人须知前附表设定上限，没有数值。"
+    },
+    {
+      "id": "03-3",
+      "title": "陇南市住房和城乡建设局 关于进一步规范房屋建筑和市政基础设施工程领域暗标盲评专用招标文件范本制定要求的通知（陇建发〔2025〕160号）· “暗标”编制标准",
+      "doc_no": "陇建发〔2025〕160号",
+      "issuer": "陇南市住房和城乡建设局",
+      "published_on": "2025-09-15",
+      "effective_on": "2025-09-15",
+      "valid_until": "",
+      "scope": "陇南市房屋建筑和市政基础设施工程领域暗标盲评专用招标文件范本（技术标采用“暗标”）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "ocr",
+      "source_url": "http://www.lnsggzyjy.cn/xwdt/010002/20251113/06e75a21-741c-484f-b8bb-164398010221.html",
+      "evidence": [
+        "sources/text/甘肃/陇建发2025-160号_暗标编制标准_OCR.txt",
+        "sources/text/甘肃/陇建发2025-160号_三无效投标认定情形_扫描件第3页转写.txt"
+      ],
+      "item_count": 18,
+      "level_basis": [
+        {
+          "level": "废标项",
+          "quote": "对投标文件未按“暗标”要求制作的，依据招标文件作无效投标处理。",
+          "where": "三、无效投标认定情形"
+        }
+      ],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "通知在陇南市公共资源交易网以扫描图片发布，正文经 OCR 转存；格式数值已对照扫描件第 2 页核对一致。「三、无效投标认定情形」一句按扫描件第 3 页转写。",
+      "admin_level": "市级",
+      "region": "甘肃省陇南市"
+    },
+    {
+      "id": "03-4",
+      "title": "陇南市水务局 关于进一步规范水利项目暗标盲评专用招标文件范本制定要求的通知（陇水发〔2025〕214号）· “暗标”编制标准",
+      "doc_no": "陇水发〔2025〕214号",
+      "issuer": "陇南市水务局",
+      "published_on": "2025-09-15",
+      "effective_on": "2025-09-15",
+      "valid_until": "",
+      "scope": "陇南市水利项目暗标盲评专用招标文件范本（技术标必须采取“暗标”方式编制）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "ocr",
+      "source_url": "http://www.lnsggzyjy.cn/xwdt/010002/20251031/ffad4730-c52f-44bb-b82a-9d89d2793c83.html",
+      "evidence": [
+        "sources/text/甘肃/陇水发2025-214号_暗标编制标准_OCR.txt"
+      ],
+      "item_count": 17,
+      "level_basis": [
+        {
+          "level": "废标项",
+          "quote": "违反上述任一规定的，视为无效投标。",
+          "where": "二、“暗标”编制标准 末句"
+        }
+      ],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "通知在陇南市公共资源交易网以扫描图片发布，正文经 OCR 转存；格式数值与「视为无效投标」一句已对照扫描件第 2 页核对一致。成文日期 2025年9月15日。",
+      "admin_level": "市级",
+      "region": "甘肃省陇南市"
+    },
+    {
+      "id": "03-5",
+      "title": "陇南市财政局 关于进一步规范政府采购暗标盲评专用招标文件范本制定要求的通知（陇财采〔2025〕11号）· “暗标”编制标准",
+      "doc_no": "陇财采〔2025〕11号",
+      "issuer": "陇南市财政局",
+      "published_on": "2025-09-23",
+      "effective_on": "2025-09-23",
+      "valid_until": "",
+      "scope": "陇南市政府采购暗标盲评专用招标文件范本（技术标必须采取“暗标”方式编制）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "ocr",
+      "source_url": "http://www.lnsggzyjy.cn/xwdt/010002/20251031/497b9ba5-d18e-4630-9924-42b9b0a5baf9.html",
+      "evidence": [
+        "sources/text/甘肃/陇财采2025-11号_暗标编制标准_OCR.txt"
+      ],
+      "item_count": 17,
+      "level_basis": [
+        {
+          "level": "废标项",
+          "quote": "违反上述任一规定的，视为无效投标。",
+          "where": "二、“暗标”编制标准 末句"
+        }
+      ],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "通知在陇南市公共资源交易网以扫描图片发布，正文经 OCR 转存；格式数值与「视为无效投标」一句已对照扫描件第 2 页核对一致。",
+      "admin_level": "市级",
+      "region": "甘肃省陇南市"
+    }
+  ],
+  "unresolved": [],
+  "fetched": []
+}

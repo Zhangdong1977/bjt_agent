@@ -17,6 +17,9 @@ from .billing import router as billing_router
 from .announcements import router as announcements_router
 from .system_status import router as system_status_router
 from .blind_check import router as blind_check_router
+from .blind_check_scheme import router as blind_check_scheme_router
+from .blind_check_official import router as blind_check_official_router
+from .blind_check_annotate import router as blind_check_annotate_router
 from .vsto_tools import router as vsto_tools_router
 from .admin_sales import router as admin_sales_router
 from .admin_bid_wizard import router as admin_bid_wizard_router
@@ -44,6 +47,9 @@ __all__ = [
     "announcements_router",
     "system_status_router",
     "blind_check_router",
+    "blind_check_scheme_router",
+    "blind_check_official_router",
+    "blind_check_annotate_router",
     "vsto_tools_router",
     "admin_sales_router",
     "admin_bid_wizard_router",

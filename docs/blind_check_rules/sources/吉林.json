@@ -1,0 +1,48 @@
+{
+  "province": "吉林",
+  "seq": 12,
+  "collected_at": "2026-12-23",
+  "spreadsheet": {
+    "title": "吉林省暗标部分要求",
+    "doc_no": "",
+    "issuer": "",
+    "published_on": "",
+    "level": "省级文件（正文未署发文机关）",
+    "main_url": "",
+    "note": "用户提供的 Word 文件，正文没有发文机关、文号与日期。"
+  },
+  "overall_status": "已提取",
+  "schemes": [
+    {
+      "id": "12-1",
+      "title": "吉林省 技术标文件（暗标）“盲评”编制要求",
+      "doc_no": "",
+      "issuer": "",
+      "published_on": "",
+      "effective_on": "",
+      "valid_until": "",
+      "scope": "政府采购投标文件的技术标文件（暗标）（文件用语为「盲评」要求）",
+      "draft": false,
+      "status": "已提取",
+      "text_kind": "text",
+      "source_url": "",
+      "evidence": [
+        "sources/text/吉林/吉林技术标暗标盲评要求.txt"
+      ],
+      "item_count": 36,
+      "level_basis": [
+        {
+          "level": "废标项",
+          "quote": "技术标文件（暗标）未按以下“盲评”要求制作的，为无效投标",
+          "where": "文件开头 引导句"
+        }
+      ],
+      "unmapped_items": [],
+      "value_gaps": [],
+      "needs_review": [],
+      "notes": "Word 文字层，无 OCR。正文没有发文机关、文号与日期。文件同时写明「除下述要求外，不得因暗标格式问题认定为无效投标」。"
+    }
+  ],
+  "unresolved": [],
+  "fetched": []
+}

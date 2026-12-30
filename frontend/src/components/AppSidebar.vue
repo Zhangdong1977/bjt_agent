@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useRouter, useRoute } from 'vue-router'
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import iconCheck from '@/assets/images/ui/common-icon-check.png'
 import iconCalendar from '@/assets/images/ui/common-icon-calendar.png'
@@ -14,6 +14,7 @@ const authStore = useAuthStore()
 const allMenuItems = [
   { key: '/home/check', label: '标书检查', subtitle: '创建新项目，上传标书', icon: iconCheck, internalOnly: false },
   { key: '/home/duplicate-check', label: '标书查重', subtitle: '比对两份技术投标文件', icon: iconCheck, internalOnly: false },
+  { key: '/home/blind-check', label: '暗标检查', subtitle: '按方案检查暗标编制要求', icon: iconCheck, internalOnly: false },
   { key: '/home/history', label: '历史标书', subtitle: '查看历史审查记录与报告', icon: iconCalendar, internalOnly: false },
   { key: '/home/profile', label: '用户中心', subtitle: '管理账号权限，维护个人信息', icon: iconUser, internalOnly: false },
   { key: '/home/experience', label: '标书复盘', subtitle: '复盘项目，优化审查质量', icon: iconDashboard, internalOnly: true },
@@ -36,15 +37,14 @@ const allMenuItems = [
 ]
 
 // 标书复盘 / 系统公告仅内部用户可见
+// 一级页面本身，或它的下级页面（如 /home/blind-check/:taskId 的检查报告），都算选中这一项
+function isMenuActive(path: string, key: string) {
+  return path === key || path.startsWith(`${key}/`)
+}
+
 const menuItems = computed(() =>
   allMenuItems.filter((item) => !item.internalOnly || authStore.isInteriorUser)
 )
-
-const selectedKeys = ref<string[]>([route.path])
-
-watch(() => route.path, (newPath) => {
-  selectedKeys.value = [newPath]
-})
 
 function navigate(path: string) {
   router.push(path)
@@ -58,7 +58,7 @@ function navigate(path: string) {
       <li
         v-for="item in menuItems"
         :key="item.key"
-        :class="['sidebar-item', { 'sidebar-item--active': selectedKeys.includes(item.key) }]"
+        :class="['sidebar-item', { 'sidebar-item--active': isMenuActive(route.path, item.key) }]"
         @click="navigate(item.key)"
       >
         <span class="sidebar-item__indicator"></span>

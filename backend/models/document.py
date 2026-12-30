@@ -30,10 +30,12 @@ class Document(Base):
     owner_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     # 上传通道：'web'（页面草稿，受草稿配额约束）/ 'api'（开放通道上传，
     # 不计入 Web 草稿配额、不可被 Web attach，提交任务时直接归入隐式项目）
+    # / 'blind_check'（暗标检查的待检文档：无项目、不触发解析、不进草稿列表与草稿清理，任务 06）
     source: Mapped[str] = mapped_column(
         String(20), default="web", server_default="web", nullable=False, index=True
     )
-    doc_type: Mapped[str] = mapped_column(String(50), nullable=False)  # 'tender' (招标书) or 'bid' (投标文件)
+    # 'tender'（招标书）/ 'bid'（投标文件）/ 'blind_check'（暗标检查的待检文档）
+    doc_type: Mapped[str] = mapped_column(String(50), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     file_path: Mapped[str] = mapped_column(String(500), nullable=False)
     parsed_html_path: Mapped[str | None] = mapped_column(String(500), nullable=True)

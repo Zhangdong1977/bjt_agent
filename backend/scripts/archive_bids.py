@@ -9,10 +9,19 @@
       # 重验本地批次；--extract-to=验证通过后顺带把解密文件落到该目录/<unit_id>/（明文，看完即删）
   python backend/scripts/archive_bids.py restore                # 从本地归档回放
   python backend/scripts/archive_bids.py cleanup-staging [--older-than-days 14]
+  python backend/scripts/archive_bids.py plan --include-blind-check   # 盘点时带上暗标上传件与批注件
+  python backend/scripts/archive_bids.py run --include-blind-check    # 同上，归档下线这两类文件
 
 新机器直接跑向导：连接探测失败会交互式收集 主机/用户/跳板（记忆到
 ~/.bjt_archive.cfg，密码每次运行输入一次、绝不保存）。登录默认用户名+密码
 （需 pip install paramiko）；也可 --identity 指定私钥改密钥登录。
+
+暗标检查（方案化流程）的两类文件——待检文档上传件 ``workspace/{user_id}/_blind_check/`` 与批注件
+``…/_blind_check/annotated/{task_id}.docx``——**只在显式传 ``--include-blind-check`` 时处理**，
+归档下线工具默认不碰它们（不选成孤儿文档单元、清扫也跳过该目录）。原因：该不该删要看暗标任务的
+状态——进行中的检查还在读这份文件，只按文档表的 updated_at 判断会把进行中的检查正在用的文件删掉。
+开启后按与审查一致的保留期（最后一次活动起 7 天，进行中或计费未结算的任务所在的上传件不入选）
+走同一套三重门归档下线；任务与报告留在库里（DB 一行不动），文件删除后下载接口回 410。
 
 runbook：sales/doc/workspace/24-bid-archive-offload.md。
 """
@@ -43,7 +52,7 @@ try:  # Windows 控制台中文输出兜底
 except Exception:
     pass
 
-VERSION = "1.4.6"
+VERSION = "1.5.0"
 PASS_ENV = "BJT_ARCHIVE_PASS"
 INNER_DIR = "__archive__"  # 加密包内的元数据目录（manifest / db 快照）
 DEFAULT_RETENTION_DAYS = 7
@@ -65,6 +74,28 @@ DOC_PATH_COLUMNS = (
     "source_snapshot_path",
     "parsed_images_dir",  # 目录
 )
+
+# ── 暗标检查（方案化流程）的文件：待检文档上传件 + 带批注的文档副本 ──────────────
+# 三个标记值与 backend/api/documents.py 的 BLIND_CHECK_DOC_TYPE / BLIND_CHECK_DOC_SOURCE /
+# BLIND_CHECK_DOC_STATUS 一致。本脚本在节点上是从暂存区单独执行的，不 import backend，
+# 所以在这里抄一份常量；那边改了这里要跟着改。
+BLIND_DOC_TYPE = "blind_check"
+BLIND_DOC_SOURCE = "blind_check"
+BLIND_DOC_STATUS = "ready"
+# 落盘位置（与 api/documents.py 的上传、services/blind_check_annotate.py 的批注件一致）：
+#   workspace/{user_id}/_blind_check/<文件>                            上传件
+#   workspace/{user_id}/_blind_check/annotated/<task_id>.v2.docx       批注件（不在 documents 表里）
+#   workspace/{user_id}/_blind_check/annotated/<task_id>.v2.anchors.json  批注件的锚点表（页面预览用）
+BLIND_DOC_DIR = "_blind_check"
+BLIND_ANNOTATED_DIR = "annotated"
+#: 批注件旁边的锚点表后缀（与 services/blind_check_annotate.py 的落盘规则一致；那边改了这里要跟着改）
+ANNOTATED_MANIFEST_SUFFIX = ".anchors.json"
+# 暗标单元类型（只有 --include-blind-check 时才入选）：
+#   blind_doc   = 一份上传件 + 指向它的全部任务的批注件，key = documents.id
+#   blind_annot = 待检文档行已不在、只剩批注件的任务，key = blind_check_tasks.id
+BLIND_DOC_UNIT = "blind_doc"
+BLIND_ANNOT_UNIT = "blind_annot"
+BLIND_UNIT_TYPES = (BLIND_DOC_UNIT, BLIND_ANNOT_UNIT)
 
 # workspace 顶级服务目录（清扫/围栏判断用）
 SERVICE_TOPDIRS = {"bid-wizard", "bid-draft", "blind-check", "knowledge",
@@ -452,6 +483,17 @@ def node_py(target, node_args, pass_env=None):
                     live_stderr=True)  # 远端进度实时回显，长任务不再黑盒
 
 
+def blind_flag(args):
+    """``--include-blind-check`` 只在显式传了才转给节点模式；不传 = 节点侧不处理暗标上传件与批注件。"""
+    return ["--include-blind-check"] if getattr(args, "include_blind_check", False) else []
+
+
+def add_blind_opt(parser):
+    parser.add_argument(
+        "--include-blind-check", action="store_true",
+        help="同时归档下线暗标检查的待检文档上传件与批注件（默认不处理这两类文件）")
+
+
 def node_json(target, node_args, pass_env=None):
     return json.loads(node_py(target, node_args, pass_env=pass_env)
                       .stdout.decode("utf-8"))
@@ -529,6 +571,25 @@ class NodeCtx:
         kp = (self.ws_root / "knowledge").resolve()
         return kp == rp or kp in rp.parents
 
+    # ── 暗标单元专用的围栏 ───────────────────────────────────────────────────
+    def blind_dir(self, user_id) -> Path:
+        """某个用户的暗标文件目录：workspace/{user_id}/_blind_check/（经 symlink 解析后的真实路径）。"""
+        return (self.ws_root / str(user_id) / BLIND_DOC_DIR).resolve()
+
+    def in_blind_dir(self, abs_path: Path, user_id) -> bool:
+        """暗标单元只收集落在这个用户 _blind_check/ 目录里面的文件。
+
+        比通用围栏（workspace 根内）更严：暗标单元的文件位置来自 documents 的路径列和任务表的批注件列，
+        万一登记的路径不对（指到别的目录、别的用户、knowledge/，或带 ..），这里把它挡在外面——
+        跳过这个文件、不删，也不中止整批。
+        """
+        try:
+            rp = abs_path.resolve()
+            root = self.blind_dir(user_id)
+        except OSError:
+            return False
+        return self.ws_root in rp.parents and root in rp.parents
+
 
 # ── 选择逻辑：哪些单元可以归档 ────────────────────────────────────────────
 
@@ -581,26 +642,106 @@ async def select_project_units(ctx, days):
 
 
 async def select_orphan_doc_units(ctx, days):
-    """孤儿文档：project_id 为空（_drafts/_api），安静 N 天且不在解析中。"""
+    """孤儿文档：project_id 为空（_drafts/_api），安静 N 天且不在解析中。
+
+    暗标检查的待检文档也是 project_id 为空的行，但**不在这里处理**：它们连同批注件只在显式传
+    ``--include-blind-check`` 时由暗标单元处理（:func:`select_blind_doc_units` /
+    :func:`select_blind_annot_units`，入选前先看暗标任务的状态），这里按类型 / 来源标记一律排除——
+    否则进行中的暗标检查所用到的文件会被当成孤儿文档清掉。
+
+    「不在解析中」写成 ``status != ALL(...)``：PostgreSQL 里 ``!= ANY(数组)`` 只要数组里有两个不同的值
+    就恒为真（v1.5.0 之前这里是 ``!= ANY``，这个条件实际不生效）。
+    """
     db = await ctx.db()
     rows = await db.fetch(
         """SELECT id, owner_user_id, updated_at FROM documents
            WHERE project_id IS NULL
-             AND status != ANY($2::text[])
+             AND status != ALL($2::text[])
+             AND NOT (doc_type = $3 OR source = $4)
              AND updated_at < now() - make_interval(days => $1)
            ORDER BY updated_at ASC""",
-        days, list(DOC_ACTIVE))
+        days, list(DOC_ACTIVE), BLIND_DOC_TYPE, BLIND_DOC_SOURCE)
     return [{"type": "orphan_doc", "key": r["id"], "user_id": r["owner_user_id"],
              "last_activity": r["updated_at"].isoformat()} for r in rows]
 
 
+async def select_blind_doc_units(ctx, days):
+    """暗标待检文档单元（key = documents.id）：上传件 + 指向它的全部任务的批注件。
+
+    入选条件（保留期的取法与审查一致：从最后一次活动起算 N 天）：
+      · 是暗标上传件：类型或来源带标记、状态 ready、没有项目、归属用户明确；
+      · 指向它的暗标任务**全部终态**（进行中的检查要读这份文件）且**计费全部结算**；
+      · 安静 N 天：最后一次活动 = 文档 updated_at 与各任务 updated_at 的最大值；任务的 updated_at
+        在状态落定时刷新，所以对有任务的文档就是「最后一次检查结束起 N 天」；
+      · 没有任务关联的上传件（用户上传后没发起检查）同样入选，按文档 updated_at 起算 N 天。
+    上传被拒的留痕行（状态 failed，磁盘上没有文件）不入选。
+    """
+    db = await ctx.db()
+    rows = await db.fetch(
+        """
+        WITH tasks AS (
+          SELECT document_id,
+                 COUNT(*)                                                        AS task_count,
+                 MAX(updated_at)                                                 AS last_activity,
+                 SUM(CASE WHEN status != ALL($2::text[]) THEN 1 ELSE 0 END)       AS active,
+                 SUM(CASE WHEN billing_status = ANY($3::text[]) THEN 1 ELSE 0 END) AS unsettled
+          FROM blind_check_tasks
+          WHERE document_id IS NOT NULL
+          GROUP BY document_id
+        )
+        SELECT d.id, d.owner_user_id,
+               GREATEST(d.updated_at, COALESCE(t.last_activity, d.updated_at)) AS last_activity
+        FROM documents d
+        LEFT JOIN tasks t ON t.document_id = d.id
+        WHERE d.project_id IS NULL
+          AND d.owner_user_id IS NOT NULL
+          AND (d.doc_type = $4 OR d.source = $4)
+          AND d.status = $5
+          AND GREATEST(d.updated_at, COALESCE(t.last_activity, d.updated_at))
+              < now() - make_interval(days => $1)
+          AND COALESCE(t.active, 0) = 0
+          AND COALESCE(t.unsettled, 0) = 0
+        ORDER BY last_activity ASC
+        """,
+        days, list(TASK_TERMINAL), list(BILLING_UNSETTLED), BLIND_DOC_TYPE, BLIND_DOC_STATUS)
+    return [{"type": BLIND_DOC_UNIT, "key": r["id"], "user_id": r["owner_user_id"],
+             "last_activity": r["last_activity"].isoformat()} for r in rows]
+
+
+async def select_blind_annot_units(ctx, days):
+    """只剩批注件的暗标任务单元（key = blind_check_tasks.id）：待检文档行已不在，批注件还在。
+
+    入选条件与旧流程的暗标任务目录（:func:`select_blind_units`）一致：任务终态 + 计费结算 +
+    安静 N 天（按任务 updated_at）。待检文档行还在的任务不在这里——它的批注件随上传件所在的
+    文档单元（:func:`select_blind_doc_units`）一起处理。
+    """
+    db = await ctx.db()
+    rows = await db.fetch(
+        """SELECT t.id, t.user_id, t.updated_at FROM blind_check_tasks t
+           WHERE t.annotated_file_path IS NOT NULL
+             AND t.user_id IS NOT NULL
+             AND (t.document_id IS NULL
+                  OR NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = t.document_id))
+             AND t.status = ANY($2::text[])
+             AND t.billing_status != ALL($3::text[])
+             AND t.updated_at < now() - make_interval(days => $1)
+           ORDER BY t.updated_at ASC""",
+        days, list(TASK_TERMINAL), list(BILLING_UNSETTLED))
+    return [{"type": BLIND_ANNOT_UNIT, "key": r["id"], "user_id": r["user_id"],
+             "last_activity": r["updated_at"].isoformat()} for r in rows]
+
+
 async def select_blind_units(ctx, days):
-    """暗标任务目录（mini-agent 草稿区，用户 Word 派生物）：终态+结算+安静 N 天。"""
+    """暗标任务目录（mini-agent 草稿区，用户 Word 派生物）：终态+结算+安静 N 天。
+
+    「已结算」写成 ``billing_status != ALL(...)``：``!= ANY(数组)`` 在 PostgreSQL 里恒为真，
+    v1.5.0 之前这里写的正是 ``!= ANY``，「计费未结算的不归档」实际没有生效。
+    """
     db = await ctx.db()
     rows = await db.fetch(
         """SELECT id, user_id, updated_at FROM blind_check_tasks
            WHERE status = ANY($2::text[])
-             AND billing_status != ANY($3::text[])
+             AND billing_status != ALL($3::text[])
              AND updated_at < now() - make_interval(days => $1)
            ORDER BY updated_at ASC""",
         days, list(TASK_TERMINAL), list(BILLING_UNSETTLED))
@@ -613,6 +754,8 @@ async def sweep_collect(ctx, user_id, cutoff_ts):
 
     范围：该用户目录下 _drafts/_api/无 DB 项目行的目录 中 mtime<cutoff 的文件；
     保护：DB documents 行引用中的文件（活跃草稿）、在册项目目录、knowledge。
+    不进范围：``_blind_check/``（暗标上传件与批注件）——批注件不在 documents 表里，按这里的规则
+    会被当成无引用文件按 mtime 清掉，而该不该删要看暗标任务的状态，所以只交给显式开启的暗标单元。
     """
     db = await ctx.db()
     user_dir = ctx.ws_root / user_id
@@ -633,6 +776,8 @@ async def sweep_collect(ctx, user_id, cutoff_ts):
     out = []
     for entry in sorted(user_dir.iterdir()):
         if not entry.is_dir() or entry.name in SERVICE_TOPDIRS:
+            continue
+        if entry.name == BLIND_DOC_DIR:
             continue
         if entry.name not in ("_drafts", "_api") and entry.name in known_projects:
             continue  # 在册项目目录交给项目单元
@@ -664,11 +809,16 @@ async def select_sweep_units(ctx, days):
     return units
 
 
-async def select_units(ctx, days):
-    return (await select_project_units(ctx, days)
-            + await select_orphan_doc_units(ctx, days)
-            + await select_blind_units(ctx, days)
-            + await select_sweep_units(ctx, days))
+async def select_units(ctx, days, include_blind_check=False):
+    """全部可归档单元。暗标上传件 / 批注件（``blind_*``）只在 ``include_blind_check`` 为真时入选。"""
+    units = (await select_project_units(ctx, days)
+             + await select_orphan_doc_units(ctx, days)
+             + await select_blind_units(ctx, days)
+             + await select_sweep_units(ctx, days))
+    if include_blind_check:
+        units += await select_blind_doc_units(ctx, days)
+        units += await select_blind_annot_units(ctx, days)
+    return units
 
 
 async def blocker_stats(ctx):
@@ -704,7 +854,12 @@ async def collect_unit_files(ctx, unit, with_hash=True, archive_start_ts=None,
     archive_start_ts: 删除阶段传入（= 打包开始时刻），mtime 晚于它的文件
     跳过不删（归档后新落盘的文件留给下一批）。
     retention_days: 清扫单元在选择/打包阶段的文件年龄口径（与选择一致）。
+
+    暗标单元（``blind_*``）的文件位置全部来自 DB 里登记的路径，除了通用围栏还要过
+    :meth:`NodeCtx.in_blind_dir`（必须在该用户的 ``_blind_check/`` 里）；登记得不对的路径跳过、不删。
     """
+    if unit["type"] in BLIND_UNIT_TYPES and not unit.get("user_id"):
+        return []  # 暗标单元没有归属用户就划不出 _blind_check/ 这个围栏：宁可不清
 
     def take(p, out):
         try:
@@ -712,6 +867,10 @@ async def collect_unit_files(ctx, unit, with_hash=True, archive_start_ts=None,
                 return  # 拒绝符号链接，避免打包/校验歧义
             rp = p.resolve()
             if not rp.is_file() or ctx.under_knowledge(rp):
+                return
+            if unit["type"] in BLIND_UNIT_TYPES and not ctx.in_blind_dir(rp, unit["user_id"]):
+                log_evt(None, "blind_fence_skip", path=str(rp),
+                        reason="不在该用户的 _blind_check 目录内，不归档也不删除")
                 return
             ctx.fence(rp)
             st = rp.stat()
@@ -721,6 +880,14 @@ async def collect_unit_files(ctx, unit, with_hash=True, archive_start_ts=None,
             return
         out.append((rp, ctx.rel_of(rp),
                     sha256_file(rp) if with_hash else None, st.st_size))
+
+    def take_annotated(p, out):
+        """批注件连同它的锚点表（``<task>.v2.docx`` 旁边的 ``<task>.v2.anchors.json``，页面预览用）一起归档、
+        一起还原、一起删；锚点表不在（旧格式的批注件）就只处理批注件。"""
+        take(p, out)
+        name = str(p)
+        if name.endswith(".docx"):
+            take(Path(name[:-len(".docx")] + ANNOTATED_MANIFEST_SUFFIX), out)
 
     def walk_dir(d, out):
         if not d.is_dir():
@@ -759,6 +926,33 @@ async def collect_unit_files(ctx, unit, with_hash=True, archive_start_ts=None,
                 take(Path(v), files)
     elif unit["type"] == "blind_check":
         walk_dir(ctx.ws_root / "blind-check" / unit["key"], files)
+    elif unit["type"] == BLIND_DOC_UNIT:
+        # 上传件本身（documents 的路径列；暗标上传件只有 file_path，其余列留作以后）+ 指向它的全部任务的批注件
+        db = await ctx.db()
+        row = await db.fetchrow(
+            "SELECT project_id, " + ", ".join(DOC_PATH_COLUMNS) +
+            " FROM documents WHERE id = $1", unit["key"])
+        if row is None or row["project_id"]:
+            return []  # 行已消失或已关联项目：都不是暗标上传件的形态
+        for col in DOC_PATH_COLUMNS:
+            v = row[col]
+            if not v:
+                continue
+            if col == "parsed_images_dir":
+                walk_dir(Path(v), files)
+            else:
+                take(Path(v), files)
+        for r in await db.fetch(
+                "SELECT annotated_file_path FROM blind_check_tasks"
+                " WHERE document_id = $1 AND annotated_file_path IS NOT NULL", unit["key"]):
+            take_annotated(Path(r["annotated_file_path"]), files)
+    elif unit["type"] == BLIND_ANNOT_UNIT:
+        db = await ctx.db()
+        row = await db.fetchrow(
+                "SELECT annotated_file_path FROM blind_check_tasks WHERE id = $1", unit["key"])
+        if row is None or not row["annotated_file_path"]:
+            return []
+        take_annotated(Path(row["annotated_file_path"]), files)
     elif unit["type"] == "sweep":
         # 选择/打包阶段按保留期口径；删除阶段一律以打包开始时刻为界
         cutoff = archive_start_ts if archive_start_ts is not None \
@@ -796,6 +990,13 @@ async def db_snapshot(ctx, unit):
     elif unit["type"] == "blind_check":
         snap["blind_check_tasks"] = await rows("blind_check_tasks", "id = $1",
                                                unit["key"])
+    elif unit["type"] == BLIND_DOC_UNIT:
+        snap["documents"] = await rows("documents", "id = $1", unit["key"])
+        snap["blind_check_tasks"] = await rows("blind_check_tasks", "document_id = $1",
+                                               unit["key"])
+    elif unit["type"] == BLIND_ANNOT_UNIT:
+        snap["blind_check_tasks"] = await rows("blind_check_tasks", "id = $1",
+                                               unit["key"])
     return snap
 
 
@@ -823,8 +1024,10 @@ def cmd_node_plan(args):
     ctx = NodeCtx()
 
     async def run():
-        units = await select_units(ctx, args.retention_days)
+        units = await select_units(ctx, args.retention_days,
+                                  include_blind_check=args.include_blind_check)
         out = {"retention_days": args.retention_days,
+               "include_blind_check": bool(args.include_blind_check),
                "blockers": await blocker_stats(ctx), "units": [],
                "total_units": 0, "total_files": 0, "total_bytes": 0}
         for u in units:
@@ -853,10 +1056,12 @@ def cmd_node_archive(args):
     os.chmod(batch_dir, 0o700)
     audit = open(batch_dir / "audit.jsonl", "a", encoding="utf-8")
     started_ts = time.time()
-    log_evt(audit, "archive_start", batch=batch_id, retention=args.retention_days)
+    log_evt(audit, "archive_start", batch=batch_id, retention=args.retention_days,
+            include_blind_check=bool(args.include_blind_check))
 
     async def run():
-        units = await select_units(ctx, args.retention_days)
+        units = await select_units(ctx, args.retention_days,
+                                   include_blind_check=args.include_blind_check)
         max_bytes = int(args.max_bytes) if args.max_bytes else None
         # 选批只用 stat 体积（不读内容不做哈希），凑满上限即停止扫描；
         # 只有入选单元才在打包阶段读内容做哈希——300G workspace 选 2G 的批
@@ -895,6 +1100,8 @@ def cmd_node_archive(args):
         manifest = {"version": 1, "batch_id": batch_id,
                     "created_at": now_iso(), "archive_started_ts": started_ts,
                     "script_version": VERSION, "retention_days": args.retention_days,
+                    # 本批是否包含暗标上传件 / 批注件；purge 的逐单元复查按同一范围做（旧批次没有这个键 = 不含）
+                    "include_blind_check": bool(args.include_blind_check),
                     "hostname": socket.gethostname(),
                     "workspace_root": str(ctx.ws_root),
                     "units": [], "total_bytes": 0, "total_files": 0}
@@ -1047,11 +1254,14 @@ def cmd_node_purge(args):
     log_evt(audit, "purge_start", batch=args.batch_id)
     start_ts = manifest["archive_started_ts"]
     retention = manifest["retention_days"]
+    # 门 3 的复查范围与打包时一致：批次里有没有暗标单元以批次清单为准（没有这个键的旧批次 = 没有）
+    include_blind = bool(manifest.get("include_blind_check"))
 
     async def run():
         # 门 3：逐单元活跃复查（归档后用户新起任务则跳过该单元）
         eligible = {u["type"] + ":" + u["key"]
-                    for u in await select_units(ctx, retention)}
+                    for u in await select_units(ctx, retention,
+                                                include_blind_check=include_blind)}
         result = {"batch_id": args.batch_id, "units": [], "files_deleted": 0,
                   "bytes_freed": 0, "cache_files_deleted": 0, "cache_bytes_freed": 0,
                   "skipped": []}
@@ -1071,6 +1281,17 @@ def cmd_node_purge(args):
                     continue
             elif u["type"] == "sweep":
                 unit["user_id"] = u["key"]
+            elif u["type"] in BLIND_UNIT_TYPES:
+                # 归属用户用来划 _blind_check/ 围栏：上传件单元看文档行，批注件单元看任务行
+                unit["user_id"] = await db.fetchval(
+                    "SELECT owner_user_id FROM documents WHERE id = $1" if u["type"] == BLIND_DOC_UNIT
+                    else "SELECT user_id FROM blind_check_tasks WHERE id = $1", u["key"])
+                if not unit["user_id"]:
+                    result["skipped"].append({"unit": tag, "reason": "DB 行已消失"})
+                    continue
+            elif u["type"] not in ("orphan_doc", "blind_check"):
+                result["skipped"].append({"unit": tag, "reason": "未知单元类型"})
+                continue
             files = await collect_unit_files(ctx, unit, with_hash=False,
                                              archive_start_ts=start_ts,
                                              retention_days=retention)
@@ -1092,6 +1313,9 @@ def cmd_node_purge(args):
                     prune_empty_dirs(ctx, ctx.ws_root / "bid-wizard" / wid["id"])
             elif u["type"] == "blind_check":
                 prune_empty_dirs(ctx, ctx.ws_root / "blind-check" / u["key"])
+            elif u["type"] in BLIND_UNIT_TYPES:
+                # 只在该用户的 _blind_check/ 里收空目录（annotated/、_blind_check/ 本身）；用户目录不动
+                prune_empty_dirs(ctx, ctx.blind_dir(unit["user_id"]))
             result["units"].append({"unit_id": u["unit_id"], "files": len(files),
                                     "bytes": fb})
             log_evt(audit, "unit_purged", unit=u["unit_id"], files=len(files))
@@ -1405,7 +1629,8 @@ def verify_batch(local_dir: Path, passphrase, extract_to=None):
 
 
 def show_plan(plan):
-    print(f"\n── 可归档（保留期 {plan['retention_days']} 天）──")
+    scope = "，含暗标上传件与批注件" if plan.get("include_blind_check") else "，不含暗标上传件与批注件"
+    print(f"\n── 可归档（保留期 {plan['retention_days']} 天{scope}）──")
     agg = {}
     for u in plan["units"]:
         a = agg.setdefault(u["type"], [0, 0, 0])
@@ -1446,6 +1671,9 @@ def cmd_run(args):
     apply_ssh_overrides(args)
     print(f"== bjt-agent 标书归档下线 v{VERSION} ==")
     print(f"目标: {TARGETS[target]['desc']}")
+    print("范围: 项目 / 孤儿文档 / 旧流程暗标任务目录 / 清扫"
+          + ("＋暗标上传件与批注件（--include-blind-check）" if args.include_blind_check
+             else "（暗标上传件与批注件不处理；要处理请加 --include-blind-check）"))
     archive_root = Path(args.archive_root or cfg.get("archive_root") or
                         ask("本地归档根目录", "E:\\bjt-archive"))
     archive_root.mkdir(parents=True, exist_ok=True)
@@ -1461,7 +1689,8 @@ def cmd_run(args):
           f"  暂存可用 {fmt_bytes(env['staging_free'])}  {env['openssl']}")
 
     print("\n[2/6] 生成归档计划（只读）…")
-    plan = node_json(target, ["plan", "--retention-days", str(args.retention_days)])
+    plan = node_json(target, ["plan", "--retention-days", str(args.retention_days)]
+                     + blind_flag(args))
     if not plan["units"]:
         print("没有可归档单元，结束。")
         return
@@ -1479,7 +1708,7 @@ def cmd_run(args):
         return
 
     print("\n[3/6] 远端打包加密…")
-    na = ["archive", "--retention-days", str(args.retention_days)]
+    na = ["archive", "--retention-days", str(args.retention_days)] + blind_flag(args)
     if max_gb:
         na += ["--max-bytes", str(int(max_gb * 1024 ** 3))]
     summary = node_json(target, na, pass_env={PASS_ENV: passphrase})
@@ -1543,7 +1772,7 @@ def cmd_run(args):
 def cmd_plan(args):
     apply_ssh_overrides(args)
     plan = node_json(args.target,
-                     ["plan", "--retention-days", str(args.retention_days)])
+                     ["plan", "--retention-days", str(args.retention_days)] + blind_flag(args))
     if plan["units"]:
         show_plan(plan)
     else:
@@ -1658,12 +1887,14 @@ def main():
     p.add_argument("--no-purge", action="store_true")
     p.add_argument("--yes", action="store_true",
                    help="跳过交互确认（口令仍需输入或环境变量）")
+    add_blind_opt(p)
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("plan", help="只读盘点")
     p.add_argument("--target", choices=list(TARGETS), default="prod")
     add_ssh_opts(p)
     p.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
+    add_blind_opt(p)
     p.set_defaults(func=cmd_plan)
 
     p = sub.add_parser("verify", help="手动重验本地批次")
@@ -1692,16 +1923,19 @@ def main():
 
     q = nsub.add_parser("plan")
     q.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
+    add_blind_opt(q)
     q.set_defaults(func=cmd_node_plan)
 
     q = nsub.add_parser("archive")
     q.add_argument("--batch-id", default=None)
     q.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
     q.add_argument("--max-bytes", type=int, default=None)
+    add_blind_opt(q)
     q.set_defaults(func=cmd_node_archive)
 
     q = nsub.add_parser("purge")
-    q.add_argument("--batch-id", required=True)
+    q.add_argument("--batch-id", required=True,
+                   help="要删除的批次；是否含暗标单元以批次的 batch_manifest.json 为准")
     q.set_defaults(func=cmd_node_purge)
 
     q = nsub.add_parser("extract")

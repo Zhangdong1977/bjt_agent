@@ -39,6 +39,20 @@ DUPLICATE_BID_TYPES = {"duplicate_left", "duplicate_right", "duplicate_bid"}
 DUPLICATE_SOURCE_TYPES = {"duplicate_tender", "duplicate_public_reference"}
 DUPLICATE_DOC_TYPES = DUPLICATE_BID_TYPES | DUPLICATE_SOURCE_TYPES
 ALL_DOC_TYPES = REVIEW_DOC_TYPES | DUPLICATE_DOC_TYPES
+# 暗标检查（方案化流程）的待检文档：独立的文档类型与来源标记
+# （doc/workspace/49-blind-check-web-scheme.md §4.6，任务 06）。
+# 与标书检查页的草稿完全隔离——只落盘、不触发 markdown 解析；不进
+# GET /documents/drafts，也就不会被页面的草稿自动清理（loadDraftDocuments 会删掉
+# 已解析的遗留草稿）扫到；不能 attach 到项目（doc_type 不在 ALL_DOC_TYPES、
+# source 也不是 web）。来源值不要用 "web"：草稿列表、草稿配额、attach 都按
+# source == "web" 圈定草稿。
+BLIND_CHECK_DOC_TYPE = "blind_check"
+BLIND_CHECK_DOC_SOURCE = "blind_check"
+# 文件已落盘、等检查引擎读取。不用 pending（等待解析）/ parsed（多处把它当成
+# 「markdown 已就绪」）——这两个状态会引导别的代码去读解析产物。
+BLIND_CHECK_DOC_STATUS = "ready"
+# 本期只收 docx；.doc 在上传校验里被拦下并提示另存为 .docx
+BLIND_CHECK_EXTENSIONS = frozenset({"docx"})
 # Production Linux/NFS limits each UTF-8 path component to 255 bytes.
 MAX_STORAGE_FILENAME_BYTES = 255
 INVALID_FILENAME_CHARS = frozenset('<>:"/\\|?*')
@@ -199,25 +213,30 @@ async def _record_rejected_upload(
     doc_type: str,
     original_filename: str,
     detail: str,
+    source: str | None = None,
 ) -> None:
     """上传被文件头判型拒收时，在 documents 表留一行 status='failed'。
 
     复盘 §6.3：解析失败不留痕，DB 看起来 100% 成功。判型拒收发生在落盘之前，同样
     需要留痕才能统计「假 .docx」的发生次数。不抛出：留痕失败不能影响给用户的 400 响应。
     留下的行 status='failed'，不占上传配额（见 _count_uploads_toward_limit）。
+
+    ``source`` 不传时沿用列默认值 ``web``（与此前逐字节一致）；暗标上传件传自己的
+    来源标记，留痕行才不会被当成草稿、也能按来源统计。
     """
     try:
-        db.add(
-            Document(
-                project_id=project_id,
-                owner_user_id=owner_user_id,
-                doc_type=doc_type,
-                original_filename=(original_filename or "")[:255],
-                file_path=_REJECTED_UPLOAD_FILE_PATH,
-                status="failed",
-                parse_error=f"{REJECTED_UPLOAD_PARSE_ERROR_PREFIX}{detail}"[:4000],
-            )
-        )
+        values: dict = {
+            "project_id": project_id,
+            "owner_user_id": owner_user_id,
+            "doc_type": doc_type,
+            "original_filename": (original_filename or "")[:255],
+            "file_path": _REJECTED_UPLOAD_FILE_PATH,
+            "status": "failed",
+            "parse_error": f"{REJECTED_UPLOAD_PARSE_ERROR_PREFIX}{detail}"[:4000],
+        }
+        if source is not None:
+            values["source"] = source
+        db.add(Document(**values))
         await db.commit()
     except Exception:
         await db.rollback()
@@ -901,17 +920,88 @@ async def upload_draft_document(
     return document
 
 
+@drafts_router.post(
+    "/blind-check",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_blind_check_document(
+    db: DBSession,
+    file: UploadFile = File(...),
+    current_user: CurrentUser = None,
+) -> Document:
+    """上传暗标检查的待检文档（方案化流程）：multipart 的 ``file``，本期只收 docx。
+
+    与 ``/documents/upload`` 的草稿不同——这里**只落盘**，不触发 markdown 解析；
+    文档用独立的类型 / 来源标记（见 ``BLIND_CHECK_DOC_TYPE``），不进标书检查页的
+    草稿列表，也不会被草稿自动清理删除。文件校验与草稿上传是同一套
+    （:func:`_validate_upload_file`）：大小、文件名、扩展名、文件头与扩展名一致。
+    发起检查用 ``POST /api/blind-check/scheme/tasks``，把这里返回的 ``id`` 作为 ``document_id``。
+    """
+    # 插件端（.NET HttpClient）上传的中文名是 RFC 2047 encoded-word；浏览器直传原名不动
+    file.filename = _decode_rfc2047_filename(file.filename)
+    try:
+        _validate_upload_file(
+            file, allowed_extensions=BLIND_CHECK_EXTENSIONS, allowed_hint="DOCX"
+        )
+    except UploadFileFormatMismatch as exc:
+        # 留痕：同草稿上传，documents 表留一行 status='failed'（带暗标来源标记）
+        await _record_rejected_upload(
+            db,
+            project_id=None,
+            owner_user_id=str(current_user.id),
+            doc_type=BLIND_CHECK_DOC_TYPE,
+            original_filename=file.filename or "",
+            detail=str(exc.detail),
+            source=BLIND_CHECK_DOC_SOURCE,
+        )
+        raise
+
+    # 落盘到 workspace/{user_id}/_blind_check/：与 _drafts / _api 并列的无项目目录。
+    # 不放在 workspace/blind-check/<task_id>——那是旧流程按任务建的服务目录。
+    blind_dir = settings.workspace_path / str(current_user.id) / "_blind_check"
+    file_path = await _save_upload_file(file, blind_dir)
+
+    document = Document(
+        project_id=None,
+        owner_user_id=current_user.id,
+        source=BLIND_CHECK_DOC_SOURCE,
+        doc_type=BLIND_CHECK_DOC_TYPE,
+        original_filename=file.filename,
+        file_path=file_path,
+        status=BLIND_CHECK_DOC_STATUS,
+    )
+    db.add(document)
+    try:
+        await db.flush()
+    except Exception:
+        # 行没进库就不留孤儿文件
+        await db.rollback()
+        Path(file_path).unlink(missing_ok=True)
+        raise
+    await db.refresh(document)
+    await db.commit()
+    # 这里故意不派发 parse_document：暗标检查读的是 docx 本身（任务 07 的引擎），
+    # 不是 markdown 解析产物。
+    return document
+
+
 @drafts_router.get("/drafts", response_model=DocumentListResponse)
 async def list_draft_documents(
     db: DBSession,
     current_user: CurrentUser,
 ) -> DocumentListResponse:
-    """列出当前用户的所有草稿文档（project_id IS NULL，仅 Web 通道上传）。"""
+    """列出当前用户的所有草稿文档（project_id IS NULL，仅 Web 通道上传）。
+
+    暗标检查的待检文档不在其中（``source`` 标记已不同，这里再按类型显式排除一次）：
+    标书检查页靠这个列表做草稿自动清理——已解析的遗留草稿会被删掉，暗标上传件绝不能被它扫到。
+    """
     result = await db.execute(
         select(Document).where(
             Document.owner_user_id == current_user.id,
             Document.project_id.is_(None),
             Document.source == "web",
+            Document.doc_type != BLIND_CHECK_DOC_TYPE,
         ).order_by(Document.created_at.desc())
     )
     documents = result.scalars().all()
@@ -1240,6 +1330,13 @@ async def delete_draft_document(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="该文档不可删除（非草稿或不属于当前用户）",
+        )
+    # 暗标检查的待检文档不在这里删：进行中的检查正在读它，删了任务会以「待检文档不在了」失败；
+    # 到期后由归档下线工具按保留期处理（任务 25）
+    if document.doc_type == BLIND_CHECK_DOC_TYPE or document.source == BLIND_CHECK_DOC_SOURCE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="暗标检查的待检文档由系统按保留期管理，不能在这里删除",
         )
 
     file_path = Path(document.file_path)

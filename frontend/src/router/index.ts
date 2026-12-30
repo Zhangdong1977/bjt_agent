@@ -44,11 +44,6 @@ const router = createRouter({
       meta: { title: "账户充值" },
     },
     {
-      // 兼容早期测试地址，但始终脱离 AppLayout，浏览器访问也不会显示站内导航。
-      path: "/home/blind-check",
-      redirect: "/vsto/blind-check",
-    },
-    {
       // 分享结果查看页：仍要求登录（meta.requiresAuth 由守卫处理）。
       // 未登录会被守卫带上 redirect 跳到登录页，登录后自动回到本页。
       path: "/shared/:token",
@@ -83,6 +78,21 @@ const router = createRouter({
           name: "duplicate-check",
           component: () => import("@/views/DuplicateCheckView.vue"),
           meta: { title: "标书查重" },
+        },
+        {
+          // 暗标检查（方案化流程，任务 08）：确认检查方案 → 上传待检文档 → 开始检查。
+          // 插件用的旧流程页面仍是布局之外的 /vsto/blind-check（VstoSsoView）。
+          path: "blind-check",
+          name: "blind-check",
+          component: () => import("@/views/BlindCheckSchemeView.vue"),
+          meta: { title: "暗标检查" },
+        },
+        {
+          // 检查报告：可刷新、可直达。任务进行中先显示进度，结束后拉报告。
+          path: "blind-check/:taskId",
+          name: "blind-check-report",
+          component: () => import("@/views/BlindCheckReportView.vue"),
+          meta: { title: "暗标检查报告", parentName: "blind-check" },
         },
         {
           path: "history",
